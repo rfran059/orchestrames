@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -150,22 +151,21 @@ DEFAULT_COMMIT_COMMAND_PATTERN = (
     r"\s+(?:commit|push|ci)\b"
 )
 
-# Shells that wrap a command in `-c '<cmd>'`. The gate unwraps ONE level of these before matching,
-# so `bash -c 'git commit -m x'` is caught. Deeper nesting is denied by the read-only allowlist.
+# Read-only command allowlist: REMOVED BY DESIGN.
+#
+# A `pre_tool_call` string check cannot enforce read-only shell execution. It cannot parse the
+# shell it is inspecting (`2>file`, newlines, `&`, process substitution), cannot distinguish
+# `git tag -l` from `git tag -a`, and cannot stop `python -m pytest` from running repository-
+# controlled code with the terminal's full permissions. Shipping it as a "deny-by-default" policy
+# was security theatre, and it also blocked the lane's own proof commands.
+#
+# NOTE ON SCOPE, because this matters: the release gate below inspects the COMMAND STRING of the
+# `terminal` tool. A commit launched by a script, a Makefile, or `subprocess` from a file tool never
+# passes through this hook at all. So the gate is ADVISORY against an uncooperative path and
+# reliable only against a cooperative agent — it is not a security boundary, and the docs say so.
+# Enforcement at the execution boundary (structured git plumbing, mediated refs) is host work, not
+# plugin work.
 SHELL_WRAPPER_PATTERN = r"(?i)^\s*(?:ba|z|fi|k|da)?sh(?:\.exe)?\s+-[a-z]*c\s+(.+)$"
-
-# Read-only commands permitted while the high-lane plan gate is active. Deny-by-default: anything
-# not matched here is blocked, so a write command that this list does not know about fails closed.
-DEFAULT_READONLY_COMMANDS: list[str] = [
-    r"^\s*git(?:\s+(?:status|log|diff|show|rev-parse|ls-files|branch|remote|tag|describe|config\s+--get|blame|shortlog|cat-file|show-ref|for-each-ref|stash\s+list|reflog))",
-    r"^\s*(?:ls|dir|pwd|cat|head|tail|wc|rg|grep|find|fd|file|stat|du|df|which|whereis|type|echo|env|set|uname|tree|jq|sort|uniq|column|date|whoami|hostname)\b",
-    r"^\s*(?:python[0-9.]*(?:\.exe)?|py)\s+-m\s+(?:pytest|unittest|mypy|ruff|py_compile)\b",
-    r"^\s*(?:npm|pnpm|yarn|bun)(?:\.cmd|\.exe)?\s+(?:test|run\s+(?:test|build|typecheck|lint|check))\b",
-    r"^\s*(?:cargo|go|dotnet)\s+(?:test|check|build|vet|clippy)\b",
-    r"^\s*(?:npx|vitest|jest|mocha|playwright|cypress|tsc|eslint|prettier)\b",
-    r"^\s*hermes(?:\s+plugins\s+(?:validate|doctor))",
-    r"^\s*(?:cd|pushd)\s+[^;&|]*$",
-]
 
 # Tools whose arguments carry executable source rather than a path. They are gated like an edit tool.
 DEFAULT_CODE_TOOLS: list[str] = ["execute_code", "python_repl", "run_code", "code_interpreter"]
@@ -206,7 +206,8 @@ class OrchestrateSettings:
     edit_tools: list[str] = field(default_factory=lambda: list(DEFAULT_EDIT_TOOLS))
     code_tools: list[str] = field(default_factory=lambda: list(DEFAULT_CODE_TOOLS))
     shell_tools: list[str] = field(default_factory=lambda: list(DEFAULT_SHELL_TOOLS))
-    readonly_commands: list[str] = field(default_factory=lambda: list(DEFAULT_READONLY_COMMANDS))
+    # No read-only shell allowlist: it cannot be enforced soundly from a pre_tool_call hook, so it
+    # is not claimed. The release gate over git commit/push is the high lane's control.
     high_risk_patterns: list[str] = field(default_factory=lambda: list(DEFAULT_HIGH_RISK_PATTERNS))
     test_command_pattern: str = DEFAULT_TEST_COMMAND_PATTERN
     commit_command_pattern: str = DEFAULT_COMMIT_COMMAND_PATTERN
@@ -311,6 +312,16 @@ def load_settings(raw_config: Any = None) -> OrchestrateSettings:
     if "free_tier_request_cap" in block:
         # Superseded by free_tier_monthly_cap; accepted and ignored for backwards compatibility.
         pass
+    if "readonly_commands" in block:
+        # The read-only shell allowlist was removed because it cannot be enforced soundly. Warn
+        # rather than fail: an existing config must still load, but the operator needs to know the
+        # restriction is no longer applied.
+        warnings.warn(
+            "orchestrate: `readonly_commands` is ignored — the read-only shell allowlist was "
+            "removed because a pre_tool_call hook cannot enforce it. Shell writes are no longer "
+            "restricted by that list; the release gate over git commit/push is unaffected.",
+            stacklevel=2,
+        )
 
     esc = block.get("escalation")
     if isinstance(esc, dict):

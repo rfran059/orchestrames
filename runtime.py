@@ -215,20 +215,8 @@ class OrchestrateRuntime:
             cmd = rules.extract_command(tool_args)
             if rules.is_commit_or_push(cmd, settings.commit_command_pattern, settings.shell_wrapper_pattern):
                 return self._check_release_gate(conv_id, conv, cmd, settings)
-
-            # Deny-by-default in the high lane: a command only runs when it is provably read-only.
-            if not rules.is_readonly_command(cmd, settings.readonly_commands):
-                self.store.append_ledger(
-                    "block", reason="not_readonly", tool=tool_name, command=cmd[:160], conv_id=conv_id
-                )
-                return {
-                    "action": "block",
-                    "message": (
-                        "Blocked by orchestrate high-lane shell policy: this command is not on the "
-                        "read-only allowlist, so it could modify the repository outside the reviewed "
-                        "diff. Use the file tools for edits, or ask the user to run /orchestrate unlock."
-                    ),
-                }
+            # No read-only shell allowlist: a string check cannot enforce one, so none is claimed.
+            # The release gate above is the lane's actual control.
 
         return None
 
@@ -271,7 +259,9 @@ class OrchestrateRuntime:
         if conv.get("release_verdict") != "release" or not release_fp:
             msg = (
                 "Blocked by orchestrate high-risk release gate: call sol_check(...) and obtain "
-                "verdict='release' before running git commit or git push."
+                "verdict='release' before running git commit or git push. (This gate reads the "
+                "terminal command string; a commit launched from a script bypasses it — it is a "
+                "workflow control, not a security boundary.)"
             )
             self.store.append_ledger(
                 "block", reason="release_gate_missing", tool="terminal", command=cmd[:160], conv_id=conv_id

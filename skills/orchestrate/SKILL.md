@@ -89,15 +89,21 @@ Normal features, refactors, and low-risk bug fixes.
 ### `high`
 Saved data, schemas, migrations, auth, secrets, billing/money, deploys, or anything hard to reverse.
 
-The high lane enforces **one** gate: the release gate. There is deliberately no per-edit plan gate —
-a `pre_tool_call` hook cannot soundly police arbitrary shell and code execution, and pretending it
-could was worse than not having it. What the lane does enforce:
+The high lane enforces **one** gate: the release gate. There is deliberately no per-edit plan gate
+and no shell allowlist — a `pre_tool_call` hook can neither police arbitrary shell and code execution
+nor reasonably claim to. Both were tried, rejected, and removed rather than shipped as security
+theatre. What the lane actually enforces:
 
-- **Shell is deny-by-default.** Only read commands run (`git status/log/diff`, `ls`, `cat`, `rg`,
-  `python -m pytest`, …). Writes go through the file tools.
-- **Code-execution tools are blocked** (`execute_code`, `python_repl`) — their source cannot be
+- **Code-execution tools are blocked** (`execute_code`, `python_repl`): their source cannot be
   inspected before it runs.
 - **`git commit` needs a release verdict; `git push` needs that exact released commit.**
+- Everything else — including shell — is unconstrained. Do not dress that up as sandboxing.
+
+**Scope of the release gate, stated honestly.** It inspects the `terminal` tool's command string. A
+commit launched from a script, Makefile, or `subprocess` call never reaches this hook, so the gate is
+reliable against a cooperative agent following this playbook and advisory against anything else. It
+is not a security boundary. Real enforcement belongs at the execution boundary (structured git
+plumbing, mediated refs) and is host work, not plugin work.
 
 Workflow:
 1. Optionally get an independent plan review with `sol_plan(gate="plan", ...)`. It is advisory now:
@@ -119,8 +125,8 @@ Workflow:
 6. After the released commit succeeds, you may lower the lane.
 
 The plugin auto-raises the lane to `high` on a high-risk phrase in **your own message** — quoted code
-blocks, markdown tables and tool/subagent output are ignored. Acknowledge it in one line; the user can
-run `/orchestrate unlock` (this conversation only) if it was a false alarm.
+blocks, markdown tables and tool/subagent output are stripped first. Acknowledge it in one line; the
+user can run `/orchestrate unlock` (this conversation only) if it was a false alarm.
 
 ## Monthly Free-Tier Allowance
 

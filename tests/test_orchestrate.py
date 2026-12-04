@@ -1305,19 +1305,68 @@ class TestGateScope(unittest.TestCase):
             )
             self.assertEqual(out["action"], "block", tool)
 
-    def test_shell_is_deny_by_default(self) -> None:
-        for cmd in ("echo x > f.py", "sed -i 's/a/b/' f.py", "python -c 'open(1)'", "rm -rf build"):
-            out = self.runtime.on_pre_tool_call(
-                conversation_id="parent", tool_name="terminal", tool_args={"command": cmd}
-            )
-            self.assertEqual(out["action"], "block", cmd)
-        for cmd in ("git status", "ls -la", "python -m pytest -q", "git log --oneline -5"):
+    def test_shell_is_gated_only_for_commit_and_push(self) -> None:
+        """The lane gates git commit/push and nothing else about shell execution.
+
+        A `pre_tool_call` string check cannot enforce read-only shell use, so none is claimed: a
+        read-only allowlist was tried, rejected twice by review, and removed. What must hold is
+        that ordinary commands run freely while the commit/push gate still fires.
+        """
+        # Ordinary reads and writes both run: no allowlist is pretended.
+        for cmd in ("ls -la", "git status", "git -C repo log --oneline -5",
+                    "python -m pytest -q", "echo x > f.py", "sed -i 's/a/b/' f.py"):
             self.assertIsNone(
                 self.runtime.on_pre_tool_call(
                     conversation_id="parent", tool_name="terminal", tool_args={"command": cmd}
                 ),
                 cmd,
             )
+        # The release gate is the real control and still fires without a release verdict.
+        for cmd in ("git commit -m x", "git push origin main",
+                    "git -C repo commit -a -m x", "bash -c 'git commit -m x'"):
+            out = self.runtime.on_pre_tool_call(
+                conversation_id="parent", tool_name="terminal", tool_args={"command": cmd}
+            )
+            self.assertIsNotNone(out, cmd)
+            self.assertEqual(out["action"], "block", cmd)
+
+    def test_code_tools_stay_blocked_even_without_a_shell_allowlist(self) -> None:
+        """`execute_code` is still refused: arbitrary code cannot be inspected before it runs."""
+        for tool in ("execute_code", "python_repl"):
+            out = self.runtime.on_pre_tool_call(
+                conversation_id="parent", tool_name=tool, tool_args={"code": "x"}
+            )
+            self.assertEqual(out["action"], "block", tool)
+
+    def test_the_gate_is_command_string_scoped_by_design(self) -> None:
+        """Documents the honest limit: an indirect git call is not seen by the hook.
+
+        This is a REGRESSION GUARD ON THE CLAIM, not on enforcement. If someone later advertises
+        the gate as a security boundary, this test is the reminder that it only reads the
+        `terminal` command string.
+        """
+        # A read command runs freely.
+        self.assertIsNone(
+            self.runtime.on_pre_tool_call(
+                conversation_id="parent", tool_name="terminal",
+                tool_args={"command": "python build.py"},  # may commit internally
+            )
+        )
+        # Only the literal form is caught.
+        self.assertIsNotNone(
+            self.runtime.on_pre_tool_call(
+                conversation_id="parent", tool_name="terminal",
+                tool_args={"command": "git commit -m x"},
+            )
+        )
+
+    def test_legacy_readonly_commands_config_warns_instead_of_failing(self) -> None:
+        """An existing config with the removed allowlist must still load, loudly."""
+        with self.assertWarns(UserWarning):
+            settings = load_settings({"delegation": {"backends": {"orchestrate": {
+                "readonly_commands": [r"^\s*ls"],
+            }}}})
+        self.assertIsNotNone(settings)
 
     def test_commit_matcher_catches_wrappers_and_paths(self) -> None:
         from orchestrate.rules import is_commit_or_push

@@ -185,28 +185,11 @@ def push_authorization_problem(command: str, repo_hint: str | None, approved_sha
     return None
 
 
-def is_readonly_command(command: str, allowlist: list[str]) -> bool:
-    """Whether EVERY segment of a shell command is provably read-only.
+def _default_settings() -> Any:
+    """Lazily import the settings defaults (avoids a circular import at module load)."""
+    from .settings import load_settings
 
-    Deny-by-default: a command is allowed only when every `;`/`&&`/`||`/`|` segment matches the
-    allowlist. Redirection to a file, command substitution, and backgrounding are treated as
-    writes regardless of the leading verb.
-    """
-    if not command or not command.strip():
-        return False
-    if re.search(r"(^|[^0-9])>{1,2}(?!&)", command):   # > file, >> file (not 2>&1)
-        return False
-    if re.search(r"\$\(", command):                      # $(...) command substitution
-        return False
-    if re.search(r"(?<!\d)&(?!&)\s*$", command):         # trailing background
-        return False
-    segments = [s for s in re.split(r"(?:\|\||&&|[;|])", command) if s.strip()]
-    if not segments:
-        return False
-    for seg in segments:
-        if not any(re.search(pat, seg) for pat in allowlist):
-            return False
-    return True
+    return load_settings(None)
 
 
 def scope_violation(tool_args: Any, conv: dict[str, Any]) -> str | None:
