@@ -29,7 +29,7 @@ The Flint 1.1 and Beam 1.0 Contributor APIs **do not accept image input**. Never
 
 - Set `vision_required: true` on any task that carries images. The plugin reroutes it to **deepseek** (1M, vision), or to **local Basalt** when DeepSeek is unavailable, and tags the route `vision-rerouted`. Asking for `tier=flint`/`tier=beam` cannot override this.
 - Cheapest correct pattern: inspect the image yourself with `vision_analyze` and pass the findings to a text-only tier as text.
-- `local` (Basalt `swift15-*`) accepts text **and** images, so it is a valid vision target with only a 65k window.
+- `local` (Basalt `swift15-*`) **may** accept images, but capability depends on which quant is loaded: the router probes the live endpoint and treats a text-only resident model as text-only. Do not assume local vision.
 
 ## Local Basalt Availability & Offline Auto-Skip
 
@@ -88,22 +88,47 @@ Normal features, refactors, and low-risk bug fixes.
 
 ### `high`
 Saved data, schemas, migrations, auth, secrets, billing/money, deploys, or anything hard to reverse.
-1. Call `sol_plan(gate="plan", ...)` with goal, numbered plan, files, risks, and relevant code excerpts in ONE call.
-   - **Hard gate:** File edits are blocked until `sol_plan` returns `verdict="run"`.
-   - On `change`, revise the plan and re-submit.
-   - On `ask_user`, **stop and ask the human**. These are product/security tradeoffs you must not
-     decide. Use the `clarify` tool with Sol's `questions` verbatim (one call), then wait. The turn
-     context repeats them under "STOP — SOL ASKED YOU A QUESTION"; never answer them on the user's
-     behalf and never continue the plan until they reply.
-2. Build: route hard/risky logic to `specialist` (DeepSeek) or build directly; use `thinker` (Beam) / `coder` (Flint) / `worker` (local) only for well-bounded subtasks and tests.
-3. Run the proof command until it passes cleanly.
-4. Run `delegate_task` `agent_role=reviewer` (DeepSeek, read-only), up to two rounds until zero A/B findings remain.
-5. Call `sol_check(...)` with `repo_path`, `goal`, `test_command`, `test_output`, and `reviewer_report`.
-   - On `release`, commit immediately — **any subsequent file edit voids the SHA-256 diff fingerprint** and re-blocks `git commit` / `git push`.
-   - On `stop`, fix all A/B findings, re-run proof and reviewer, and call `sol_check` again. After two `stop` verdicts on the same change, ask the user.
-6. After the released commit succeeds, you may lower the lane for the next request.
 
-The plugin auto-raises the lane to `high` if the user's message mentions a high-risk domain. Acknowledge it in one line; the user can run `/orchestrate unlock` if it was a false alarm.
+The high lane enforces **one** gate: the release gate. There is deliberately no per-edit plan gate —
+a `pre_tool_call` hook cannot soundly police arbitrary shell and code execution, and pretending it
+could was worse than not having it. What the lane does enforce:
+
+- **Shell is deny-by-default.** Only read commands run (`git status/log/diff`, `ls`, `cat`, `rg`,
+  `python -m pytest`, …). Writes go through the file tools.
+- **Code-execution tools are blocked** (`execute_code`, `python_repl`) — their source cannot be
+  inspected before it runs.
+- **`git commit` needs a release verdict; `git push` needs that exact released commit.**
+
+Workflow:
+1. Optionally get an independent plan review with `sol_plan(gate="plan", ...)`. It is advisory now:
+   nothing is blocked on its verdict. On `ask_user`, stop and relay Sol's `questions` to the user
+   with `clarify` — those are product/security tradeoffs you must not decide.
+2. Build: route hard/risky logic to `specialist` (DeepSeek) or build directly; use `thinker` (Beam) /
+   `coder` (Flint) / `worker` (local) only for well-bounded subtasks and tests.
+3. Run the proof command until it passes cleanly.
+4. Run `delegate_task` `agent_role=reviewer` (DeepSeek, read-only), up to two rounds until zero A/B
+   findings remain.
+5. Call `sol_check(...)` with `repo_path`, `goal`, `test_command`, `test_output`, `reviewer_report`.
+   - On `release`, commit immediately. The fingerprint covers **worktree content vs HEAD**, so
+     `git add` before or after `sol_check` is irrelevant — staging no longer voids the verdict. Any
+     real content edit still does.
+   - Then push with `git push <remote> <branch>`: the gate authorizes that exact commit SHA. `--force`,
+     `--delete`, `--all`, `--tags` and refspecs are refused in this lane.
+   - On `stop`, fix all A/B findings, re-run proof and reviewer, and call `sol_check` again. After two
+     `stop` verdicts on the same change, ask the user.
+6. After the released commit succeeds, you may lower the lane.
+
+The plugin auto-raises the lane to `high` on a high-risk phrase in **your own message** — quoted code
+blocks, markdown tables and tool/subagent output are ignored. Acknowledge it in one line; the user can
+run `/orchestrate unlock` (this conversation only) if it was a false alarm.
+
+## Monthly Free-Tier Allowance
+
+`flint` and `beam` are each capped at **1000 requests per UTC month** (independent counters, `0`
+disables a cap). A request is reserved atomically at dispatch, so concurrent children cannot
+overshoot within the gateway process. When a tier is exhausted the route overflows to `deepseek`
+(paid) and is labelled `cap-overflow`; set `free_tier_cap_overflow: refuse` to fail instead.
+Check headroom with `/orchestrate budget`.
 
 ## Escalation Ladder
 

@@ -50,12 +50,25 @@ def _answered_by(model: str | None, patterns: list[str] | tuple[str, ...]) -> bo
     """Whether a response model id is one of the configured Sol ids.
 
     The auxiliary ladder answers on the main provider when the requested one is exhausted, so the
-    response model — not the request — is what proves which judge actually ruled.
+    response model — not the request — is what proves which judge actually ruled. Matching is on
+    model-id SEGMENTS rather than a bare substring: the old ``"sol"`` pattern also matched
+    ``upstage/solar-mini4:free``, so a SolarMini verdict was reported as a genuine Sol ruling.
     """
     if not model:
         return False
     low = str(model).lower()
-    return any(str(p).lower() in low for p in (patterns or ()))
+    segments = [s for s in low.replace(":", "/").replace("_", "-").split("/") if s]
+    for pattern in patterns or ():
+        pat = str(pattern).lower().strip()
+        if not pat:
+            continue
+        if "/" in pat or "." in pat:
+            if pat in low:
+                return True
+            continue
+        if any(seg == pat or seg.startswith(pat + "-") or seg.endswith("-" + pat) for seg in segments):
+            return True
+    return False
 
 
 def _call_structured_judge(
@@ -81,7 +94,6 @@ def _call_structured_judge(
                 task=settings.sol_task,
                 purpose=purpose,
             )
-            store.record_sol_spend(1)
             model = getattr(res, "model", None)
             provider = getattr(res, "provider", None)
             # The auxiliary ladder silently falls back to the main provider when Sol is rate
@@ -100,6 +112,9 @@ def _call_structured_judge(
                         f"/{model or '?'} instead of Sol"
                     ),
                 }
+            # Spend is billed only once Sol is proven to have answered; the old code counted here
+            # unconditionally, inflating the counters for every quota fallback.
+            store.record_sol_spend(1)
             return {
                 "parsed": res.parsed,
                 "model": model,
@@ -201,6 +216,10 @@ class GateHandlers:
                 plan_verdict=verdict,
                 plan_summary=summary,
                 plan_questions=list(parsed.get("questions") or []),
+                # Scope is recorded but no longer gates edits: the per-edit plan gate was removed
+                # because a pre_tool_call hook cannot enforce it soundly. It still lets the release
+                # gate flag an edit that landed outside what the judge was shown.
+                plan_scope_files=[str(f) for f in (files or [])],
                 release_verdict=None,
                 release_fingerprint=None,
             )

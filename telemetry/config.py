@@ -9,6 +9,37 @@ from typing import Any
 from ..store import resolve_data_dir
 
 
+def _matches_model_patterns(model: str | None, patterns: tuple[str, ...] | list[str]) -> bool:
+    """Match a model id against patterns on SEGMENT boundaries.
+
+    ``"sol"`` must match ``gpt-6.2-sol`` and ``openai/sol`` but NOT ``upstage/solar-mini4:free``.
+    A bare substring test gets that wrong, which silently reclassified a free model as the paid
+    primary. Patterns containing ``/`` or ``.`` are matched as plain substrings.
+    """
+    if not model:
+        return False
+    low = str(model).lower()
+    segments = [s for s in low.replace(":", "/").replace("_", "-").split("/") if s]
+    # Also split on '-' and '.' inside each path segment so `gpt-6.2-sol` decomposes.
+    parts: list[str] = []
+    for seg in segments:
+        parts.append(seg)
+        parts.extend(p for p in seg.replace(".", "-").split("-") if p)
+    for pattern in patterns or ():
+        pat = str(pattern).lower().strip()
+        if not pat:
+            continue
+        if "/" in pat or "." in pat:
+            if pat in low:
+                return True
+            continue
+        if any(part == pat or part.startswith(pat + "-") or part.endswith("-" + pat) for part in parts):
+            return True
+        if any(seg == pat for seg in segments):
+            return True
+    return False
+
+
 @dataclass(frozen=True)
 class TelemetryConfig:
     """Configuration for integrated orchestration telemetry and guardrails."""
@@ -73,16 +104,15 @@ class TelemetryConfig:
         return resolve_data_dir(self.plugin_id)
 
     def is_primary_model(self, model: str | None) -> bool:
-        if not model:
-            return False
-        low = model.lower()
-        return any(pat.lower() in low for pat in self.primary_model_patterns)
+        """Whether a model id is the primary baseline (Sol).
+
+        Matched on id SEGMENTS, not a bare substring: ``"sol" in "upstage/solar-mini4:free"`` is
+        true, which made a free third-party model count as the paid primary in every percentage.
+        """
+        return _matches_model_patterns(model, self.primary_model_patterns)
 
     def is_paid_model(self, model: str | None) -> bool:
-        if not model:
-            return False
-        low = model.lower()
-        return any(pat.lower() in low for pat in self.paid_model_patterns)
+        return _matches_model_patterns(model, self.paid_model_patterns)
 
     @classmethod
     def from_mapping(

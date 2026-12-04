@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Callable
 
+import atexit
+
 from .bridge import DesktopTelemetryBridge
 from .commands import format_tokens_markdown, handle_tokens_command, register_token_command
 from .compaction import CacheAwareContextEngine
@@ -12,6 +14,29 @@ from .config import TelemetryConfig
 from .escalation import TaskEscalationTracker
 from .ledger import TelemetryLedger, TokenUsage, normalize_usage
 from .loop_guard import ToolLoopGuard
+
+#: Process-exit drain is registered once; further ledgers would only duplicate it.
+_EXIT_HOOK_INSTALLED = False
+
+
+def _register_exit_flush(ledger: TelemetryLedger) -> None:
+    """Drain the async JSONL writer at interpreter exit.
+
+    The writer thread is a daemon, so without this the last queued records died with the process
+    and the persisted totals drifted from what the session reported.
+    """
+
+    def _drain() -> None:
+        try:
+            ledger.flush(timeout=3.0)
+            ledger.close()
+        except Exception:
+            pass
+
+    try:
+        atexit.register(_drain)
+    except Exception:
+        pass
 
 
 @dataclass
@@ -134,6 +159,9 @@ def attach_orchestration_telemetry(
     def on_session_finalize(**kwargs: Any) -> None:
         sid = kwargs.get("conversation_id") or kwargs.get("session_id")
         loop_guard.clear_session(sid)
+        # Flush only: the writer is shared by every session in the process, so closing it here
+        # would drop records another live session still needs.
+        ledger.flush(timeout=2.0)
 
     ctx.register_hook("post_api_request", on_post_api_request)
     ctx.register_hook("api_request_error", on_api_request_error)
@@ -145,6 +173,14 @@ def attach_orchestration_telemetry(
     ctx.register_hook("on_session_start", on_session_start)
     ctx.register_hook("on_session_reset", on_session_reset)
     ctx.register_hook("on_session_finalize", on_session_finalize)
+
+    # The JSONL writer is a daemon thread, so anything still queued when the interpreter exits was
+    # silently lost (nothing in production ever called flush()). Register process-exit drain once
+    # per ledger; idempotent, and it flushes rather than closes shared state another session needs.
+    global _EXIT_HOOK_INSTALLED
+    if not _EXIT_HOOK_INSTALLED:
+        _EXIT_HOOK_INSTALLED = True
+        _register_exit_flush(ledger)
 
     if register_context_engine and hasattr(ctx, "register_context_engine"):
         ctx.register_context_engine(context_engine)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -50,6 +51,26 @@ def _run_git(args: list[str], cwd: str, timeout: int = 15) -> subprocess.Complet
     )
 
 
+def rev_parse_head(repo_path: str | None = None) -> str | None:
+    """Full SHA of HEAD, or None."""
+    root = resolve_repo_root(repo_path)
+    if not root:
+        return None
+    proc = _run_git(["rev-parse", "HEAD"], cwd=root)
+    sha = proc.stdout.strip()
+    return sha if proc.returncode == 0 and sha else None
+
+
+def rev_parse_ref(ref: str, repo_path: str | None = None) -> str | None:
+    """Full SHA a branch/ref currently points at, or None."""
+    root = resolve_repo_root(repo_path)
+    if not root or not ref:
+        return None
+    proc = _run_git(["rev-parse", "--verify", f"{ref}^{{commit}}"], cwd=root)
+    sha = proc.stdout.strip()
+    return sha if proc.returncode == 0 and sha else None
+
+
 def resolve_repo_root(path: str | None = None) -> str | None:
     cwd = resolve_cwd(path)
     if not Path(cwd).exists():
@@ -65,6 +86,11 @@ def resolve_repo_root(path: str | None = None) -> str | None:
 
 
 def _hash_untracked_files(repo_root: str, hasher: "hashlib._Hash") -> None:
+    """Hash the FULL content of every untracked file.
+
+    Previously only the first 2 MB of each file was read, so an edit past that offset never voided
+    a release. Files are streamed in 1 MiB chunks now; there is no sampling.
+    """
     proc = _run_git(["ls-files", "--others", "--exclude-standard", "-z"], cwd=repo_root)
     if proc.returncode != 0 or not proc.stdout:
         return
@@ -76,15 +102,37 @@ def _hash_untracked_files(repo_root: str, hasher: "hashlib._Hash") -> None:
         try:
             if full.is_file():
                 with full.open("rb") as fh:
-                    chunk = fh.read(2 * 1024 * 1024)
-                    hasher.update(chunk)
-                    hasher.update(str(full.stat().st_size).encode("ascii"))
+                    while True:
+                        chunk = fh.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        hasher.update(chunk)
+                hasher.update(str(full.stat().st_size).encode("ascii"))
         except OSError:
             hasher.update(b"<unreadable>")
 
 
+def _hash_worktree(repo_root: str, hasher: "hashlib._Hash") -> None:
+    """Hash tracked file content as it exists in the WORKTREE, not as staged.
+
+    ``git diff --binary`` is a diff against HEAD, so it is identical whether the change is staged or
+    not — that is what makes the fingerprint independent of `git add`. Untracked files are hashed
+    separately because no git command reports them.
+    """
+    proc = _run_git(["diff", "HEAD", "--no-color", "--binary"], cwd=repo_root)
+    hasher.update(b"\0WORKTREE-VS-HEAD\0")
+    hasher.update(proc.stdout.encode("utf-8", errors="replace"))
+    _hash_untracked_files(repo_root, hasher)
+
+
 def compute_diff_fingerprint(repo_path: str | None = None) -> tuple[str | None, str | None]:
-    """Return (repo_root, sha256_hex) over HEAD + status + staged/unstaged diffs + untracked files."""
+    """Return (repo_root, sha256_hex) over HEAD + worktree content vs HEAD + untracked files.
+
+    Deliberately does NOT include `git status` output or the staged/unstaged split. Those change
+    when a file is merely staged, which used to void a release verdict on the exact byte-identical
+    change the judge had just approved. ``git diff HEAD`` reports worktree-vs-HEAD, so staging
+    before or after ``sol_check`` produces the same hash while a real content edit still changes it.
+    """
     repo_root = resolve_repo_root(repo_path)
     if not repo_root:
         return None, None
@@ -94,21 +142,35 @@ def compute_diff_fingerprint(repo_path: str | None = None) -> tuple[str | None, 
     head = head_proc.stdout.strip() if head_proc.returncode == 0 else "UNBORN"
     h.update(b"HEAD\0")
     h.update(head.encode("utf-8"))
-
-    status_proc = _run_git(["status", "--porcelain=v1", "-uall"], cwd=repo_root)
-    h.update(b"\0STATUS\0")
-    h.update(status_proc.stdout.encode("utf-8", errors="replace"))
-
-    staged_proc = _run_git(["diff", "--cached", "--no-color", "--binary"], cwd=repo_root)
-    h.update(b"\0STAGED\0")
-    h.update(staged_proc.stdout.encode("utf-8", errors="replace"))
-
-    unstaged_proc = _run_git(["diff", "--no-color", "--binary"], cwd=repo_root)
-    h.update(b"\0UNSTAGED\0")
-    h.update(unstaged_proc.stdout.encode("utf-8", errors="replace"))
-
-    _hash_untracked_files(repo_root, h)
+    _hash_worktree(repo_root, h)
     return repo_root, h.hexdigest()
+
+
+def _unmerged_paths(repo_root: str) -> list[str]:
+    """Paths with unresolved merge conflicts: a commit would record something unreviewed."""
+    proc = _run_git(["diff", "--name-only", "--diff-filter=U"], cwd=repo_root)
+    return [p.strip() for p in proc.stdout.splitlines() if p.strip()]
+
+
+def commit_problem(repo_path: str | None, command: str) -> str | None:
+    """Why this commit cannot be verified against a release, or None.
+
+    A released verdict covers ONE new commit on top of the reviewed base. History rewrites,
+    hook-skipping, and staged content that differs from the reviewed worktree are refused rather
+    than trusted, because the pre-commit check cannot see what `git commit --amend` or `-a` will
+    actually record.
+    """
+    root = resolve_repo_root(repo_path)
+    if not root:
+        return "no released git repository is recorded for this conversation"
+    cmd = command or ""
+    if re.search(r"(?i)(?:^|\s)--amend\b", cmd):
+        return "`--amend` rewrites an existing commit and is not covered by a release verdict"
+    if re.search(r"(?i)(?:^|\s)--no-verify\b", cmd):
+        return "`--no-verify` skips the hooks that guard this repository"
+    if _unmerged_paths(root):
+        return "the index has unresolved merge conflicts"
+    return None
 
 
 def collect_snapshot(repo_path: str | None = None, max_diff_chars: int = 24000) -> GitSnapshot | None:

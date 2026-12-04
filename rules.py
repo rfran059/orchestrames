@@ -7,11 +7,45 @@ import re
 from typing import Any
 
 from .health import ProbeResult
+from . import gitstate
 from .settings import OrchestrateSettings
+
+
+def _strip_quoted_regions(text: str) -> str:
+    """Remove fenced code, indented code, tables and quoted blocks before risk scanning.
+
+    The orchestrator receives subagent output and tool output inline in its user message. Scanned
+    verbatim, a scout's audit table containing the word "authorization" auto-raised the lane and
+    blocked the very work it was reporting on. Quoted material is evidence, not a request.
+    """
+    if not text:
+        return ""
+    out_lines: list[str] = []
+    in_fence = False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("```") or stripped.startswith("~~~"):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        # Markdown table rows and block quotes are quoted material.
+        if stripped.startswith("|") or stripped.startswith(">"):
+            continue
+        # Indented code blocks (4+ spaces / tab) are quoted verbatim content.
+        if line[:4] == "    " or line[:1] == "\t":
+            continue
+        # Inline code spans.
+        line = re.sub(r"`[^`]*`", " ", line)
+        out_lines.append(line)
+    return "\n".join(out_lines)
 
 
 def detect_high_risk(user_text: str, patterns: list[str]) -> str | None:
     if not user_text:
+        return None
+    user_text = _strip_quoted_regions(user_text)
+    if not user_text.strip():
         return None
     for pat in patterns:
         try:
@@ -34,22 +68,174 @@ def extract_command(tool_args: Any) -> str:
     return ""
 
 
-def is_commit_or_push(command: str, pattern: str) -> bool:
-    if not command:
-        return False
-    return bool(re.search(pattern, command))
+def _unwrap_shell(command: str, wrapper_pattern: str) -> str:
+    """Strip ONE level of `bash -c '<cmd>'` so the inner command is what gets matched."""
+    if not command or not wrapper_pattern:
+        return command or ""
+    try:
+        m = re.match(wrapper_pattern, command)
+    except re.error:
+        return command
+    if not m:
+        return command
+    inner = (m.group(1) or "").strip()
+    if len(inner) >= 2 and inner[0] == inner[-1] and inner[0] in "'\"":
+        inner = inner[1:-1]
+    return inner
 
 
-def is_git_commit(command: str) -> bool:
+def is_commit_or_push(command: str, pattern: str, wrapper_pattern: str = "") -> bool:
     if not command:
         return False
+    cmd = _unwrap_shell(command, wrapper_pattern)
+    try:
+        return bool(re.search(pattern, cmd))
+    except re.error:
+        return False
+
+
+def is_git_commit(command: str, wrapper_pattern: str = "") -> bool:
+    if not command:
+        return False
+    cmd = _unwrap_shell(command, wrapper_pattern)
     return bool(
         re.search(
-            r"(?i)(?:^|[;&|]\s*|\$\()git(?:\.exe)?"
-            r'(?:\s+(?:-[Cc]\s+(?:"[^"]+"|\'[^\']+\'|\S+)|--git-dir(?:=|\s+)\S+|--work-tree(?:=|\s+)\S+|--no-pager))*'
-            r"\s+commit\b",
-            command,
+            r"(?i)(?:^|[;&|]\s*)\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*"
+            r"(?:(?:\S*/)?git(?:\.exe)?)"
+            r'(?:\s+(?:-[Cc]\s+(?:"[^"]+"|\'[^\']+\'|\S+)|--git-dir(?:=| \S+)|--work-tree(?:=| \S+)|--no-pager))*'
+            r"\s+(?:commit|ci)\b",
+            cmd,
         )
+    )
+
+
+def is_git_push(command: str, wrapper_pattern: str = "") -> bool:
+    if not command:
+        return False
+    cmd = _unwrap_shell(command, wrapper_pattern)
+    return bool(
+        re.search(
+            r"(?i)(?:^|[;&|]\s*)\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*"
+            r"(?:(?:\S*/)?git(?:\.exe)?)"
+            r'(?:\s+(?:-[Cc]\s+(?:"[^"]+"|\'[^\']+\'|\S+)|--git-dir(?:=| \S+)|--work-tree(?:=| \S+)|--no-pager))*'
+            r"\s+push\b",
+            cmd,
+        )
+    )
+
+
+#: Push flags that make the destination or the transmitted object ambiguous, or that rewrite
+#: history. A high-lane release authorizes exactly one commit to exactly one branch, so these are
+#: refused rather than guessed at.
+_UNSAFE_PUSH_FLAGS = (
+    "--all", "--mirror", "--tags", "--force", "-f", "--force-with-lease", "--delete", "-d",
+    "--prune", "--set-upstream", "-u", "--follow-tags", "+",
+)
+
+
+def push_authorization_problem(command: str, repo_hint: str | None, approved_sha: str) -> str | None:
+    """Why this push is not authorized, or None when it may proceed.
+
+    The release binds ONE commit SHA to ONE remote and ONE branch. Anything that could transmit a
+    different object (a refspec colon, `--all`, a force, a delete) or that cannot be resolved to a
+    local branch is refused with a reason rather than approved on a guess.
+    """
+    cmd = _unwrap_shell(command, r"(?i)^\s*(?:ba|z|fi|k|da)?sh(?:\.exe)?\s+-[a-z]*c\s+(.+)$")
+    for segment in re.split(r"[;&|]+", cmd):
+        if "push" not in segment:
+            continue
+        tokens = segment.strip().split()
+        # Drop the leading git invocation and any -C <path> / -c k=v pre-commands.
+        idx = next((i for i, t in enumerate(tokens) if t.endswith("git") or t.endswith("git.exe")), None)
+        if idx is None:
+            return "could not find the git invocation in the push command"
+        rest = tokens[idx + 1 :]
+        while rest and (rest[0] in ("-C", "-c", "--git-dir", "--work-tree")):
+            rest = rest[2:]
+        if rest and rest[0] == "push":
+            rest = rest[1:]
+        for flag in rest:
+            if flag.startswith("-"):
+                if flag in _UNSAFE_PUSH_FLAGS or flag.startswith("--force"):
+                    return (
+                        f"`{flag}` is not authorized in the high lane: a release covers exactly one "
+                        f"commit to one branch. Push it explicitly, e.g. `git push origin <branch>`."
+                    )
+            elif ":" in flag:
+                return (
+                    f"refspec `{flag}` selects its own source/destination, so the pushed commit "
+                    f"cannot be verified. Use `git push <remote> <branch>`."
+                )
+        positionals = [t for t in rest if not t.startswith("-")]
+        if len(positionals) > 2:
+            return "a single push may name one remote and one branch in the high lane"
+        if not repo_hint:
+            return "no released repository is recorded for this conversation"
+        branch = positionals[1] if len(positionals) == 2 else None
+        if branch:
+            head = gitstate.rev_parse_ref(branch, repo_hint)
+            if not head:
+                return f"`{branch}` does not resolve to a commit in the released repository"
+            if not (head.startswith(approved_sha) or approved_sha.startswith(head)):
+                return (
+                    f"the released commit is {approved_sha[:12]}, but `{branch}` points at "
+                    f"{head[:12]}. Push the released commit, or release the new one with sol_check."
+                )
+        return None
+    return None
+
+
+def is_readonly_command(command: str, allowlist: list[str]) -> bool:
+    """Whether EVERY segment of a shell command is provably read-only.
+
+    Deny-by-default: a command is allowed only when every `;`/`&&`/`||`/`|` segment matches the
+    allowlist. Redirection to a file, command substitution, and backgrounding are treated as
+    writes regardless of the leading verb.
+    """
+    if not command or not command.strip():
+        return False
+    if re.search(r"(^|[^0-9])>{1,2}(?!&)", command):   # > file, >> file (not 2>&1)
+        return False
+    if re.search(r"\$\(", command):                      # $(...) command substitution
+        return False
+    if re.search(r"(?<!\d)&(?!&)\s*$", command):         # trailing background
+        return False
+    segments = [s for s in re.split(r"(?:\|\||&&|[;|])", command) if s.strip()]
+    if not segments:
+        return False
+    for seg in segments:
+        if not any(re.search(pat, seg) for pat in allowlist):
+            return False
+    return True
+
+
+def scope_violation(tool_args: Any, conv: dict[str, Any]) -> str | None:
+    """Why an edit target is outside the approved scope, or None.
+
+    An empty allowlist means the judge approved the whole repository. Anything unresolvable is
+    reported so the caller can fail closed.
+    """
+    allowed = conv.get("plan_scope_files") or []
+    if not allowed:
+        return None
+    if not isinstance(tool_args, dict):
+        return None
+    target = None
+    for key in ("path", "file_path", "filename", "target"):
+        val = tool_args.get(key)
+        if isinstance(val, str) and val.strip():
+            target = val.strip().replace("\\", "/")
+            break
+    if not target:
+        return None
+    norm = target.lstrip("./").lower()
+    for entry in allowed:
+        entry_norm = str(entry).replace("\\", "/").lstrip("./").lower()
+        if norm == entry_norm or norm.endswith("/" + entry_norm):
+            return None
+    return (
+        f"`{target}` is outside the scope the plan gate approved "
+        f"({', '.join(str(a) for a in allowed)}). Re-run sol_plan for the new scope."
     )
 
 
@@ -106,7 +292,6 @@ def build_turn_context(
     auto_raised_match: str | None = None,
 ) -> str:
     lane = conv.get("lane", "standard")
-    plan_ok = bool(conv.get("plan_approved"))
     release_ok = conv.get("release_verdict") == "release"
     fails = int(conv.get("consecutive_failures", 0))
     stops = int(conv.get("stop_count", 0))
@@ -128,9 +313,8 @@ def build_turn_context(
     lines: list[str] = [
         "[orchestrate mode ON]",
         (
-            f"Lane: {lane} | Plan gate: {'APPROVED' if plan_ok else 'PENDING'} | "
-            f"Release gate: {'RELEASED' if release_ok else 'PENDING'} | "
-            f"Gates: {'UNLOCKED' if unlocked else 'ENFORCED'} | "
+            f"Lane: {lane} | Release gate: {'RELEASED' if release_ok else 'PENDING'} | "
+            f"Gates: {'UNLOCKED (this conversation)' if unlocked else 'ENFORCED'} | "
             f"Sol: {budget.get('summary') or 'uncapped'}"
         ),
         local_line,
@@ -165,33 +349,42 @@ def build_turn_context(
 
     if auto_raised_match:
         lines.append(
-            f"AUTO-RAISED lane to HIGH (matched '{auto_raised_match}'). "
-            "Tell the user in one line; they can run /orchestrate unlock if this was a false alarm."
+            f"AUTO-RAISED lane to HIGH (matched '{auto_raised_match}' in your own message — quoted "
+            "code, tables and tool output are ignored). Tell the user in one line; they can run "
+            "/orchestrate unlock if this was a false alarm."
         )
 
     if lane == "high" and not unlocked:
+        release_ok_now = conv.get("release_verdict") == "release"
+        push_sha = str(conv.get("push_approved_sha") or "")
         plan_verdict = str(conv.get("plan_verdict") or "")
         questions = [str(q) for q in (conv.get("plan_questions") or []) if str(q).strip()]
-        if not plan_ok and plan_verdict == "ask_user":
-            # Sol asked for a human decision. Relay the questions verbatim and stop: these are
-            # product/security tradeoffs the orchestrator must not decide on the user's behalf.
+        if plan_verdict == "ask_user" and questions:
+            # Sol asked for a human decision. The plan gate no longer blocks edits, but these are
+            # still product/security tradeoffs the orchestrator must not answer on the user's behalf.
             lines.append(
-                "STOP — SOL ASKED YOU A QUESTION. Do not continue the plan and do not edit files. "
-                "Ask the user these questions verbatim (use the clarify tool, one call), then wait:"
+                "SOL ASKED YOU A QUESTION. Relay these to the user verbatim (clarify tool, one call) "
+                "before proceeding:"
             )
             for i, q in enumerate(questions, 1):
                 lines.append(f"  {i}. {q}")
-            if not questions:
-                lines.append("  (Sol returned ask_user with no questions; ask the user what to clarify.)")
+            lines.append("After the user answers, revise the plan with their answers.")
+        elif release_ok_now:
             lines.append(
-                "After the user answers, revise the plan with their answers and call sol_plan again."
+                "GATE ACTIVE: a release verdict covers the current diff. Commit it now — any further "
+                "content edit voids the fingerprint and re-blocks the commit. Staging order does not "
+                "matter."
             )
-        elif not plan_ok:
-            lines.append("ACTION REQUIRED: File edits are BLOCKED until sol_plan(gate='plan') returns verdict='run'.")
-        elif not release_ok:
-            lines.append("GATE ACTIVE: git commit / git push are BLOCKED until sol_check returns verdict='release'.")
+        elif push_sha:
+            lines.append(
+                f"GATE ACTIVE: `{push_sha[:12]}` is the released commit and is the only pushable one. "
+                "`git commit` needs a fresh release; `git push <remote> <branch>` is allowed for this SHA."
+            )
         else:
-            lines.append("RELEASE VERDICT READY: Commit now; any file edit voids the fingerprint and re-blocks commits.")
+            lines.append(
+                "GATE ACTIVE: git commit / git push are BLOCKED until sol_check returns verdict='release'. "
+                "Shell commands in this lane must be on the read-only allowlist; use the file tools for edits."
+            )
 
     if stops >= 2:
         lines.append(

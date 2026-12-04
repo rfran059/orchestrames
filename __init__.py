@@ -104,6 +104,7 @@ def register(ctx: Any) -> None:
         health=health,
         on_route=on_route,
         escalation=telemetry.escalation,
+        quota=store,
     )
     ctx.register_delegation_provider(provider)
 

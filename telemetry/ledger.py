@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import queue
 import threading
@@ -13,6 +14,8 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .config import TelemetryConfig
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -124,8 +127,10 @@ def normalize_usage(raw: dict[str, Any] | None) -> TokenUsage:
         or raw.get("cache_read_tokens")
         or raw.get("prompt_cache_hit_tokens")
         or raw.get("cached_tokens")
+        or raw.get("cachedContentTokenCount")          # Gemini / Vertex camelCase
         or prompt_details.get("cached_tokens")
         or prompt_details.get("cache_read_tokens")
+        or prompt_details.get("cachedContentTokenCount")
         or 0
     )
     cache_write = int(
@@ -134,10 +139,16 @@ def normalize_usage(raw: dict[str, Any] | None) -> TokenUsage:
         or prompt_details.get("cache_write_tokens")
         or 0
     )
-    out = int(raw.get("completion_tokens") or raw.get("output_tokens") or 0)
+    out = int(
+        raw.get("completion_tokens")
+        or raw.get("output_tokens")
+        or raw.get("candidatesTokenCount")             # Gemini / Vertex camelCase
+        or 0
+    )
     reasoning = int(
         raw.get("reasoning_tokens")
         or completion_details.get("reasoning_tokens")
+        or completion_details.get("thoughtsTokenCount")
         or 0
     )
 
@@ -145,6 +156,10 @@ def normalize_usage(raw: dict[str, Any] | None) -> TokenUsage:
         in_new = max(0, int(raw.get("prompt_cache_miss_tokens") or 0))
     elif "input_tokens" in raw and "prompt_tokens" not in raw:
         in_new = max(0, int(raw.get("input_tokens") or 0))
+    elif "promptTokenCount" in raw and "prompt_tokens" not in raw:
+        # Gemini-shaped payload: promptTokenCount already includes the cached prefix.
+        total_prompt = int(raw.get("promptTokenCount") or 0)
+        in_new = max(0, total_prompt - cache_read)
     else:
         total_prompt = int(raw.get("prompt_tokens") or raw.get("input_tokens") or 0)
         in_new = max(0, total_prompt - cache_read - cache_write)
@@ -167,6 +182,8 @@ class _AsyncJsonlWriter:
         self._backups = backups
         self._queue: queue.Queue[dict[str, Any] | None] = queue.Queue(maxsize=2048)
         self._closed = False
+        self._dropped = 0
+        self._drop_logged_at = 0
         self._thread = threading.Thread(
             target=self._worker,
             name="hermes-orchestrate-telemetry-io",
@@ -180,7 +197,18 @@ class _AsyncJsonlWriter:
         try:
             self._queue.put_nowait(record)
         except queue.Full:
-            pass
+            # Silent drops used to make the 24h totals quietly wrong. Count them and say so.
+            self._dropped += 1
+            if self._dropped - self._drop_logged_at >= 100:
+                self._drop_logged_at = self._dropped
+                logger.warning(
+                    "orchestrate telemetry: dropped %d record(s); writer queue is full",
+                    self._dropped,
+                )
+
+    @property
+    def dropped(self) -> int:
+        return self._dropped
 
     def flush(self, timeout: float = 2.0) -> None:
         deadline = time.monotonic() + timeout
@@ -224,8 +252,11 @@ class _AsyncJsonlWriter:
                 line = json.dumps(rec, separators=(",", ":"), ensure_ascii=True) + "\n"
                 with self._path.open("a", encoding="utf-8") as fh:
                     fh.write(line)
-            except OSError:
-                pass
+            except Exception as exc:  # noqa: BLE001 - a bad record must never kill the writer
+                # Only OSError used to be caught, so a single non-serializable record (a bad
+                # `reason`, a hydrated key of the wrong type) killed the thread permanently and
+                # every later record queued up and vanished.
+                logger.debug("orchestrate telemetry: dropped unwritable record (%s)", exc)
             finally:
                 self._queue.task_done()
 
@@ -859,23 +890,47 @@ class TelemetryLedger:
             self._window_events.popleft()
 
     def _hydrate_recent_window(self) -> None:
-        if not self._log_path.exists():
-            return
+        """Rebuild the rolling window from the active file AND its rotated backups.
+
+        Only the active ``telemetry.jsonl`` used to be read, so after a rotation + restart every
+        in-window event sitting in ``.jsonl.1/.2/.3`` was silently lost and ``/tokens 24h``
+        undercounted. Backups are read oldest-first so ordering is preserved.
+        """
         cutoff = time.time() - self.config.rolling_window_seconds
+        sources: list[Path] = []
+        for i in range(self.config.log_backups, 0, -1):
+            backup = self._log_path.with_suffix(f".jsonl.{i}")
+            if backup.exists():
+                sources.append(backup)
+        if self._log_path.exists():
+            sources.append(self._log_path)
+
+        for path in sources:
+            try:
+                with path.open("r", encoding="utf-8", errors="replace") as fh:
+                    for line in fh:
+                        line = line.strip()
+                        if not line:
+                            continue
+                        try:
+                            ev = json.loads(line)
+                            ts = float(ev.get("ts", 0))
+                        except (json.JSONDecodeError, TypeError, ValueError):
+                            # One malformed line (a non-numeric ts, a truncated write) must not
+                            # abort hydration and take the whole telemetry subsystem with it.
+                            continue
+                        if isinstance(ev, dict) and ts >= cutoff:
+                            self._window_events.append(ev)
+            except OSError:
+                continue
+        # Re-sort so events from several files interleave in timestamp order.
         try:
-            with self._log_path.open("r", encoding="utf-8", errors="replace") as fh:
-                for line in fh:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        ev = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
-                    if isinstance(ev, dict) and float(ev.get("ts", 0)) >= cutoff:
-                        self._window_events.append(ev)
-        except OSError:
+            self._window_events = deque(
+                sorted(self._window_events, key=lambda e: float(e.get("ts", 0) or 0))
+            )
+        except Exception:
             pass
+        self._prune_window(cutoff)
 
     def _notify(self, session_id: str | None) -> None:
         cb = self._on_change

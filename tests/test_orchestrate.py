@@ -262,6 +262,9 @@ class TestOrchestratePluginV2(unittest.TestCase):
             subprocess.run(["git", "add", "auth.py"], cwd=repo, check=True)
             subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
 
+        def run_git(r: Path, *args: str) -> None:
+            subprocess.run(["git", *args], cwd=r, check=False, capture_output=True)
+
         def _fake_fp(repo_path: str | None = None) -> tuple[str, str]:
             digest = hashlib.sha256(auth_file.read_bytes()).hexdigest()
             return str(repo), digest
@@ -322,8 +325,10 @@ class TestOrchestratePluginV2(unittest.TestCase):
                 runtime.on_pre_llm_call(conversation_id="c1", parent_session_id="c1", user_message="child")
             )
 
-            blk = runtime.on_pre_tool_call(conversation_id="c1", tool_name="write_file", tool_args={"path": "auth.py"})
-            self.assertEqual(blk["action"], "block")
+            # The per-edit plan gate is gone: an edit is allowed in the high lane before any plan.
+            self.assertIsNone(
+                runtime.on_pre_tool_call(conversation_id="c1", tool_name="write_file", tool_args={"path": "auth.py"})
+            )
 
             res1 = json.loads(
                 gates.sol_plan({"gate": "plan", "goal": "Fix auth", "plan": "1. Edit auth.py"}, conversation_id="c1")
@@ -331,8 +336,11 @@ class TestOrchestratePluginV2(unittest.TestCase):
             self.assertEqual(res1["verdict"], "change")
             self.assertFalse(res1["edits_unblocked"])
             self.assertEqual(res1["judge_tier"], "sol")
-            blk2 = runtime.on_pre_tool_call(conversation_id="c1", tool_name="patch", tool_args={})
-            self.assertEqual(blk2["action"], "block")
+            # A 'change' verdict no longer blocks anything.
+            self.assertIsNone(
+                runtime.on_pre_tool_call(conversation_id="c1", tool_name="patch",
+                                         tool_args={"path": "auth.py", "old_string": "a", "new_string": "b"})
+            )
 
             res2 = json.loads(
                 gates.sol_plan(
@@ -341,9 +349,16 @@ class TestOrchestratePluginV2(unittest.TestCase):
                 )
             )
             self.assertEqual(res2["verdict"], "run")
+            # `edits_unblocked` is now informational: there is no per-edit plan gate.
             self.assertTrue(res2["edits_unblocked"])
             self.assertEqual(res2["budget"]["remaining_today"], 0)
-            self.assertIsNone(runtime.on_pre_tool_call(conversation_id="c1", tool_name="patch", tool_args={}))
+            # An edit is allowed with no plan approval at all — the gate is gone by design.
+            self.assertIsNone(
+                runtime.on_pre_tool_call(
+                    conversation_id="c1", tool_name="patch",
+                    tool_args={"path": "auth.py", "old_string": "a", "new_string": "b"},
+                )
+            )
 
             auth_file.write_text(
                 "import hmac\ndef verify(tok):\n    return hmac.compare_digest(tok, 'ok')\n",
@@ -373,12 +388,24 @@ class TestOrchestratePluginV2(unittest.TestCase):
             self.assertTrue(res3["fallback_used"])
             self.assertEqual(res3["fallback_reason"], "sol_budget_exhausted")
             self.assertEqual(res3["judge_tier"], "fallback_deepseek")
+            released_fp = res3["fingerprint"]
 
+            # THE REGRESSION THIS TEST USED TO MISS: staging the identical change must not void
+            # the release. The old fingerprint hashed `git status` and the staged/unstaged split,
+            # so `git add` alone changed it and every real commit was blocked.
+            run_git(repo, "add", "-A")
+            _, fp_after_add = gitstate.compute_diff_fingerprint(str(repo))
+            self.assertEqual(
+                fp_after_add[:16], released_fp,
+                "staging a byte-identical change must not change the fingerprint",
+            )
+
+            # And the commit is therefore allowed WITHOUT any second sol_check call.
             self.assertIsNone(
                 runtime.on_pre_tool_call(
                     conversation_id="c1",
                     tool_name="terminal",
-                    tool_args={"command": 'git commit -m "harden auth"'},
+                    tool_args={"command": f'git -C "{repo}" commit -m "harden auth"'},
                 )
             )
 
@@ -386,7 +413,7 @@ class TestOrchestratePluginV2(unittest.TestCase):
             blk_void = runtime.on_pre_tool_call(
                 conversation_id="c1",
                 tool_name="terminal",
-                tool_args={"command": 'git commit -m "sneaky"'},
+                tool_args={"command": f'git -C "{repo}" commit -m "sneaky"'},
             )
             self.assertEqual(blk_void["action"], "block")
             self.assertIn("fingerprint mismatch", blk_void["message"])
@@ -431,9 +458,11 @@ class TestOrchestratePluginV2(unittest.TestCase):
         self.assertFalse(self.store.is_enabled())
         self.assertIn("ON", cmd.handle("on", conversation_id="c3"))
         self.assertIn("UNLOCKED", cmd.handle("unlock", conversation_id="c3"))
-        self.assertTrue(self.store.is_unlocked())
+        # Per-conversation now: unlocking c3 must not unlock c4.
+        self.assertTrue(self.store.is_conv_unlocked("c3"))
+        self.assertFalse(self.store.is_conv_unlocked("c4"))
         self.assertIn("ENFORCED", cmd.handle("lock", conversation_id="c3"))
-        self.assertIn("0/2 used", cmd.handle("budget", conversation_id="c3"))
+        self.assertIn("monthly", cmd.handle("budget", conversation_id="c3").lower())
 
         errors: list[Exception] = []
 
@@ -842,11 +871,16 @@ class OrchestrateV3TelemetryTests(unittest.TestCase):
         )
         self.assertNotIn(r["model"], {"recursive/flint-v1.1:free", "reflection/beam-contributor:free"})
 
-        # already-vision-capable tiers are untouched
-        for tier in ("deepseek", "local"):
-            seen.clear()
-            r = provider.route_task({"tier": tier, "goal": "look", "vision_required": True}, cfg)
-            self.assertFalse(seen[-1]["vision_rerouted"], tier)
+        # already-vision-capable tiers: deepseek is trusted statically; local is probed, and with
+        # no reachable Basalt it must NOT be assumed capable (that assumption sent an image to a
+        # text-only quant and the child had to decode the PNG by hand).
+        seen.clear()
+        r = provider.route_task({"tier": "deepseek", "goal": "look", "vision_required": True}, cfg)
+        self.assertFalse(seen[-1]["vision_rerouted"], "deepseek")
+        seen.clear()
+        r = provider.route_task({"tier": "local", "goal": "look", "vision_required": True}, cfg)
+        self.assertTrue(seen[-1]["vision_rerouted"], "local must be probed, not assumed")
+        self.assertEqual(r["model"], "deepseek/deepseek-v4.1-flash")
 
         # a text task still reaches flint
         r = provider.route_task({"agent_role": "coder", "goal": "fix lint"}, cfg)
@@ -975,17 +1009,20 @@ class TestAskUserRelay(unittest.TestCase):
             "stop_count": 0,
         }
         ctx = self._ctx(conv)
-        self.assertIn("SOL ASKED YOU A QUESTION", ctx)
-        self.assertIn("no questions", ctx)
+        # No questions to relay, but the release gate must still be announced.
+        self.assertIn("GATE ACTIVE", ctx)
+        self.assertNotIn("SOL ASKED YOU A QUESTION", ctx)
 
     def test_change_and_run_verdicts_keep_the_old_guidance(self) -> None:
         base = {"lane": "high", "plan_approved": False, "release_verdict": None,
                 "consecutive_failures": 0, "stop_count": 0, "plan_questions": []}
-        self.assertIn("ACTION REQUIRED: File edits",
-                      self._ctx({**base, "plan_verdict": "change"}))
-        self.assertIn("RELEASE VERDICT READY",
-                      self._ctx({**base, "plan_verdict": "run", "plan_approved": True,
-                                 "release_verdict": "release"}))
+        # The per-edit plan gate is gone: a 'change' verdict no longer blocks edits, so the context
+        # must not claim file edits are blocked. The release gate is what remains.
+        change_ctx = self._ctx({**base, "plan_verdict": "change"})
+        self.assertNotIn("ACTION REQUIRED: File edits", change_ctx)
+        self.assertIn("GATE ACTIVE", change_ctx)
+        self.assertIn("Commit it now", self._ctx({**base, "plan_verdict": "run",
+                                                  "release_verdict": "release"}))
 
 
 class TestSolGateQuotaReporting(unittest.TestCase):
@@ -1125,9 +1162,294 @@ class TestOrchestratorMayAsk(unittest.TestCase):
             unlocked=False,
         )
         self.assertIn("ASKING THE USER", ctx)
-        self.assertIn("clarify tool", ctx)
-        self.assertIn("children have no clarify", ctx)
-        self.assertIn("no plugin cap", ctx)
+
+
+class TestMonthlyAllowance(unittest.TestCase):
+    """flint and beam each have 1000 requests/month; exhaustion overflows to paid DeepSeek."""
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="orch_quota_"))
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _provider(self, store: OrchestrateStore) -> OrchestrateDelegationProvider:
+        health = BasaltHealthMonitor()
+        from orchestrate.health import ProbeResult
+        health.check = lambda *a, **k: ProbeResult(  # type: ignore[assignment]
+            url="x", online=True, status_code=200, latency_ms=1, checked_at=0.0
+        )
+        return OrchestrateDelegationProvider(health=health, quota=store)
+
+    def test_atomic_reserve_never_exceeds_the_cap(self) -> None:
+        """8 concurrent reserves against a cap of 3 must grant exactly 3."""
+        store = OrchestrateStore(data_dir=self.tmp / "atomic")
+        granted: list[bool] = []
+        lock = threading.Lock()
+
+        def worker() -> None:
+            res = store.reserve_tier_slot("flint", 3)
+            with lock:
+                granted.append(bool(res["granted"]))
+
+        threads = [threading.Thread(target=worker) for _ in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(sum(granted), 3, f"cap over-granted: {granted}")
+        self.assertEqual(store.quota_status("flint", 3)["used"], 3)
+
+    def test_cap_is_per_model_not_shared(self) -> None:
+        store = OrchestrateStore(data_dir=self.tmp / "per_model")
+        for _ in range(5):
+            store.reserve_tier_slot("flint", 5)
+        self.assertTrue(store.quota_status("flint", 5)["exhausted"])
+        self.assertFalse(store.quota_status("beam", 5)["exhausted"],
+                         "beam has its own 1000; flint's usage must not consume it")
+
+    def test_month_rollover_resets_the_allowance(self) -> None:
+        store = OrchestrateStore(data_dir=self.tmp / "rollover")
+        store.reserve_tier_slot("flint", 2, month="2026-12")
+        store.reserve_tier_slot("flint", 2, month="2026-12")
+        self.assertTrue(store.quota_status("flint", 2, month="2026-12")["exhausted"])
+        self.assertFalse(store.quota_status("flint", 2, month="2027-01")["exhausted"])
+
+    def test_exhaustion_overflows_to_deepseek(self) -> None:
+        store = OrchestrateStore(data_dir=self.tmp / "overflow")
+        provider = self._provider(store)
+        cfg = {"delegation": {"backends": {"orchestrate": {
+            "free_tier_monthly_cap": {"flint": 1, "beam": 1},
+            "free_tier_cap_overflow": "deepseek",
+        }}}}
+        first = provider.route_task({"agent_role": "coder", "goal": "a"}, cfg)
+        self.assertEqual(first["model"], "recursive/flint-v1.1:free")
+        second = provider.route_task({"agent_role": "coder", "goal": "b"}, cfg)
+        self.assertEqual(second["model"], "deepseek/deepseek-v4.1-flash")
+        self.assertIn("cap-overflow", second["label"])
+
+    def test_exhaustion_refuses_when_overflow_disabled(self) -> None:
+        store = OrchestrateStore(data_dir=self.tmp / "refuse")
+        provider = self._provider(store)
+        cfg = {"delegation": {"backends": {"orchestrate": {
+            "free_tier_monthly_cap": {"flint": 1},
+            "free_tier_cap_overflow": "refuse",
+        }}}}
+        provider.route_task({"agent_role": "coder", "goal": "a"}, cfg)
+        with self.assertRaises(DelegationRouteError) as cm:
+            provider.route_task({"agent_role": "coder", "goal": "b"}, cfg)
+        self.assertIn("exhausted", str(cm.exception))
+
+    def test_budget_command_shows_monthly_headroom(self) -> None:
+        store = OrchestrateStore(data_dir=self.tmp / "cmd")
+        cmd = OrchestrateCommand(store=store, get_settings=lambda: load_settings(
+            {"delegation": {"backends": {"orchestrate": {
+                "free_tier_monthly_cap": {"flint": 1000, "beam": 1000}}}}}
+        ), health=BasaltHealthMonitor())
+        out = cmd.handle("budget", conversation_id="c")
+        self.assertIn("flint: 0/1000", out)
+        self.assertIn("beam: 0/1000", out)
+
+
+class TestGateScope(unittest.TestCase):
+    """Gates must follow the governed conversation and fail closed, not text-match."""
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="orch_scope_"))
+        self.store = OrchestrateStore(data_dir=self.tmp / "s")
+        self.runtime = OrchestrateRuntime(
+            store=self.store,
+            get_settings=lambda: load_settings(
+                {"delegation": {"backends": {"orchestrate": {}}}}),
+            health=BasaltHealthMonitor(),
+        )
+        self.store.update_conv("parent", lane="high")
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_unlock_is_per_conversation(self) -> None:
+        self.store.set_conv_unlocked("other", True)
+        blocked = self.runtime.on_pre_tool_call(
+            conversation_id="parent", tool_name="execute_code", tool_args={"code": "1"}
+        )
+        self.assertEqual(blocked["action"], "block",
+                         "another conversation's unlock must not disarm this one")
+
+    def test_subagent_inherits_the_parent_lane(self) -> None:
+        denied = self.runtime.on_pre_tool_call(
+            conversation_id="child-conv", parent_session_id="parent",
+            tool_name="write_file", tool_args={"path": "x.py"},
+        )
+        # write_file is allowed (no plan gate) but the code tool below proves inheritance.
+        self.assertIsNone(denied)
+        denied = self.runtime.on_pre_tool_call(
+            conversation_id="child-conv", parent_session_id="parent",
+            tool_name="execute_code", tool_args={"code": "open('x','w')"},
+        )
+        self.assertEqual(denied["action"], "block",
+                         "a child of a gated parent must inherit the gate")
+        # And a child whose parent is NOT gated is not blocked.
+        self.store.update_conv("std-parent", lane="standard")
+        self.assertIsNone(
+            self.runtime.on_pre_tool_call(
+                conversation_id="child2", parent_session_id="std-parent",
+                tool_name="execute_code", tool_args={"code": "x"},
+            )
+        )
+
+    def test_code_tools_are_blocked_in_the_high_lane(self) -> None:
+        for tool in ("execute_code", "python_repl"):
+            out = self.runtime.on_pre_tool_call(
+                conversation_id="parent", tool_name=tool, tool_args={"code": "x"}
+            )
+            self.assertEqual(out["action"], "block", tool)
+
+    def test_shell_is_deny_by_default(self) -> None:
+        for cmd in ("echo x > f.py", "sed -i 's/a/b/' f.py", "python -c 'open(1)'", "rm -rf build"):
+            out = self.runtime.on_pre_tool_call(
+                conversation_id="parent", tool_name="terminal", tool_args={"command": cmd}
+            )
+            self.assertEqual(out["action"], "block", cmd)
+        for cmd in ("git status", "ls -la", "python -m pytest -q", "git log --oneline -5"):
+            self.assertIsNone(
+                self.runtime.on_pre_tool_call(
+                    conversation_id="parent", tool_name="terminal", tool_args={"command": cmd}
+                ),
+                cmd,
+            )
+
+    def test_commit_matcher_catches_wrappers_and_paths(self) -> None:
+        from orchestrate.rules import is_commit_or_push
+        pat = load_settings(None).commit_command_pattern
+        wrapper = load_settings(None).shell_wrapper_pattern
+        for cmd in ('git commit -m x', '  git commit -m x', "bash -c 'git commit -m x'",
+                    '/usr/bin/git commit -m x', 'git ci -m x', 'git push origin main'):
+            self.assertTrue(is_commit_or_push(cmd, pat, wrapper), cmd)
+
+
+class TestEscalationRealPayloads(unittest.TestCase):
+    """Escalation must read the keys Hermes actually sends."""
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="orch_esc_"))
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_failure_is_recorded_from_child_status(self) -> None:
+        from orchestrate.telemetry import TaskEscalationTracker, TelemetryConfig, TelemetryLedger
+
+        cfg = TelemetryConfig(data_dir=self.tmp / "e")
+        ledger = TelemetryLedger(cfg)
+        self.addCleanup(ledger.close)
+        tracker = TaskEscalationTracker(cfg, ledger)
+        tracker.on_subagent_start(
+            parent_session_id="p1", child_subagent_id="sa-1", child_session_id="c1",
+            child_role="scout", child_goal="map files",
+        )
+        tracker.on_subagent_stop(
+            parent_session_id="p1", child_subagent_id="sa-1", child_session_id="c1",
+            child_role="scout", child_status="failed",
+        )
+        tier, escalated = tracker.resolve_route(
+            session_id="p1", conversation_id="p1",
+            task={"goal": "map files"}, requested_tier="local", role_hint="scout",
+        )
+        self.assertTrue(escalated, "a failed child must escalate its retry")
+        # local -> flint is one rung; the old bug jumped local failures straight to deepseek.
+        self.assertEqual(tier, "flint")
+
+    def test_unknown_tier_does_not_jump_to_the_top(self) -> None:
+        from orchestrate.telemetry import TaskEscalationTracker, TelemetryConfig, TelemetryLedger
+
+        cfg = TelemetryConfig(data_dir=self.tmp / "j")
+        ledger = TelemetryLedger(cfg)
+        self.addCleanup(ledger.close)
+        tracker = TaskEscalationTracker(cfg, ledger)
+        # A bare role name must resolve through its default tier, never the ladder's end.
+        self.assertEqual(tracker.next_tier("scout"), "flint")
+        self.assertIsNone(tracker.next_tier("deepseek"))
+
+
+class TestTelemetryHygiene(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="orch_hyg_"))
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_24h_window_reads_rotated_backups(self) -> None:
+        import time as _time
+        from orchestrate.telemetry import TelemetryConfig, TelemetryLedger
+
+        cfg = TelemetryConfig(data_dir=self.tmp / "rot", max_log_bytes=65536, log_backups=3)
+        TelemetryLedger(cfg).close()
+        base = Path(cfg.resolved_data_dir())
+        now = _time.time()
+
+        def ev(ts: float, n: int) -> str:
+            return json.dumps({
+                "type": "api_call", "ts": ts, "route_key": "r", "label": "Orchestrator",
+                "model": "deepseek/deepseek-v4.1-flash", "kind": "orchestrator",
+                "in_new": n, "cache_read": 0, "cache_write": 0, "out": 10, "reasoning": 0,
+            }) + "\n"
+
+        (base / "telemetry.jsonl.1").write_text(ev(now - 60, 1000), encoding="utf-8")
+        (base / "telemetry.jsonl").write_text(ev(now - 30, 500), encoding="utf-8")
+        ledger = TelemetryLedger(cfg)
+        self.addCleanup(ledger.close)
+        self.assertEqual(ledger.snapshot(window="24h")["totals"]["in_new"], 1500)
+
+    def test_solar_mini_is_not_classified_as_sol(self) -> None:
+        from orchestrate.telemetry import TelemetryConfig
+
+        cfg = TelemetryConfig()
+        self.assertFalse(cfg.is_primary_model("upstage/solar-mini4:free"))
+        self.assertFalse(cfg.is_paid_model("upstage/solar-mini4:free"))
+        self.assertTrue(cfg.is_primary_model("gpt-6.2-sol"))
+        self.assertTrue(cfg.is_primary_model("openai/gpt-6.2-sol"))
+
+    def test_unrelated_untracked_file_does_not_authorize_a_push(self) -> None:
+        """A leftover diff must not release a push of a commit that was never reviewed."""
+        repo = self.tmp / "pushrepo"
+        repo.mkdir()
+        for args in (("init", "-q", "-b", "main"), ("config", "user.email", "t@t.t"),
+                     ("config", "user.name", "t")):
+            subprocess.run(["git", *args], cwd=repo, capture_output=True)
+        (repo / "a.py").write_text("1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "-A"], cwd=repo, capture_output=True)
+        subprocess.run(["git", "commit", "-qm", "init"], cwd=repo, capture_output=True)
+
+        store = OrchestrateStore(data_dir=self.tmp / "ps")
+        runtime = OrchestrateRuntime(
+            store=store,
+            get_settings=lambda: load_settings({"delegation": {"backends": {"orchestrate": {}}}}),
+            health=BasaltHealthMonitor(),
+        )
+        store.update_conv("p", lane="high", release_repo_path=str(repo))
+        out = runtime.on_pre_tool_call(
+            conversation_id="p", tool_name="terminal",
+            tool_args={"command": f'git -C "{repo}" push origin main'},
+        )
+        self.assertEqual(out["action"], "block")
+
+    def test_risk_regex_ignores_quoted_scout_output(self) -> None:
+        from orchestrate.rules import detect_high_risk
+        from orchestrate.settings import load_settings as _ls
+
+        pats = _ls(None).high_risk_patterns
+        # Today's actual false positive: the word appeared in a quoted audit table.
+        quoted = (
+            "Here are the findings.\n\n"
+            "| Sev | Issue |\n| --- | --- |\n| A | auth token handling |\n\n"
+            "```python\nrotate the api_key secret\n```\n"
+        )
+        self.assertIsNone(detect_high_risk(quoted, pats))
+        # A real request still raises.
+        self.assertIsNotNone(detect_high_risk("rotate the production api key now", pats))
+        self.assertIsNone(detect_high_risk("add a note about the authorization header", pats))
+        self.assertIsNone(detect_high_risk("update the release notes", pats))
 
 
 if __name__ == "__main__":

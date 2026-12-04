@@ -115,12 +115,18 @@ DEFAULT_SHELL_TOOLS: list[str] = [
 ]
 
 DEFAULT_HIGH_RISK_PATTERNS: list[str] = [
-    r"\b(migration|migrate|alembic|prisma\s+migrate|schema\s+change|drop\s+table|alter\s+table)\b",
-    r"\b(auth|authentication|authorization|oauth|jwt|session\s+token|rbac|acl|permission)\b",
-    r"\b(secret|api[_\s-]?key|credential|password|encryption|kms|private\s+key)\b",
-    r"\b(billing|payment|stripe|invoice|ledger|refund|payout|wallet|money|charge)\b",
-    r"\b(deploy|deployment|production|prod\s+db|terraform|kubernetes|helm|release\s+pipeline)\b",
-    r"\b(delete\s+user|purge|wipe|truncate|irreversible)\b",
+    # Each pattern requires an ACTION context, not just the topic word. The old "auth" pattern
+    # matched "rename auth.py" and "authorization header docs" and auto-raised the lane on prose
+    # that carried no risk. These require the thing being changed to be the security surface.
+    r"\b(migration|migrate)\b[^.\n]{0,40}\b(run|create|apply|revert|drop|alter|schema|table|db|database)\b",
+    r"\b(run|create|apply|write|add|new)\b[^.\n]{0,40}\b(migration|schema\s+change|alter\s+table|drop\s+table)\b",
+    r"\b(auth|authentication|authorization|oauth|jwt|rbac|acl)\b[^.\n]{0,40}\b(flow|scheme|login|logout|token|credential|password|permission|secret|bypass|policy|middleware)\b",
+    r"\b(rotate|revoke|reset|change|store|hash|encrypt)\b[^.\n]{0,30}\b(password|credential|api[_ -]?key|secret|private\s+key|session\s+token)\b",
+    r"\b(secret|api[_ -]?key|credential|private\s+key)\b[^.\n]{0,30}\b(rotate|revoke|commit|expose|leak|log|store|encrypt)\b",
+    r"\b(billing|payment|stripe|invoice|refund|payout|wallet|charge)\b[^.\n]{0,40}\b(charge|refund|payout|money|amount|price|card|transaction|process|implement)\b",
+    r"\b(deploy|deployment|release)\b[^.\n]{0,30}\b(to|into)\s+(prod|production|live)\b",
+    r"\b(deploy|terraform|kubernetes|helm)\b[^.\n]{0,40}\b(apply|run|push|rollout|cluster|production)\b",
+    r"\b(delete\s+user|purge|wipe|truncate\s+table|irreversible|rm\s+-rf\s+/)\b",
 ]
 
 DEFAULT_TEST_COMMAND_PATTERN = (
@@ -137,10 +143,32 @@ DEFAULT_TEST_COMMAND_PATTERN = (
 )
 
 DEFAULT_COMMIT_COMMAND_PATTERN = (
-    r"(?i)(?:^|[;&|]\s*|\$\()git(?:\.exe)?"
-    r'(?:\s+(?:-[Cc]\s+(?:"[^"]+"|\'[^\']+\'|\S+)|--git-dir(?:=|\s+)\S+|--work-tree(?:=|\s+)\S+|--no-pager))*'
-    r"\s+(?:commit|push)\b"
+    r"(?i)(?:^|[;&|]\s*)\s*"
+    r"(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*"          # leading VAR=value assignments
+    r"(?:(?:\S*/)?git(?:\.exe)?)"                   # bare, /usr/bin/git, .\git.exe
+    r'(?:\s+(?:-[Cc]\s+(?:"[^"]+"|\'[^\']+\'|\S+)|--git-dir(?:=| \S+)|--work-tree(?:=| \S+)|--no-pager))*'
+    r"\s+(?:commit|push|ci)\b"
 )
+
+# Shells that wrap a command in `-c '<cmd>'`. The gate unwraps ONE level of these before matching,
+# so `bash -c 'git commit -m x'` is caught. Deeper nesting is denied by the read-only allowlist.
+SHELL_WRAPPER_PATTERN = r"(?i)^\s*(?:ba|z|fi|k|da)?sh(?:\.exe)?\s+-[a-z]*c\s+(.+)$"
+
+# Read-only commands permitted while the high-lane plan gate is active. Deny-by-default: anything
+# not matched here is blocked, so a write command that this list does not know about fails closed.
+DEFAULT_READONLY_COMMANDS: list[str] = [
+    r"^\s*git(?:\s+(?:status|log|diff|show|rev-parse|ls-files|branch|remote|tag|describe|config\s+--get|blame|shortlog|cat-file|show-ref|for-each-ref|stash\s+list|reflog))",
+    r"^\s*(?:ls|dir|pwd|cat|head|tail|wc|rg|grep|find|fd|file|stat|du|df|which|whereis|type|echo|env|set|uname|tree|jq|sort|uniq|column|date|whoami|hostname)\b",
+    r"^\s*(?:python[0-9.]*(?:\.exe)?|py)\s+-m\s+(?:pytest|unittest|mypy|ruff|py_compile)\b",
+    r"^\s*(?:npm|pnpm|yarn|bun)(?:\.cmd|\.exe)?\s+(?:test|run\s+(?:test|build|typecheck|lint|check))\b",
+    r"^\s*(?:cargo|go|dotnet)\s+(?:test|check|build|vet|clippy)\b",
+    r"^\s*(?:npx|vitest|jest|mocha|playwright|cypress|tsc|eslint|prettier)\b",
+    r"^\s*hermes(?:\s+plugins\s+(?:validate|doctor))",
+    r"^\s*(?:cd|pushd)\s+[^;&|]*$",
+]
+
+# Tools whose arguments carry executable source rather than a path. They are gated like an edit tool.
+DEFAULT_CODE_TOOLS: list[str] = ["execute_code", "python_repl", "run_code", "code_interpreter"]
 
 
 @dataclass
@@ -156,7 +184,13 @@ class OrchestrateSettings:
     pass_context_length_in_route: bool = False
     tiers: list[dict[str, Any]] = field(default_factory=lambda: [dict(t) for t in DEFAULT_TIERS])
     role_default_tiers: dict[str, str] = field(default_factory=lambda: dict(ROLE_DEFAULT_TIERS))
-    free_tier_request_cap: int = 1000
+    # Free tiers are metered by the provider per calendar month, independently per model.
+    # {tier: cap}; 0 = unlimited. Enforced at dispatch by store.reserve_tier_slot().
+    free_tier_monthly_cap: dict[str, int] = field(
+        default_factory=lambda: {"flint": 1000, "beam": 1000}
+    )
+    # Where a capped free tier overflows: a tier name, or "" to refuse the task outright.
+    free_tier_cap_overflow: str = "deepseek"
     local_fail_threshold: int = 2
     deepseek_fail_threshold: int = 2
     sol_task: str = "orchestrate_sol"
@@ -167,12 +201,16 @@ class OrchestrateSettings:
     sol_budget_per_week: int = 0
     # Response-model substrings that prove a call was answered by the Sol gate rather than by the
     # auxiliary ladder's silent fallback to the main provider (Sol 429s on an exhausted plan).
-    sol_model_patterns: list[str] = field(default_factory=lambda: ["sol"])
+    # Matched against model-id segments, so `solar-mini` is NOT Sol.
+    sol_model_patterns: list[str] = field(default_factory=lambda: ["gpt-6.2-sol"])
     edit_tools: list[str] = field(default_factory=lambda: list(DEFAULT_EDIT_TOOLS))
+    code_tools: list[str] = field(default_factory=lambda: list(DEFAULT_CODE_TOOLS))
     shell_tools: list[str] = field(default_factory=lambda: list(DEFAULT_SHELL_TOOLS))
+    readonly_commands: list[str] = field(default_factory=lambda: list(DEFAULT_READONLY_COMMANDS))
     high_risk_patterns: list[str] = field(default_factory=lambda: list(DEFAULT_HIGH_RISK_PATTERNS))
     test_command_pattern: str = DEFAULT_TEST_COMMAND_PATTERN
     commit_command_pattern: str = DEFAULT_COMMIT_COMMAND_PATTERN
+    shell_wrapper_pattern: str = SHELL_WRAPPER_PATTERN
     max_diff_chars: int = 24000
     max_output_chars: int = 8000
     enabled_by_default: bool = True
@@ -250,6 +288,19 @@ def load_settings(raw_config: Any = None) -> OrchestrateSettings:
             merged[str(k)] = str(v)
         s.role_default_tiers = merged
 
+    if isinstance(block.get("free_tier_monthly_cap"), dict):
+        caps: dict[str, int] = {}
+        for k, v in block["free_tier_monthly_cap"].items():
+            try:
+                caps[str(k)] = max(0, int(v))
+            except (TypeError, ValueError):
+                continue
+        s.free_tier_monthly_cap = caps
+    if "free_tier_cap_overflow" in block:
+        s.free_tier_cap_overflow = str(block.get("free_tier_cap_overflow") or "")
+    # `free_tier_request_cap` was display-only and is superseded by free_tier_monthly_cap.
+    # Accepted and ignored so an existing config does not fail to load.
+
     sol_budget = block.get("sol_budget")
     if isinstance(sol_budget, dict):
         if "per_day" in sol_budget:
@@ -258,7 +309,8 @@ def load_settings(raw_config: Any = None) -> OrchestrateSettings:
             s.sol_budget_per_week = max(0, int(sol_budget["per_week"]))
 
     if "free_tier_request_cap" in block:
-        s.free_tier_request_cap = max(0, int(block["free_tier_request_cap"]))
+        # Superseded by free_tier_monthly_cap; accepted and ignored for backwards compatibility.
+        pass
 
     esc = block.get("escalation")
     if isinstance(esc, dict):

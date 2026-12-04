@@ -31,6 +31,26 @@ def _week_key(now: dt.datetime | None = None) -> str:
     return f"{iso_year}-W{iso_week:02d}"
 
 
+def _month_key(now: dt.datetime | None = None) -> str:
+    """UTC calendar month, e.g. ``2026-12``. Free-tier allowances reset on this boundary."""
+    now = now or _utc_now()
+    return now.strftime("%Y-%m")
+
+
+def _next_month_start(now: dt.datetime | None = None) -> str:
+    now = now or _utc_now()
+    year, month = now.year, now.month
+    if month == 12:
+        year, month = year + 1, 1
+    else:
+        month += 1
+    return f"{year:04d}-{month:02d}-01"
+
+
+#: Public alias: the reset date is useful to commands and to status output.
+next_month_start = _next_month_start
+
+
 def resolve_data_dir(plugin_name: str = "orchestrate", override_dir: Path | str | None = None) -> Path:
     if override_dir is not None:
         p = Path(override_dir)
@@ -129,27 +149,50 @@ class OrchestrateStore:
             self._write_json_atomic(self._state_path, root)
 
     def is_unlocked(self) -> bool:
-        with self._lock:
-            if self.ctx_state is not None:
-                val = self.ctx_state.get("unlocked", default=None)
-                if val is not None:
-                    return bool(val)
-            return bool(self._load_root().get("unlocked", False))
+        """Deprecated: process-wide unlock. Always False; use :meth:`is_conv_unlocked`."""
+        return False
 
     def set_unlocked(self, unlocked: bool) -> None:
+        """Deprecated no-op kept so old call sites fail closed instead of unlocking everything."""
+        return None
+
+    def is_conv_unlocked(self, conv_id: str) -> bool:
+        """Whether THIS conversation may bypass the high-lane gates."""
         with self._lock:
-            if self.ctx_state is not None:
-                self.ctx_state.set("unlocked", bool(unlocked))
+            return bool(self.get_conv(conv_id).get("unlocked", False))
+
+    def set_conv_unlocked(self, conv_id: str, unlocked: bool) -> None:
+        with self._lock:
+            self.update_conv(conv_id, unlocked=bool(unlocked))
+
+    def migrate_global_unlock(self, conv_id: str | None = None) -> str:
+        """One-time migration of the legacy process-wide ``unlocked`` root flag.
+
+        The old flag is cleared unconditionally so it can never re-arm a gateway-wide bypass. When
+        it was set, the exception is transferred to ``conv_id`` only if a single conversation was
+        named; otherwise it is dropped (fail closed) and the caller learns which happened.
+        """
+        with self._lock:
             root = self._load_root()
-            root["unlocked"] = bool(unlocked)
+            if "unlocked" not in root:
+                return "absent"
+            was_set = bool(root.pop("unlocked"))
             self._write_json_atomic(self._state_path, root)
+            if not was_set:
+                return "cleared"
+            if not conv_id:
+                return "dropped_no_target"
+            self.update_conv(conv_id, unlocked=True)
+            return "transferred"
 
     def _default_conv(self) -> dict[str, Any]:
         return {
             "lane": "standard",
             "lane_reason": "default",
             "auto_raised": False,
-            "auto_raise_announced": False,
+            # Per-conversation gate bypass. The legacy global flag in the state root is migrated
+            # here on first load and then never applied process-wide again.
+            "unlocked": False,
             "plan_approved": False,
             "plan_verdict": None,
             "plan_summary": "",
@@ -231,13 +274,79 @@ class OrchestrateStore:
     def _load_budget(self) -> dict[str, Any]:
         data = self._read_json(
             self._budget_path,
-            {"daily": {}, "weekly": {}, "total": 0, "tier_requests": {}},
+            {"daily": {}, "weekly": {}, "total": 0, "tier_requests": {}, "tier_requests_month": {}},
         )
         data.setdefault("daily", {})
         data.setdefault("weekly", {})
         data.setdefault("total", 0)
         data.setdefault("tier_requests", {})
+        data.setdefault("tier_requests_month", {})
         return data
+
+    # -- monthly free-tier allowance ------------------------------------------
+    def month_tier_usage(self, month: str | None = None) -> dict[str, int]:
+        """Per-tier request counts for a UTC month (default: the current one)."""
+        with self._lock:
+            data = self._load_budget()
+            raw = data["tier_requests_month"].get(month or _month_key(), {})
+            return {str(k): int(v) for k, v in (raw or {}).items()} if isinstance(raw, dict) else {}
+
+    def quota_status(self, tier: str, cap: int, month: str | None = None) -> dict[str, Any]:
+        """Read-only view of one tier's monthly allowance."""
+        mk = month or _month_key()
+        used = self.month_tier_usage(mk).get(tier, 0)
+        capped = cap > 0
+        remaining = max(0, cap - used) if capped else None
+        return {
+            "tier": tier,
+            "month": mk,
+            "used": used,
+            "cap": cap,
+            "capped": capped,
+            "remaining": remaining,
+            "exhausted": bool(capped and used >= cap),
+            "resets": _next_month_start(),
+        }
+
+    def reserve_tier_slot(self, tier: str, cap: int, month: str | None = None) -> dict[str, Any]:
+        """Atomically claim one request against a tier's monthly allowance.
+
+        Read-compare-increment happens under one lock so two concurrent children cannot both take
+        the last slot *within this process*. Across processes this is last-write-wins on the JSON
+        file; the same reservation is mirrored into the ledger so drift is detectable.
+
+        ``cap`` of 0 means unlimited and always reserves. A reservation that is never used (the
+        dispatch failed before reaching the provider) still counts, because retries of failed
+        tasks genuinely consume provider requests.
+        """
+        mk = month or _month_key()
+        with self._lock:
+            data = self._load_budget()
+            months = data["tier_requests_month"]
+            bucket = months.setdefault(mk, {})
+            if not isinstance(bucket, dict):
+                bucket = months[mk] = {}
+            used = int(bucket.get(tier, 0))
+            capped = cap > 0
+            granted = (not capped) or used < cap
+            if granted:
+                bucket[tier] = used + 1
+                used += 1
+            # Keep a rolling year of month buckets.
+            if len(months) > 12:
+                for old_key in sorted(months)[:-12]:
+                    months.pop(old_key, None)
+            self._write_json_atomic(self._budget_path, data)
+            return {
+                "granted": granted,
+                "tier": tier,
+                "month": mk,
+                "used": used,
+                "cap": cap,
+                "capped": capped,
+                "remaining": max(0, cap - used) if capped else None,
+                "resets": _next_month_start(),
+            }
 
     def budget_status(self, per_day: int, per_week: int) -> dict[str, Any]:
         """Sol spend counters, with ``per_day``/``per_week`` of 0 meaning "no plugin cap".

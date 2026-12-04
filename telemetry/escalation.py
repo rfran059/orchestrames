@@ -8,6 +8,7 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
+from ..settings import ROLE_DEFAULT_TIERS
 from .config import TelemetryConfig
 from .ledger import TelemetryLedger
 
@@ -42,21 +43,36 @@ class TaskEscalationTracker:
         head = str(label).split("(", 1)[0].split(":", 1)[0].strip().lower()
         return head or fallback
 
+    @staticmethod
+    def _pick(payload: dict[str, Any], *keys: str) -> Any:
+        """First non-empty value among ``keys``.
+
+        Hermes fires ``subagent_start``/``subagent_stop`` with ``child_session_id``,
+        ``child_subagent_id``, ``child_role``, ``child_goal`` and ``child_status``
+        (agent/subagents/spawn.py, agent/subagents/results.py). The bare names are kept as
+        fallbacks so older hosts and the plugin's own tests keep working.
+        """
+        for key in keys:
+            value = payload.get(key)
+            if value not in (None, "", 0):
+                return value
+        return None
+
     def on_subagent_start(self, **kwargs: Any) -> None:
         parent_sid = self._ledger.resolve_root_session(
-            kwargs.get("parent_session_id"),
-            conversation_id=kwargs.get("conversation_id"),
+            self._pick(kwargs, "parent_session_id"),
+            conversation_id=self._pick(kwargs, "conversation_id"),
         )
         child_id = str(
-            kwargs.get("child_subagent_id")
-            or kwargs.get("task_id")
-            or kwargs.get("child_session_id")
-            or ""
+            self._pick(kwargs, "child_subagent_id", "task_id", "child_session_id") or ""
         )
-        role = str(kwargs.get("agent_role") or kwargs.get("child_role") or "")
-        label = str(kwargs.get("label") or kwargs.get("route_label") or role or "subagent")
-        tier = str(kwargs.get("tier") or self._tier_from_label(label, fallback="local"))
-        goal = str(kwargs.get("child_goal") or kwargs.get("goal") or "")
+        role = str(self._pick(kwargs, "child_role", "agent_role") or "")
+        label = str(self._pick(kwargs, "label", "route_label", "child_role", "agent_role") or role or "subagent")
+        tier = str(
+            self._pick(kwargs, "tier")
+            or self._tier_from_label(label, fallback="local")
+        )
+        goal = str(self._pick(kwargs, "child_goal", "goal") or "")
         if not child_id:
             return
         fp = self.fingerprint(goal, role or label)
@@ -65,18 +81,17 @@ class TaskEscalationTracker:
 
     def on_subagent_stop(self, **kwargs: Any) -> None:
         child_id = str(
-            kwargs.get("child_subagent_id")
-            or kwargs.get("task_id")
-            or kwargs.get("child_session_id")
-            or ""
+            self._pick(kwargs, "child_subagent_id", "task_id", "child_session_id") or ""
         )
         parent_sid = self._ledger.resolve_root_session(
-            kwargs.get("parent_session_id") or kwargs.get("child_session_id"),
-            conversation_id=kwargs.get("conversation_id"),
+            self._pick(kwargs, "parent_session_id", "child_session_id"),
+            conversation_id=self._pick(kwargs, "conversation_id"),
         )
-        status = str(kwargs.get("status") or "ok").lower()
-        error = kwargs.get("error") or kwargs.get("error_message")
-        exhausted = bool(kwargs.get("exhausted_turns") or kwargs.get("max_iterations_reached"))
+        status = str(self._pick(kwargs, "child_status", "status") or "ok").lower()
+        error = self._pick(kwargs, "error", "error_message")
+        exhausted = bool(
+            self._pick(kwargs, "exhausted_turns", "max_iterations_reached")
+        )
         verified = kwargs.get("verified")
 
         ok = (
@@ -91,13 +106,18 @@ class TaskEscalationTracker:
             if meta is not None:
                 parent_sid, fp, tier_name, route_label = meta
             else:
-                role = str(kwargs.get("agent_role") or kwargs.get("child_role") or "")
-                route_label = str(kwargs.get("label") or kwargs.get("route") or role or "subagent")
+                role = str(self._pick(kwargs, "child_role", "agent_role") or "")
+                route_label = str(
+                    self._pick(kwargs, "label", "route", "child_role", "agent_role") or "subagent"
+                )
                 tier_name = str(
-                    kwargs.get("tier") or self._tier_from_label(route_label, fallback="local")
+                    self._pick(kwargs, "tier")
+                    or self._tier_from_label(route_label, fallback="")
+                    or role
+                    or "local"
                 )
                 fp = self.fingerprint(
-                    kwargs.get("child_goal") or kwargs.get("goal"),
+                    self._pick(kwargs, "child_goal", "goal"),
                     role or route_label,
                 )
 
@@ -122,11 +142,22 @@ class TaskEscalationTracker:
         )
 
     def next_tier(self, current_tier: str) -> str | None:
+        """The rung above ``current_tier``.
+
+        An unrecognised name (a bare role like ``scout`` that leaked in as a tier) is resolved to
+        that role's default tier first. It must never fall through to the END of the ladder, which
+        would silently jump a local failure straight to the most expensive tier.
+        """
         ladder = self._config.escalation_ladder
+        tier = str(current_tier or "").strip().lower()
+        if tier not in ladder:
+            role_tier = ROLE_DEFAULT_TIERS.get(tier)
+            if role_tier:
+                tier = role_tier
         try:
-            idx = ladder.index(current_tier)
+            idx = ladder.index(tier)
         except ValueError:
-            return ladder[-1] if ladder else None
+            return ladder[0] if ladder else None
         if idx + 1 < len(ladder):
             return ladder[idx + 1]
         return None

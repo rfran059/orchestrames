@@ -8,7 +8,7 @@ All models run on Hermes's native default **medium** thinking (no `reasoning_eff
 
 | Tier | Role (`agent_role`) | Model ID | Context Window | Behavior |
 |---|---|---|---|---|
-| **0: Local** | `scout`, `worker` | `swift15-iq3_xxs-np8-65k` | `65,536` (×8 slots) | Read-only research, explicitly mapped edits, **and image input**. Auto-probed at `http://127.0.0.1:8081/v1/models` |
+| **0: Local** | `scout`, `worker` | `swift15-iq3_xxs-np8-65k` | `65,536` (×8 slots) | Read-only research, explicitly mapped edits. Image input only when the resident model supports it (probed live, not assumed). Auto-probed at `http://127.0.0.1:8081/v1/models` |
 | **1: Free Coder** | `coder` (+ `worker` when Basalt offline) | `recursive/flint-v1.1:free` | `262,144` | Multi-turn coding loops, tests, lint/build fixes, simple bugs. **Text only** |
 | **2: Free Thinker** | `thinker` (+ `scout` when Basalt offline) | `reflection/beam-contributor:free` | `1,000,000` | Moderate debugging, multi-file refactors, 1M synthesis. **Text only** |
 | **3: Paid Core** | Main session + `specialist`, `reviewer` | `deepseek/deepseek-v4.1-flash` | `1,000,000` | Orchestrator, hardest thinking before Sol, vision/UI, escalations, adversarial review |

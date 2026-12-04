@@ -7,7 +7,7 @@ from typing import Any, Callable
 
 from .health import BasaltHealthMonitor
 from .settings import OrchestrateSettings
-from .store import OrchestrateStore
+from .store import OrchestrateStore, next_month_start
 from .telemetry.commands import handle_tokens_command
 
 _HELP = """/orchestrate commands:
@@ -86,27 +86,28 @@ class OrchestrateCommand:
             return "Orchestrate mode is now OFF. Turn context injection and high-lane blocks are paused."
 
         if sub == "unlock":
-            self.store.set_unlocked(True)
+            # Per-conversation: a process-wide bypass used to disarm the gates for every session.
+            self.store.migrate_global_unlock(conv_id)
+            self.store.set_conv_unlocked(conv_id, True)
             self.store.append_ledger("gates_unlocked", conv_id=conv_id)
-            return "High-lane edit and commit gates are UNLOCKED. Run /orchestrate lock to re-enable."
+            return f"High-lane gates UNLOCKED for this conversation only ({conv_id}). Run /orchestrate lock to re-enable."
 
         if sub == "lock":
-            self.store.set_unlocked(False)
+            self.store.set_conv_unlocked(conv_id, False)
             self.store.append_ledger("gates_locked", conv_id=conv_id)
-            return "High-lane edit and commit gates are ENFORCED."
+            return f"High-lane gates ENFORCED again for this conversation ({conv_id})."
 
         if sub == "lane":
-            if not rest or rest[0].lower() not in ("quick", "standard", "high"):
-                return "Usage: /orchestrate lane <quick|standard|high>"
-            target = rest[0].lower()
-            updates: dict[str, Any] = {"lane": target, "lane_reason": "user_command"}
-            if target == "high":
-                updates.update({"plan_approved": False, "release_verdict": None, "release_fingerprint": None})
-            self.store.update_conv(conv_id, **updates)
-            self.store.append_ledger("lane_change", conv_id=conv_id, to_lane=target, reason="user_command")
-            return f"Lane set to '{target}' for session {conv_id}."
+            return self._set_lane(conv_id, rest)
 
         if sub == "reset":
+            conv = self.store.get_conv(conv_id)
+            # Resetting used to silently drop a gated high lane, which is a way around the guard.
+            if conv.get("lane") == "high" and not self.store.is_conv_unlocked(conv_id):
+                return (
+                    "Refusing to reset: this conversation is in the high-risk lane and its gates are "
+                    "still enforced. Run /orchestrate unlock first (or commit the released change)."
+                )
             self.store.reset_conv(conv_id)
             if self.telemetry is not None:
                 self.telemetry.ledger.reset_session(session_id=session_id, conversation_id=conv_id)
@@ -114,45 +115,97 @@ class OrchestrateCommand:
             return f"Reset lane, gates, failure counter, and token telemetry for session {conv_id}."
 
         if sub == "budget":
-            if rest and rest[0].lower() in ("reset", "reset-all"):
-                include_tiers = rest[0].lower() == "reset-all"
-                self.store.reset_budget(include_tiers=include_tiers)
-                return (
-                    "Sol budget and tier dispatch counters reset to 0."
-                    if include_tiers
-                    else "Sol budget counters reset to 0."
-                )
-            b = self.store.budget_status(settings.sol_budget_per_day, settings.sol_budget_per_week)
-            tc = self.store.tier_request_counts()
-            cap = settings.free_tier_request_cap
-            cap_str = f"/{cap}" if cap > 0 else ""
-            if b.get("unlimited"):
-                budget_block = (
-                    f"GPT 6.2 Sol spend (no plugin cap — the provider quota is the only limit):\n"
-                    f"  Today ({b['day']}): {b['used_today']} calls\n"
-                    f"  Week  ({b['week']}): {b['used_week']} calls\n"
-                    f"  All-time Sol calls: {b['total_all_time']}\n"
-                    f"  Every sol_plan/sol_check call tries Sol directly. If the plan is rate\n"
-                    f"  limited, the result is marked fallback_quota / sol_unavailable."
-                )
-            else:
-                budget_block = (
-                    f"GPT 6.2 Sol budget (plugin cap active):\n"
-                    f"  Today ({b['day']}): {b['used_today']}/{b['limit_day']} used "
-                    f"({b['remaining_today']} remaining)\n"
-                    f"  Week  ({b['week']}): {b['used_week']}/{b['limit_week']} used "
-                    f"({b['remaining_week']} remaining)\n"
-                    f"  All-time Sol calls: {b['total_all_time']} | "
-                    f"{'AVAILABLE' if b['allowed'] else 'EXHAUSTED (DeepSeek fallback)'}\n"
-                    f"  Set sol_budget.per_day / .per_week to 0 to remove the cap."
-                )
-            return (
-                f"{budget_block}\n"
-                f"Subagent dispatches (cumulative):\n"
-                f"  local: {tc.get('local', 0)} | flint: {tc.get('flint', 0)}{cap_str} | "
-                f"beam: {tc.get('beam', 0)}{cap_str} | deepseek: {tc.get('deepseek', 0)}"
-            )
+            return self._handle_budget(rest, settings)
 
+        if sub == "ledger":
+            limit = 15
+            if rest:
+                try:
+                    limit = max(1, min(100, int(rest[0])))
+                except ValueError:
+                    return "Usage: /orchestrate ledger [N]"
+            entries = self.store.read_ledger(limit=limit)
+            if not entries:
+                return "Ledger is empty."
+            return "\n".join(json.dumps(e, ensure_ascii=False) for e in entries)
+
+        if sub == "status":
+            return self._handle_status(conv_id, session_id, settings)
+
+        return f"Unknown subcommand {sub!r}.\n\n{_HELP}"
+
+    def _set_lane(self, conv_id: str, rest: list[str]) -> str:
+        """Apply a lane change with the same guard the orchestrate_lane tool uses."""
+        if not rest or rest[0].lower() not in ("quick", "standard", "high"):
+            return "Usage: /orchestrate lane <quick|standard|high>"
+        target = rest[0].lower()
+        current = self.store.get_conv(conv_id)
+        if current.get("lane") == "high" and target != "high":
+            if not self.store.is_conv_unlocked(conv_id) and not current.get("committed_after_release"):
+                return (
+                    "Cannot lower lane from 'high' until the change is released and committed, or "
+                    "you run /orchestrate unlock. (The orchestrate_lane tool enforces the same rule.)"
+                )
+        updates: dict[str, Any] = {"lane": target, "lane_reason": "user_command"}
+        if target == "high" and current.get("lane") != "high":
+            updates.update(
+                {
+                    "release_verdict": None,
+                    "release_fingerprint": None,
+                    "push_approved_sha": None,
+                    "committed_after_release": False,
+                    "stop_count": 0,
+                }
+            )
+        elif target != "high":
+            updates["committed_after_release"] = False
+        self.store.update_conv(conv_id, **updates)
+        self.store.append_ledger("lane_change", conv_id=conv_id, from_lane=current.get("lane"), to_lane=target, reason="user_command")
+        return f"Lane set to '{target}' for session {conv_id}."
+
+    def _format_budget(self, settings: OrchestrateSettings) -> str:
+        """Sol spend plus the monthly free-tier allowances and where overflow goes."""
+        b = self.store.budget_status(settings.sol_budget_per_day, settings.sol_budget_per_week)
+        if b.get("unlimited"):
+            budget_block = (
+                f"GPT 6.2 Sol spend (no plugin cap — the provider quota is the only limit):\n"
+                f"  Today ({b['day']}): {b['used_today']} calls\n"
+                f"  Week  ({b['week']}): {b['used_week']} calls\n"
+                f"  All-time Sol calls: {b['total_all_time']}\n"
+                f"  Every sol_plan/sol_check call tries Sol directly. If the plan is rate\n"
+                f"  limited, the result is marked fallback_quota / sol_unavailable."
+            )
+        else:
+            budget_block = (
+                f"GPT 6.2 Sol budget (plugin cap active):\n"
+                f"  Today ({b['day']}): {b['used_today']}/{b['limit_day']} used "
+                f"({b['remaining_today']} remaining)\n"
+                f"  Week  ({b['week']}): {b['used_week']}/{b['limit_week']} used "
+                f"({b['remaining_week']} remaining)\n"
+                f"  All-time Sol calls: {b['total_all_time']} | "
+                f"{'AVAILABLE' if b['allowed'] else 'EXHAUSTED (DeepSeek fallback)'}\n"
+                f"  Set sol_budget.per_day / .per_week to 0 to remove the cap."
+            )
+        return f"{budget_block}\n{self._format_monthly_caps(settings)}"
+
+    def _format_monthly_caps(self, settings: OrchestrateSettings) -> str:
+        """`flint 137/1000 this month (13.7%), resets 2026-01-01` per metered tier."""
+        caps = settings.free_tier_monthly_cap or {}
+        metered = {k: int(v or 0) for k, v in caps.items() if int(v or 0) > 0}
+        overflow = settings.free_tier_cap_overflow or "refuse"
+        if not metered:
+            return "Monthly free-tier allowances: none configured (unmetered)."
+        lines = [f"Monthly free-tier allowances (UTC month, resets {next_month_start()}):"]
+        for tier, cap in metered.items():
+            st = self.store.quota_status(tier, cap)
+            pct = (st["used"] / cap * 100.0) if cap else 0.0
+            flag = "  EXHAUSTED" if st["exhausted"] else ""
+            lines.append(f"  {tier}: {st['used']}/{cap} this month ({pct:.1f}%){flag}")
+        if overflow and overflow != "refuse":
+            lines.append(f"  on exhaustion: overflow to `{overflow}` (paid)")
+        else:
+            lines.append("  on exhaustion: refuse the task (no overflow configured)")
+        return "\n".join(lines)
         if sub == "ledger":
             limit = 15
             if rest:
@@ -202,4 +255,55 @@ class OrchestrateCommand:
                 )
             return "\n".join(lines)
 
-        return f"Unknown subcommand {sub!r}.\n\n{_HELP}"
+    def _handle_budget(self, rest: list[str], settings: OrchestrateSettings) -> str:
+        if rest and rest[0].lower() in ("reset", "reset-all"):
+            include_tiers = rest[0].lower() == "reset-all"
+            self.store.reset_budget(include_tiers=include_tiers)
+            return (
+                "Sol budget, tier dispatch counters and monthly allowances reset to 0."
+                if include_tiers
+                else "Sol budget counters reset to 0."
+            )
+        return self._format_budget(settings)
+
+    def _handle_status(self, conv_id: str, session_id: str | None, settings: OrchestrateSettings) -> str:
+        conv = self.store.get_conv(conv_id)
+        b = self.store.budget_status(settings.sol_budget_per_day, settings.sol_budget_per_week)
+        p = self.health.check(
+            settings.basalt_health_url,
+            timeout_s=settings.basalt_probe_timeout_s,
+            ttl_s=settings.basalt_probe_ttl_s,
+        )
+        tc = self.store.tier_request_counts()
+        fp = (conv.get("release_fingerprint") or "")[:12] or "none"
+        basalt_str = (
+            f"ONLINE ({p.latency_ms}ms)" if p.online else f"OFFLINE -> Beam/Flint ({p.error})"
+        )
+        gates = (
+            "UNLOCKED (this conversation)" if self.store.is_conv_unlocked(conv_id) else "ENFORCED"
+        )
+        lines = [
+            f"Orchestrate: {'ON' if self.store.is_enabled() else 'OFF'} | Gates: {gates}",
+            f"Basalt ({p.url}): {basalt_str} | Max parallel subagents: {settings.max_parallel_subagents}",
+            f"Session ({conv_id}): lane={conv['lane']} ({conv['lane_reason']})",
+            f"  release_verdict={conv['release_verdict']} (fp={fp}) | "
+            f"push_approved={conv.get('push_approved_sha') or 'none'}",
+            f"  consecutive_failures={conv['consecutive_failures']} | stop_count={conv['stop_count']}",
+            f"Sol: {b.get('summary') or 'uncapped'} | "
+            f"Dispatches: local={tc.get('local', 0)}, flint={tc.get('flint', 0)}, "
+            f"beam={tc.get('beam', 0)}, deepseek={tc.get('deepseek', 0)}",
+            self._format_monthly_caps(settings),
+        ]
+        if self.telemetry is not None:
+            snap = self.telemetry.ledger.snapshot(
+                session_id=session_id, conversation_id=conv_id, window="session"
+            )
+            hit = snap["totals"]["cache_hit_rate"]
+            hit_str = f"{round(hit * 100)}%" if hit is not None else "—"
+            lines.append(
+                f"Telemetry: {snap['non_primary_pct_int']}% non-{snap['primary_label']} "
+                f"({snap['non_paid_pct_int']}% local/free) | Cache hit: {hit_str} | "
+                f"Compactions: {snap['compactions']} (deferred: {snap['compactions_deferred']}) | "
+                f"Loop blocks: {snap['loop_blocks']} | Escalations: {snap['escalations']}"
+            )
+        return "\n".join(lines)

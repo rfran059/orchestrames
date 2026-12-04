@@ -35,6 +35,20 @@ def _is_subagent(kwargs: dict[str, Any]) -> bool:
     return False
 
 
+def _governed_conversation(kwargs: dict[str, Any]) -> str | None:
+    """The conversation whose lane/gates govern this tool call.
+
+    A subagent runs in its own conversation, so its calls must be judged against the conversation
+    that spawned it — otherwise delegating an edit is a trivial way around the parent's gate.
+    Returns None when no trustworthy identity is present, which callers treat as "gated".
+    """
+    for key in ("parent_session_id", "conversation_id", "session_id"):
+        val = kwargs.get(key)
+        if isinstance(val, str) and val.strip():
+            return val
+    return None
+
+
 def _extract_user_message(kwargs: dict[str, Any]) -> str:
     for key in ("user_message", "message", "prompt", "text", "input"):
         val = kwargs.get(key)
@@ -107,10 +121,12 @@ class OrchestrateRuntime:
                     lane="high",
                     lane_reason=f"auto-raised on keyword '{matched_risk}'",
                     auto_raised=True,
-                    auto_raise_announced=False,
-                    plan_approved=False,
+                    # Only the raising turn announces it; the flag used to be written False and
+                    # never read, so the notice could repeat on every later turn.
+                    auto_raise_announced=True,
                     release_verdict=None,
                     release_fingerprint=None,
+                    push_approved_sha=None,
                 )
                 self.store.append_ledger(
                     "lane_auto_raise",
@@ -129,20 +145,43 @@ class OrchestrateRuntime:
             conv=conv,
             budget=budget,
             settings=settings,
-            unlocked=self.store.is_unlocked(),
+            unlocked=self.store.is_conv_unlocked(conv_id),
             basalt_probe=basalt_probe,
             auto_raised_match=matched_risk,
         )
         return {"context": context}
 
     def on_pre_tool_call(self, **kwargs: Any) -> dict[str, Any] | None:
-        if not self.store.is_enabled() or self.store.is_unlocked():
+        if not self.store.is_enabled():
             return None
 
         settings = self.get_settings()
+        governed = _governed_conversation(kwargs)
         conv_id = self._conv_id(kwargs)
+        # Judge the call against the conversation that GOVERNS it: a subagent's own conversation id
+        # would otherwise be gated by its own (typically standard) lane, which is the bypass.
+        if governed and governed != conv_id:
+            conv_id = str(governed)
         conv = self.store.get_conv(conv_id)
-        if conv.get("lane") != "high":
+
+        # No trustworthy identity: refuse anything that could mutate rather than silently gating
+        # (or not gating) a shared "default" bucket.
+        if governed is None:
+            tool_name = str(kwargs.get("tool_name") or kwargs.get("name") or "")
+            if tool_name in settings.edit_tools or tool_name in settings.code_tools:
+                self.store.append_ledger(
+                    "block", reason="no_conversation_identity", tool=tool_name, conv_id=conv_id
+                )
+                return {
+                    "action": "block",
+                    "message": (
+                        "Blocked by orchestrate: this tool call carries no conversation identity, so "
+                        "the high-risk gate cannot tell whose lane governs it. Pass conversation_id/"
+                        "session_id, or run /orchestrate unlock."
+                    ),
+                }
+
+        if conv.get("lane") != "high" or self.store.is_conv_unlocked(conv_id):
             return None
 
         tool_name = str(kwargs.get("tool_name") or kwargs.get("name") or "")
@@ -150,48 +189,113 @@ class OrchestrateRuntime:
         if tool_args is None:
             tool_args = kwargs.get("args") or kwargs.get("arguments") or {}
 
-        if tool_name in settings.edit_tools and not conv.get("plan_approved"):
-            msg = (
-                "Blocked by orchestrate high-risk plan gate: call sol_plan(gate='plan', ...) "
-                "and obtain verdict='run' before editing files in the high lane "
-                "(or ask the user to run /orchestrate unlock if this is a false alarm)."
-            )
-            self.store.append_ledger("block", reason="plan_gate", tool=tool_name, conv_id=conv_id)
-            return {"action": "block", "message": msg}
+        # The per-edit plan gate is gone by design: it could not be made sound inside a
+        # pre_tool_call hook, and claiming otherwise was worse than not having it. What remains is
+        # the release gate below, which binds an approved diff to the commit that is pushed.
+        if tool_name in settings.code_tools:
+            self.store.append_ledger("block", reason="code_tool", tool=tool_name, conv_id=conv_id)
+            return {
+                "action": "block",
+                "message": (
+                    f"Blocked by orchestrate: `{tool_name}` executes arbitrary code, which cannot be "
+                    "inspected before it runs. In the high lane use the file tools, then run "
+                    "sol_check before committing."
+                ),
+            }
+
+        if tool_name in settings.edit_tools:
+            scope_denial = rules.scope_violation(tool_args, conv)
+            if scope_denial:
+                self.store.append_ledger(
+                    "block", reason="out_of_scope", tool=tool_name, detail=scope_denial, conv_id=conv_id
+                )
+                return {"action": "block", "message": f"Blocked by orchestrate: {scope_denial}"}
 
         if tool_name in settings.shell_tools:
             cmd = rules.extract_command(tool_args)
-            if rules.is_commit_or_push(cmd, settings.commit_command_pattern):
-                if conv.get("release_verdict") != "release" or not conv.get("release_fingerprint"):
-                    msg = (
-                        "Blocked by orchestrate high-risk release gate: call sol_check(...) "
-                        "and obtain verdict='release' before running git commit or git push."
-                    )
-                    self.store.append_ledger(
-                        "block", reason="release_gate_missing", tool=tool_name, command=cmd[:160], conv_id=conv_id
-                    )
-                    return {"action": "block", "message": msg}
+            if rules.is_commit_or_push(cmd, settings.commit_command_pattern, settings.shell_wrapper_pattern):
+                return self._check_release_gate(conv_id, conv, cmd, settings)
 
-                repo_hint = conv.get("release_repo_path")
-                _, live_fp = gitstate.compute_diff_fingerprint(repo_hint)
-                if not live_fp or live_fp != conv.get("release_fingerprint"):
-                    self.store.update_conv(
-                        conv_id,
-                        release_verdict=None,
-                        release_fingerprint=None,
-                    )
-                    msg = (
-                        "Blocked by orchestrate release gate: repository contents changed after sol_check "
-                        "issued its 'release' verdict (diff fingerprint mismatch). Re-run proof and sol_check."
-                    )
-                    self.store.append_ledger(
-                        "block",
-                        reason="release_fingerprint_voided",
-                        tool=tool_name,
-                        command=cmd[:160],
-                        conv_id=conv_id,
-                    )
-                    return {"action": "block", "message": msg}
+            # Deny-by-default in the high lane: a command only runs when it is provably read-only.
+            if not rules.is_readonly_command(cmd, settings.readonly_commands):
+                self.store.append_ledger(
+                    "block", reason="not_readonly", tool=tool_name, command=cmd[:160], conv_id=conv_id
+                )
+                return {
+                    "action": "block",
+                    "message": (
+                        "Blocked by orchestrate high-lane shell policy: this command is not on the "
+                        "read-only allowlist, so it could modify the repository outside the reviewed "
+                        "diff. Use the file tools for edits, or ask the user to run /orchestrate unlock."
+                    ),
+                }
+
+        return None
+
+    def _check_release_gate(
+        self,
+        conv_id: str,
+        conv: dict[str, Any],
+        cmd: str,
+        settings: OrchestrateSettings,
+    ) -> dict[str, Any] | None:
+        """Authorize a commit or push against the exact reviewed tree and the exact commit."""
+        is_push = rules.is_git_push(cmd, settings.shell_wrapper_pattern)
+        repo_hint = conv.get("release_repo_path")
+
+        if is_push:
+            approved_sha = str(conv.get("push_approved_sha") or "")
+            if not approved_sha:
+                msg = (
+                    "Blocked by orchestrate release gate: no committed change has been released. "
+                    "Run sol_check(...) on the staged change, commit it, then push."
+                )
+                self.store.append_ledger(
+                    "block", reason="push_not_approved", tool="terminal", command=cmd[:160], conv_id=conv_id
+                )
+                return {"action": "block", "message": msg}
+            problem = rules.push_authorization_problem(cmd, repo_hint, approved_sha)
+            if problem:
+                self.store.append_ledger(
+                    "block",
+                    reason="push_not_authorized",
+                    tool="terminal",
+                    command=cmd[:160],
+                    detail=problem,
+                    conv_id=conv_id,
+                )
+                return {"action": "block", "message": f"Blocked by orchestrate release gate: {problem}"}
+            return None
+
+        release_fp = conv.get("release_fingerprint")
+        if conv.get("release_verdict") != "release" or not release_fp:
+            msg = (
+                "Blocked by orchestrate high-risk release gate: call sol_check(...) and obtain "
+                "verdict='release' before running git commit or git push."
+            )
+            self.store.append_ledger(
+                "block", reason="release_gate_missing", tool="terminal", command=cmd[:160], conv_id=conv_id
+            )
+            return {"action": "block", "message": msg}
+
+        history_problem = gitstate.commit_problem(repo_hint, cmd)
+        if history_problem:
+            self.store.append_ledger(
+                "block", reason="commit_form", tool="terminal", command=cmd[:160], detail=history_problem, conv_id=conv_id
+            )
+            return {"action": "block", "message": f"Blocked by orchestrate release gate: {history_problem}"}
+
+        _, live_fp = gitstate.compute_diff_fingerprint(repo_hint)
+        if not live_fp or live_fp != release_fp:
+            self.store.update_conv(conv_id, release_verdict=None, release_fingerprint=None)
+            msg = (
+                "Blocked by orchestrate release gate: repository contents changed after sol_check "
+                "issued its 'release' verdict (diff fingerprint mismatch). Re-run proof and sol_check."
+            )
+            self.store.append_ledger(
+                "block", reason="release_fingerprint_voided", tool="terminal", command=cmd[:160], conv_id=conv_id
+            )
+            return {"action": "block", "message": msg}
 
         return None
 
@@ -213,16 +317,24 @@ class OrchestrateRuntime:
         cmd = rules.extract_command(tool_args)
         exit_code = rules.extract_exit_code(result)
 
-        if rules.is_git_commit(cmd) and exit_code == 0:
+        if rules.is_git_commit(cmd, settings.shell_wrapper_pattern) and exit_code == 0:
             conv = self.store.get_conv(conv_id)
-            if conv.get("lane") == "high" and conv.get("release_verdict") == "release":
-                self.store.update_conv(
-                    conv_id,
-                    committed_after_release=True,
-                    release_verdict=None,
-                    release_fingerprint=None,
-                )
-                self.store.append_ledger("release_committed", conv_id=conv_id, command=cmd[:160])
+            if conv.get("lane") == "high":
+                # Bind the push to the commit that was actually created. Reading HEAD here is what
+                # turns "a diff was released" into "this exact commit is pushable".
+                repo_hint = conv.get("release_repo_path")
+                sha = gitstate.rev_parse_head(repo_hint)
+                if sha:
+                    self.store.update_conv(
+                        conv_id,
+                        committed_after_release=True,
+                        push_approved_sha=sha,
+                        release_verdict=None,
+                        release_fingerprint=None,
+                    )
+                    self.store.append_ledger(
+                        "release_committed", conv_id=conv_id, command=cmd[:160], sha=sha[:16]
+                    )
 
         if not rules.is_test_or_build_command(cmd, settings.test_command_pattern):
             return
@@ -365,7 +477,12 @@ class OrchestrateRuntime:
             },
             "sol_budget": budget,
             "tier_dispatches": self.store.tier_request_counts(),
-            "free_tier_request_cap": settings.free_tier_request_cap,
+            "free_tier_monthly_cap": settings.free_tier_monthly_cap,
+            "free_tier_cap_overflow": settings.free_tier_cap_overflow,
+            "monthly_usage": {
+                tier: self.store.quota_status(tier, cap)
+                for tier, cap in (settings.free_tier_monthly_cap or {}).items()
+            },
         }
         if self.telemetry is not None:
             try:

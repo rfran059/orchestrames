@@ -45,15 +45,23 @@ delegation:
       sol_budget:
         per_day: 0      # 0 = no plugin cap; the provider quota is the only limit
         per_week: 0
-      free_tier_request_cap: 1000
+      # Free tiers are metered by the provider per UTC calendar month, INDEPENDENTLY per model.
+      # Reserved atomically at dispatch; 0 disables a cap. When exhausted, the route overflows to
+      # `free_tier_cap_overflow` (a tier name, or "refuse" to fail the task).
+      free_tier_monthly_cap:
+        flint: 1000
+        beam: 1000
+      free_tier_cap_overflow: deepseek
       escalation:
         local_fail_threshold: 2
         deepseek_fail_threshold: 2
       # v3 Integrated telemetry, cache-aware compaction, loop guard & task-level escalation
       telemetry:
         primary_label: Sol
-        primary_model_patterns: [sol]
-        paid_model_patterns: [sol, deepseek]
+        # Matched on model-id SEGMENTS, not substrings: `sol` matches gpt-6.2-sol but NOT
+        # upstage/solar-mini4:free.
+        primary_model_patterns: [gpt-6.2-sol]
+        paid_model_patterns: [gpt-6.2-sol, deepseek]
         escalation_ladder: [local, flint, beam, deepseek]
         cache_ttl_seconds: 300
         soft_compact_ratio: 0.72
