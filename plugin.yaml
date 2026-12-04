@@ -1,0 +1,24 @@
+name: orchestrate
+version: "3.0.0"
+description: >-
+  5-tier Hermes Agent routing, gating & observability plugin: DeepSeek V4.1 Flash orchestrator/specialist/reviewer,
+  live-probed 8-lane local Basalt with automatic offline rerouting to free Flint 1.1 (262k) and Beam 1.0 Contributor (1M),
+  single-shot budgeted GPT 6.2 Sol gates, plus integrated raw token telemetry, cache-aware compaction,
+  quality-preserving loop guard, task-level escalation, /tokens command, and Desktop status-bar chip.
+provides_tools:
+  - sol_plan
+  - sol_check
+  - orchestrate_lane
+  - orchestrate_status
+provides_hooks:
+  - pre_llm_call
+  - pre_tool_call
+  - post_tool_call
+  - post_api_request
+  - api_request_error
+  - post_auxiliary_call
+  - subagent_start
+  - subagent_stop
+  - on_session_start
+  - on_session_reset
+  - on_session_finalize

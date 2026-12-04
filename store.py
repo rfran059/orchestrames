@@ -1,0 +1,352 @@
+"""Windows-safe, thread-safe durable state, Sol/free-tier budget tracker, and JSONL ledger."""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import os
+import threading
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+
+def _utc_now() -> dt.datetime:
+    return dt.datetime.now(dt.timezone.utc)
+
+
+def _utc_iso() -> str:
+    return _utc_now().strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _day_key(now: dt.datetime | None = None) -> str:
+    now = now or _utc_now()
+    return now.strftime("%Y-%m-%d")
+
+
+def _week_key(now: dt.datetime | None = None) -> str:
+    now = now or _utc_now()
+    iso_year, iso_week, _ = now.isocalendar()
+    return f"{iso_year}-W{iso_week:02d}"
+
+
+def resolve_data_dir(plugin_name: str = "orchestrate", override_dir: Path | str | None = None) -> Path:
+    if override_dir is not None:
+        p = Path(override_dir)
+        p.mkdir(parents=True, exist_ok=True)
+        return p
+    try:
+        from plugins.plugin_storage import plugin_data_dir  # type: ignore
+
+        p = Path(plugin_data_dir(plugin_name))
+        p.mkdir(parents=True, exist_ok=True)
+        return p
+    except Exception:
+        fallback = Path.home() / ".hermes" / "plugin-data" / plugin_name
+        fallback.mkdir(parents=True, exist_ok=True)
+        return fallback
+
+
+class OrchestrateStore:
+    """Persists conversation lanes/gates, Sol budget counts, free-tier request counts, and audit ledger."""
+
+    def __init__(
+        self,
+        data_dir: Path | str | None = None,
+        ctx_state: Any = None,
+        enabled_by_default: bool = True,
+    ) -> None:
+        self.data_dir = resolve_data_dir("orchestrate", override_dir=data_dir)
+        self.ctx_state = ctx_state
+        self.enabled_by_default = enabled_by_default
+        self._lock = threading.RLock()
+
+        self._state_path = self.data_dir / "state.json"
+        self._budget_path = self.data_dir / "budget.json"
+        self._ledger_path = self.data_dir / "ledger.jsonl"
+
+    def _read_json(self, path: Path, default: dict[str, Any]) -> dict[str, Any]:
+        if not path.exists():
+            return dict(default)
+        try:
+            text = path.read_text(encoding="utf-8")
+            data = json.loads(text)
+            return data if isinstance(data, dict) else dict(default)
+        except Exception:
+            return dict(default)
+
+    def _write_json_atomic(self, path: Path, payload: dict[str, Any]) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.parent / f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+        serialized = json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False)
+        tmp.write_text(serialized, encoding="utf-8")
+        last_err: Exception | None = None
+        for attempt in range(8):
+            try:
+                os.replace(tmp, path)
+                return
+            except PermissionError as exc:
+                last_err = exc
+                time.sleep(0.015 * (attempt + 1))
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        if last_err is not None:
+            raise last_err
+
+    def _load_root(self) -> dict[str, Any]:
+        data = self._read_json(
+            self._state_path,
+            {
+                "enabled": self.enabled_by_default,
+                "unlocked": False,
+                "aliases": {},
+                "conversations": {},
+            },
+        )
+        data.setdefault("enabled", self.enabled_by_default)
+        data.setdefault("unlocked", False)
+        data.setdefault("aliases", {})
+        data.setdefault("conversations", {})
+        return data
+
+    def is_enabled(self) -> bool:
+        with self._lock:
+            if self.ctx_state is not None:
+                val = self.ctx_state.get("enabled", default=None)
+                if val is not None:
+                    return bool(val)
+            return bool(self._load_root().get("enabled", self.enabled_by_default))
+
+    def set_enabled(self, enabled: bool) -> None:
+        with self._lock:
+            if self.ctx_state is not None:
+                self.ctx_state.set("enabled", bool(enabled))
+            root = self._load_root()
+            root["enabled"] = bool(enabled)
+            self._write_json_atomic(self._state_path, root)
+
+    def is_unlocked(self) -> bool:
+        with self._lock:
+            if self.ctx_state is not None:
+                val = self.ctx_state.get("unlocked", default=None)
+                if val is not None:
+                    return bool(val)
+            return bool(self._load_root().get("unlocked", False))
+
+    def set_unlocked(self, unlocked: bool) -> None:
+        with self._lock:
+            if self.ctx_state is not None:
+                self.ctx_state.set("unlocked", bool(unlocked))
+            root = self._load_root()
+            root["unlocked"] = bool(unlocked)
+            self._write_json_atomic(self._state_path, root)
+
+    def _default_conv(self) -> dict[str, Any]:
+        return {
+            "lane": "standard",
+            "lane_reason": "default",
+            "auto_raised": False,
+            "auto_raise_announced": False,
+            "plan_approved": False,
+            "plan_verdict": None,
+            "plan_summary": "",
+            "plan_questions": [],
+            "release_verdict": None,
+            "release_fingerprint": None,
+            "release_repo_path": None,
+            "committed_after_release": False,
+            "stop_count": 0,
+            "consecutive_failures": 0,
+            "last_failed_command": "",
+            "escalated_to_deepseek": False,
+            "escalated_to_sol": False,
+            "updated_at": _utc_iso(),
+        }
+
+    def note_alias(self, alias_id: str | None, canonical_id: str | None) -> None:
+        if not alias_id or not canonical_id or alias_id == canonical_id:
+            return
+        with self._lock:
+            root = self._load_root()
+            aliases = root["aliases"]
+            if aliases.get(alias_id) != canonical_id:
+                aliases[alias_id] = canonical_id
+                convs = root["conversations"]
+                if alias_id in convs and canonical_id not in convs:
+                    convs[canonical_id] = convs.pop(alias_id)
+                self._write_json_atomic(self._state_path, root)
+
+    def resolve_conv_id(
+        self,
+        conversation_id: str | None = None,
+        session_id: str | None = None,
+        parent_session_id: str | None = None,
+    ) -> str:
+        with self._lock:
+            root = self._load_root()
+            aliases: dict[str, str] = root["aliases"]
+            if conversation_id and session_id and conversation_id != session_id:
+                self.note_alias(session_id, conversation_id)
+                return aliases.get(conversation_id, conversation_id)
+            for candidate in (conversation_id, parent_session_id, session_id):
+                if candidate:
+                    return aliases.get(str(candidate), str(candidate))
+            return "default"
+
+    def get_conv(self, conv_id: str) -> dict[str, Any]:
+        with self._lock:
+            root = self._load_root()
+            canon = root["aliases"].get(conv_id, conv_id)
+            existing = root["conversations"].get(canon)
+            merged = self._default_conv()
+            if isinstance(existing, dict):
+                merged.update(existing)
+            return merged
+
+    def update_conv(self, conv_id: str, **changes: Any) -> dict[str, Any]:
+        with self._lock:
+            root = self._load_root()
+            canon = root["aliases"].get(conv_id, conv_id)
+            state = self._default_conv()
+            if isinstance(root["conversations"].get(canon), dict):
+                state.update(root["conversations"][canon])
+            state.update(changes)
+            state["updated_at"] = _utc_iso()
+            root["conversations"][canon] = state
+            self._write_json_atomic(self._state_path, root)
+            return dict(state)
+
+    def reset_conv(self, conv_id: str) -> dict[str, Any]:
+        with self._lock:
+            root = self._load_root()
+            canon = root["aliases"].get(conv_id, conv_id)
+            fresh = self._default_conv()
+            root["conversations"][canon] = fresh
+            self._write_json_atomic(self._state_path, root)
+            return dict(fresh)
+
+    def _load_budget(self) -> dict[str, Any]:
+        data = self._read_json(
+            self._budget_path,
+            {"daily": {}, "weekly": {}, "total": 0, "tier_requests": {}},
+        )
+        data.setdefault("daily", {})
+        data.setdefault("weekly", {})
+        data.setdefault("total", 0)
+        data.setdefault("tier_requests", {})
+        return data
+
+    def budget_status(self, per_day: int, per_week: int) -> dict[str, Any]:
+        """Sol spend counters, with ``per_day``/``per_week`` of 0 meaning "no plugin cap".
+
+        The plugin is not the right owner of a *spend* ceiling: the provider quota is already the
+        real limit, and a local counter only makes the gate refuse to try Sol at all. Defaults ship
+        uncapped; a positive value restores the old gate.
+        """
+        with self._lock:
+            data = self._load_budget()
+            dk = _day_key()
+            wk = _week_key()
+            used_today = int(data["daily"].get(dk, 0))
+            used_week = int(data["weekly"].get(wk, 0))
+            day_capped = per_day > 0
+            week_capped = per_week > 0
+            unlimited = not (day_capped or week_capped)
+            rem_day = max(0, per_day - used_today) if day_capped else None
+            rem_week = max(0, per_week - used_week) if week_capped else None
+            allowed = (not day_capped or used_today < per_day) and (
+                not week_capped or used_week < per_week
+            )
+            if unlimited:
+                summary = (
+                    f"{used_today} today, {used_week} week "
+                    "(no plugin cap — provider quota applies)"
+                )
+            else:
+                summary = (
+                    f"{rem_day if rem_day is not None else '∞'}/{per_day} today, "
+                    f"{rem_week if rem_week is not None else '∞'}/{per_week} week"
+                )
+            return {
+                "day": dk,
+                "week": wk,
+                "used_today": used_today,
+                "limit_day": per_day,
+                "remaining_today": rem_day,
+                "used_week": used_week,
+                "limit_week": per_week,
+                "remaining_week": rem_week,
+                "total_all_time": int(data.get("total", 0)),
+                "allowed": allowed,
+                "capped": day_capped or week_capped,
+                "unlimited": unlimited,
+                "summary": summary,
+            }
+
+    def record_sol_spend(self, count: int = 1) -> dict[str, Any]:
+        with self._lock:
+            data = self._load_budget()
+            dk = _day_key()
+            wk = _week_key()
+            data["daily"][dk] = int(data["daily"].get(dk, 0)) + count
+            data["weekly"][wk] = int(data["weekly"].get(wk, 0)) + count
+            data["total"] = int(data.get("total", 0)) + count
+            if len(data["daily"]) > 30:
+                for old_k in sorted(data["daily"].keys())[:-30]:
+                    data["daily"].pop(old_k, None)
+            if len(data["weekly"]) > 12:
+                for old_k in sorted(data["weekly"].keys())[:-12]:
+                    data["weekly"].pop(old_k, None)
+            self._write_json_atomic(self._budget_path, data)
+            return data
+
+    def record_tier_dispatch(self, tier_name: str, count: int = 1) -> int:
+        with self._lock:
+            data = self._load_budget()
+            tr = data["tier_requests"]
+            tr[tier_name] = int(tr.get(tier_name, 0)) + count
+            self._write_json_atomic(self._budget_path, data)
+            return tr[tier_name]
+
+    def tier_request_counts(self) -> dict[str, int]:
+        with self._lock:
+            data = self._load_budget()
+            return {str(k): int(v) for k, v in data.get("tier_requests", {}).items()}
+
+    def reset_budget(self, include_tiers: bool = False) -> None:
+        with self._lock:
+            existing = self._load_budget()
+            payload = {
+                "daily": {},
+                "weekly": {},
+                "total": 0,
+                "tier_requests": {} if include_tiers else existing.get("tier_requests", {}),
+            }
+            self._write_json_atomic(self._budget_path, payload)
+
+    def append_ledger(self, event: str, **fields: Any) -> dict[str, Any]:
+        entry = {"ts": _utc_iso(), "event": event, **fields}
+        line = json.dumps(entry, ensure_ascii=False) + "\n"
+        with self._lock:
+            self._ledger_path.parent.mkdir(parents=True, exist_ok=True)
+            with self._ledger_path.open("a", encoding="utf-8") as fh:
+                fh.write(line)
+        return entry
+
+    def read_ledger(self, limit: int = 20) -> list[dict[str, Any]]:
+        with self._lock:
+            if not self._ledger_path.exists():
+                return []
+            lines = self._ledger_path.read_text(encoding="utf-8", errors="replace").splitlines()
+            out: list[dict[str, Any]] = []
+            for raw in lines[-max(1, limit):]:
+                try:
+                    item = json.loads(raw)
+                    if isinstance(item, dict):
+                        out.append(item)
+                except Exception:
+                    continue
+            return out

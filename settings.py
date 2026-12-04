@@ -1,0 +1,293 @@
+"""Configuration defaults and loader for the 5-tier orchestrate plugin."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any
+
+# Verified against this host's providers:
+#  * `commandcode` is the named provider (base https://api.commandcode.ai/provider/v1,
+#    COMMANDCODE_API_KEY). There is no `custom:command_code` entry, and the vendor-prefixed
+#    `CommandCode/...` ids are rejected by the endpoint with 400 "not supported".
+#  * Basalt is the named custom provider `custom:basalt` and takes BARE model ids
+#    (`swift15-iq3_xxs-np8-65k`); a `basalt/` prefix 404s.
+#  * Recursive Flint 1.1 and Reflection Beam 1.0 Contributor are served by Command Code
+#    (not OpenRouter) and are text-only — see `VISION_CAPABLE_TIERS`.
+DEFAULT_TIERS: list[dict[str, Any]] = [
+    {
+        "name": "local",
+        "description": (
+            "Local Basalt (8 parallel x 65k slots, free). Read-only codebase research, explicitly "
+            "mapped mechanical edits, and the ONLY local route that accepts images."
+        ),
+        "provider": "custom:basalt",
+        "model": "swift15-iq3_xxs-np8-65k",
+        "base_url": "http://127.0.0.1:8081/v1",
+        "api_key": "no-key-required",
+        "context_length": 65536,
+        "health_url": "http://127.0.0.1:8081/v1/models",
+        "supports_vision": True,
+        "fallback_providers": [],
+    },
+    {
+        "name": "flint",
+        "description": (
+            "Flint 1.1 free (262k ctx) on Command Code. Multi-turn coding loops, test writing, "
+            "lint/build fixes, straightforward bugs, and mapped workers when Basalt is offline. "
+            "TEXT ONLY: it cannot accept images."
+        ),
+        "provider": "commandcode",
+        "model": "recursive/flint-v1.1:free",
+        "context_length": 262144,
+        "supports_vision": False,
+        "fallback_providers": [],
+    },
+    {
+        "name": "beam",
+        "description": (
+            "Beam 1.0 Contributor free (1M ctx) on Command Code. Moderate debugging, multi-file "
+            "refactors, feature planning, long-context synthesis, and scouts when Basalt is offline. "
+            "TEXT ONLY: it cannot accept images."
+        ),
+        "provider": "commandcode",
+        "model": "reflection/beam-contributor:free",
+        "context_length": 1000000,
+        "supports_vision": False,
+        "fallback_providers": [],
+    },
+    {
+        "name": "deepseek",
+        "description": (
+            "DeepSeek V4.1 Flash via Command Code (1M ctx, vision). Hard thinking, complex "
+            "cross-file architecture, escalations, UI/image tasks, and adversarial review."
+        ),
+        "provider": "commandcode",
+        "model": "deepseek/deepseek-v4.1-flash",
+        "context_length": 1000000,
+        "supports_vision": True,
+    },
+]
+
+# Tiers that accept image inputs through the API. Flint and Beam are text-only, so any task
+# carrying images must be routed to a vision-capable tier instead.
+VISION_CAPABLE_TIERS: tuple[str, ...] = ("local", "deepseek")
+
+# Vision-capable tier each tier falls back to when a task carries images. DeepSeek is preferred
+# (1M ctx, so a Beam-sized task keeps its window); local Basalt is the free 65k alternative when
+# DeepSeek is unavailable.
+VISION_FALLBACK_TIER: dict[str, str] = {
+    "flint": "deepseek",
+    "beam": "deepseek",
+    "local": "deepseek",
+}
+
+# Default tier for each team role when Basalt is ONLINE
+ROLE_DEFAULT_TIERS: dict[str, str] = {
+    "scout": "local",         # read-only codebase research & file:line mapping
+    "worker": "local",        # explicitly mapped, disjoint-file mechanical edits
+    "coder": "flint",         # multi-turn coding, tests, lint/build fixes, simple bugs (262k)
+    "thinker": "beam",        # moderate debugging, multi-file refactors, 1M synthesis
+    "specialist": "deepseek", # hardest thinking before Sol, vision, escalations (1M)
+    "reviewer": "deepseek",   # independent adversarial review in fresh context (1M)
+}
+
+# Automatic reroute map used when local Basalt is OFFLINE
+OFFLINE_ROLE_TIERS: dict[str, str] = {
+    "scout": "beam",          # 1M context, high throughput for codebase reading/research
+    "worker": "flint",        # low tool-call error rate for mapped edits & tests
+}
+
+DEFAULT_EDIT_TOOLS: list[str] = [
+    "write_file",
+    "patch",
+    "edit_file",
+    "apply_patch",
+    "multi_edit",
+    "create_file",
+    "str_replace_editor",
+]
+
+DEFAULT_SHELL_TOOLS: list[str] = [
+    "terminal",
+    "bash",
+    "shell",
+    "execute_command",
+]
+
+DEFAULT_HIGH_RISK_PATTERNS: list[str] = [
+    r"\b(migration|migrate|alembic|prisma\s+migrate|schema\s+change|drop\s+table|alter\s+table)\b",
+    r"\b(auth|authentication|authorization|oauth|jwt|session\s+token|rbac|acl|permission)\b",
+    r"\b(secret|api[_\s-]?key|credential|password|encryption|kms|private\s+key)\b",
+    r"\b(billing|payment|stripe|invoice|ledger|refund|payout|wallet|money|charge)\b",
+    r"\b(deploy|deployment|production|prod\s+db|terraform|kubernetes|helm|release\s+pipeline)\b",
+    r"\b(delete\s+user|purge|wipe|truncate|irreversible)\b",
+]
+
+DEFAULT_TEST_COMMAND_PATTERN = (
+    r"(?i)(?:^|[;&|]\s*)(?:"
+    r"pytest|py\.test|python(?:3|\.exe)?\s+-m\s+(?:pytest|unittest)|"
+    r"(?:npm|pnpm|yarn|bun)(?:\.cmd|\.exe)?\s+(?:run\s+)?(?:test|build|typecheck|lint|check)|"
+    r"(?:npx|vitest|jest|mocha|playwright|cypress)\b|"
+    r"cargo(?:\.exe)?\s+(?:test|check|build|clippy)|"
+    r"go(?:\.exe)?\s+(?:test|vet|build)|"
+    r"dotnet(?:\.exe)?\s+(?:test|build)|"
+    r"mvn(?:\.cmd)?\s+test|gradle(?:w)?(?:\.bat)?\s+test|"
+    r"(?:mypy|pyright|ruff\s+check|tsc)\b"
+    r")"
+)
+
+DEFAULT_COMMIT_COMMAND_PATTERN = (
+    r"(?i)(?:^|[;&|]\s*|\$\()git(?:\.exe)?"
+    r'(?:\s+(?:-[Cc]\s+(?:"[^"]+"|\'[^\']+\'|\S+)|--git-dir(?:=|\s+)\S+|--work-tree(?:=|\s+)\S+|--no-pager))*'
+    r"\s+(?:commit|push)\b"
+)
+
+
+@dataclass
+class OrchestrateSettings:
+    default_tier: str = "local"
+    max_parallel_subagents: int = 8
+    local_context_window: int = 65536
+    basalt_health_url: str = "http://127.0.0.1:8081/v1/models"
+    basalt_probe_timeout_s: float = 0.75
+    basalt_probe_ttl_s: float = 15.0
+    local_offline_tier: str = "flint"
+    offline_role_tiers: dict[str, str] = field(default_factory=lambda: dict(OFFLINE_ROLE_TIERS))
+    pass_context_length_in_route: bool = False
+    tiers: list[dict[str, Any]] = field(default_factory=lambda: [dict(t) for t in DEFAULT_TIERS])
+    role_default_tiers: dict[str, str] = field(default_factory=lambda: dict(ROLE_DEFAULT_TIERS))
+    free_tier_request_cap: int = 1000
+    local_fail_threshold: int = 2
+    deepseek_fail_threshold: int = 2
+    sol_task: str = "orchestrate_sol"
+    fallback_task: str = "orchestrate_fallback"
+    # Sol spend caps. 0 = no plugin-imposed limit: the provider quota is the real ceiling, and a
+    # local counter only makes the gate refuse to try Sol. Set a positive number to restore gating.
+    sol_budget_per_day: int = 0
+    sol_budget_per_week: int = 0
+    # Response-model substrings that prove a call was answered by the Sol gate rather than by the
+    # auxiliary ladder's silent fallback to the main provider (Sol 429s on an exhausted plan).
+    sol_model_patterns: list[str] = field(default_factory=lambda: ["sol"])
+    edit_tools: list[str] = field(default_factory=lambda: list(DEFAULT_EDIT_TOOLS))
+    shell_tools: list[str] = field(default_factory=lambda: list(DEFAULT_SHELL_TOOLS))
+    high_risk_patterns: list[str] = field(default_factory=lambda: list(DEFAULT_HIGH_RISK_PATTERNS))
+    test_command_pattern: str = DEFAULT_TEST_COMMAND_PATTERN
+    commit_command_pattern: str = DEFAULT_COMMIT_COMMAND_PATTERN
+    max_diff_chars: int = 24000
+    max_output_chars: int = 8000
+    enabled_by_default: bool = True
+
+    def tier_map(self) -> dict[str, dict[str, Any]]:
+        return {str(t["name"]): dict(t) for t in self.tiers if isinstance(t, dict) and t.get("name")}
+
+
+def extract_backend_block(raw_config: Any) -> dict[str, Any]:
+    """Extract delegation.backends.orchestrate from full config, delegation section, or backend block."""
+    if not isinstance(raw_config, dict):
+        return {}
+    delegation = raw_config.get("delegation")
+    if isinstance(delegation, dict):
+        backends = delegation.get("backends")
+        if isinstance(backends, dict) and isinstance(backends.get("orchestrate"), dict):
+            return dict(backends["orchestrate"])
+    backends = raw_config.get("backends")
+    if isinstance(backends, dict) and isinstance(backends.get("orchestrate"), dict):
+        return dict(backends["orchestrate"])
+    if any(k in raw_config for k in ("tiers", "sol_budget", "default_tier", "edit_tools", "basalt_health_url")):
+        return dict(raw_config)
+    return {}
+
+
+def load_settings(raw_config: Any = None) -> OrchestrateSettings:
+    block = extract_backend_block(raw_config)
+    s = OrchestrateSettings()
+    if not block:
+        return s
+
+    if block.get("default_tier"):
+        s.default_tier = str(block["default_tier"])
+    if "max_parallel_subagents" in block:
+        s.max_parallel_subagents = max(1, min(8, int(block["max_parallel_subagents"])))
+    elif "local_max_parallel" in block:
+        s.max_parallel_subagents = max(1, min(8, int(block["local_max_parallel"])))
+    if "local_context_window" in block:
+        s.local_context_window = max(4096, int(block["local_context_window"]))
+    if block.get("basalt_health_url"):
+        s.basalt_health_url = str(block["basalt_health_url"])
+    if "basalt_probe_timeout_s" in block:
+        s.basalt_probe_timeout_s = max(0.1, float(block["basalt_probe_timeout_s"]))
+    if "basalt_probe_ttl_s" in block:
+        s.basalt_probe_ttl_s = max(0.0, float(block["basalt_probe_ttl_s"]))
+    if block.get("local_offline_tier"):
+        s.local_offline_tier = str(block["local_offline_tier"])
+    if isinstance(block.get("offline_role_tiers"), dict):
+        merged_off = dict(OFFLINE_ROLE_TIERS)
+        for k, v in block["offline_role_tiers"].items():
+            merged_off[str(k)] = str(v)
+        s.offline_role_tiers = merged_off
+    if "pass_context_length_in_route" in block:
+        s.pass_context_length_in_route = bool(block["pass_context_length_in_route"])
+
+    if isinstance(block.get("tiers"), list) and block["tiers"]:
+        s.tiers = [dict(t) for t in block["tiers"] if isinstance(t, dict) and t.get("name")]
+        if "basalt_health_url" not in block:
+            for t in s.tiers:
+                if t.get("name") == "local":
+                    if t.get("health_url"):
+                        s.basalt_health_url = str(t["health_url"])
+                    elif t.get("base_url"):
+                        s.basalt_health_url = str(t["base_url"]).rstrip("/") + "/models"
+                    if t.get("context_length"):
+                        s.local_context_window = int(t["context_length"])
+    elif block.get("basalt_health_url"):
+        for t in s.tiers:
+            if t.get("name") == "local":
+                t["health_url"] = s.basalt_health_url
+
+    if isinstance(block.get("role_default_tiers"), dict):
+        merged = dict(ROLE_DEFAULT_TIERS)
+        for k, v in block["role_default_tiers"].items():
+            merged[str(k)] = str(v)
+        s.role_default_tiers = merged
+
+    sol_budget = block.get("sol_budget")
+    if isinstance(sol_budget, dict):
+        if "per_day" in sol_budget:
+            s.sol_budget_per_day = max(0, int(sol_budget["per_day"]))
+        if "per_week" in sol_budget:
+            s.sol_budget_per_week = max(0, int(sol_budget["per_week"]))
+
+    if "free_tier_request_cap" in block:
+        s.free_tier_request_cap = max(0, int(block["free_tier_request_cap"]))
+
+    esc = block.get("escalation")
+    if isinstance(esc, dict):
+        if "local_fail_threshold" in esc:
+            s.local_fail_threshold = max(1, int(esc["local_fail_threshold"]))
+        if "deepseek_fail_threshold" in esc:
+            s.deepseek_fail_threshold = max(1, int(esc["deepseek_fail_threshold"]))
+
+    if block.get("sol_task"):
+        s.sol_task = str(block["sol_task"])
+    if block.get("fallback_task"):
+        s.fallback_task = str(block["fallback_task"])
+    if isinstance(block.get("sol_model_patterns"), list) and block["sol_model_patterns"]:
+        s.sol_model_patterns = [str(x) for x in block["sol_model_patterns"]]
+    if isinstance(block.get("edit_tools"), list):
+        s.edit_tools = [str(x) for x in block["edit_tools"]]
+    if isinstance(block.get("shell_tools"), list):
+        s.shell_tools = [str(x) for x in block["shell_tools"]]
+    if isinstance(block.get("high_risk_patterns"), list):
+        s.high_risk_patterns = [str(x) for x in block["high_risk_patterns"]]
+    if block.get("test_command_pattern"):
+        s.test_command_pattern = str(block["test_command_pattern"])
+    if block.get("commit_command_pattern"):
+        s.commit_command_pattern = str(block["commit_command_pattern"])
+    if "max_diff_chars" in block:
+        s.max_diff_chars = max(2000, int(block["max_diff_chars"]))
+    if "max_output_chars" in block:
+        s.max_output_chars = max(1000, int(block["max_output_chars"]))
+    if "enabled_by_default" in block:
+        s.enabled_by_default = bool(block["enabled_by_default"])
+
+    return s

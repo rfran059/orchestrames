@@ -1,0 +1,7 @@
+{
+  "name": "orchestrate",
+  "label": "Orchestrate Telemetry",
+  "description": "Live token spread, cache health and per-route breakdown for the orchestrate 5-tier router.",
+  "version": "3.0.0",
+  "api": "plugin_api.py"
+}

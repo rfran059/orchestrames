@@ -1,0 +1,122 @@
+# Merge these blocks into %HERMES_HOME%\config.yaml (native Windows).
+# All tiers run on Hermes's default thinking effort (no reasoning_effort flag needed).
+#
+# Verified on this host:
+#   * provider `commandcode`          -> https://api.commandcode.ai/provider/v1, COMMANDCODE_API_KEY
+#   * provider `custom:basalt`        -> http://127.0.0.1:8081/v1, bare model ids only
+#   * `custom:command_code` does NOT exist here, and `CommandCode/deepseek/...` is rejected (400)
+#   * Flint 1.1 + Beam 1.0 Contributor are served by Command Code and are TEXT ONLY (no images)
+#   * Sol comes from the openai-codex OAuth login (a Plus plan cannot call gpt-6.2-sol; the
+#     plugin's budget/fallback path covers that)
+#
+# Keys live in %HERMES_HOME%\.env:
+#   COMMANDCODE_API_KEY=...     (commandcode)
+#   hermes auth add openai-codex (Sol via OAuth, no API key)
+
+# 1. Main session (orchestrator): DeepSeek V4.1 Flash (1M context)
+model:
+  default: deepseek/deepseek-v4.1-flash
+  provider: commandcode
+  context_length: 1000000
+
+# Optional v3 cache-aware compaction engine (defers soft compaction while the prompt cache is warm)
+context:
+  engine: orchestrate_cache_aware
+
+# 2. Delegation routing via the 5-tier orchestrate backend
+delegation:
+  backend: orchestrate
+  max_concurrent_children: 8       # Hard cap of 8 parallel subagents (matches Basalt's 8 lanes)
+  backends:
+    orchestrate:
+      default_tier: local
+      max_parallel_subagents: 8
+      local_context_window: 65536
+      # Live Basalt health probe (checked before local dispatch and once per turn, cached 15s)
+      basalt_health_url: http://127.0.0.1:8081/v1/models
+      basalt_probe_timeout_s: 0.75
+      basalt_probe_ttl_s: 15.0
+      local_offline_tier: flint
+      offline_role_tiers:
+        scout: beam                # 1M ctx fast research when Basalt is offline
+        worker: flint              # 262k low-error tool edits when Basalt is offline
+      # Set to true only if your installed Hermes build reads `context_length` from route_task() dicts
+      pass_context_length_in_route: false
+      sol_budget:
+        per_day: 0      # 0 = no plugin cap; the provider quota is the only limit
+        per_week: 0
+      free_tier_request_cap: 1000
+      escalation:
+        local_fail_threshold: 2
+        deepseek_fail_threshold: 2
+      # v3 Integrated telemetry, cache-aware compaction, loop guard & task-level escalation
+      telemetry:
+        primary_label: Sol
+        primary_model_patterns: [sol]
+        paid_model_patterns: [sol, deepseek]
+        escalation_ladder: [local, flint, beam, deepseek]
+        cache_ttl_seconds: 300
+        soft_compact_ratio: 0.72
+        hard_compact_ratio: 0.88
+        loop_guard_enabled: true
+        loop_repeat_threshold: 3
+        loop_oscillation_window: 6
+        task_escalation_enabled: true
+        warn_cache_hit_rate: 0.40
+        rolling_window_seconds: 86400
+      # Verify exact tool names with `hermes tools`
+      edit_tools:
+        - write_file
+        - patch
+        - edit_file
+        - apply_patch
+        - multi_edit
+        - create_file
+      shell_tools:
+        - terminal
+      tiers:
+        - name: local
+          description: Local Basalt (65k x 8 lanes, free). Research, mapped edits, and image work.
+          provider: custom:basalt
+          model: swift15-iq3_xxs-np8-65k
+          base_url: http://127.0.0.1:8081/v1
+          api_key: no-key-required
+          context_length: 65536
+          health_url: http://127.0.0.1:8081/v1/models
+          supports_vision: true
+          fallback_providers: []   # Never fall back to paid providers silently
+        - name: flint
+          description: Flint 1.1 free (262k ctx), Command Code. Coding loops, tests, lint/build fixes. TEXT ONLY.
+          provider: commandcode
+          model: recursive/flint-v1.1:free
+          context_length: 262144
+          supports_vision: false
+          fallback_providers: []
+        - name: beam
+          description: Beam 1.0 Contributor free (1M ctx), Command Code. Moderate debugging, refactors. TEXT ONLY.
+          provider: commandcode
+          model: reflection/beam-contributor:free
+          context_length: 1000000
+          supports_vision: false
+          fallback_providers: []
+        - name: deepseek
+          description: DeepSeek V4.1 Flash (1M ctx, vision). Hard thinking, architecture, image work, review.
+          provider: commandcode
+          model: deepseek/deepseek-v4.1-flash
+          context_length: 1000000
+          supports_vision: true
+
+# 3. Single-shot auxiliary judges (never agent loops; Hermes default thinking effort)
+auxiliary:
+  orchestrate_sol:
+    provider: openai-codex         # OAuth from `hermes auth add openai-codex`
+    model: gpt-6.2-sol
+    context_length: 1050000
+  orchestrate_fallback:
+    provider: commandcode
+    model: deepseek/deepseek-v4.1-flash
+    context_length: 1000000
+
+plugins:
+  enabled:
+    - orchestrate
