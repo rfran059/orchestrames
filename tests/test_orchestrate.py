@@ -348,7 +348,9 @@ class TestDashboardAggregate(unittest.TestCase):
         settings = agg.read_settings()
         self.assertTrue(settings.get("config_found"), f"config not resolved from {agg._config_path()}")
         names = {t["name"] for t in settings["tiers"]}
-        self.assertEqual(names, {"deepseek"}, f"tier parsing produced {names}")
+        # Configured tiers plus the always-appended judge (sol), which is display-only.
+        self.assertEqual(names, {"deepseek", "sol"}, f"tier parsing produced {names}")
+        self.assertTrue(next(t for t in settings["tiers"] if t["name"] == "sol").get("single_shot"))
         self.assertTrue(settings["tiers"][0]["supports_vision"])
 
     def test_desktop_event_rows_use_absolute_timestamps(self) -> None:
@@ -627,6 +629,70 @@ class TestDashboardAggregate(unittest.TestCase):
         pill = text.split("pill: (color) => ({", 1)[1].split("}),", 1)[0]
         self.assertIn("padding: '2px 9px'", pill.replace("padding: '1px 7px'", "OLD"))
         self.assertIn("lineHeight", pill)
+
+    def test_iso_timestamps_are_parsed_as_utc(self) -> None:
+        """A `...Z` timestamp must never be shifted by the host's UTC offset.
+
+        `_to_epoch` used `time.mktime`, which interprets its argument as LOCAL time. On PST that
+        added eight hours to every ledger row, so ordinary entries rendered AHEAD of the clock and
+        the UI labelled them "(ahead of clock)". Both are UTC by construction, so `timegm`/
+        `fromisoformat` are the correct parsers — mktime silently lies for eight hours a day.
+        """
+        import datetime as _dt
+
+        agg = self._agg()
+        iso = "2026-12-05T10:30:00Z"
+        expected = _dt.datetime.fromisoformat(iso.replace("Z", "+00:00")).timestamp()
+        self.assertEqual(agg._to_epoch(iso), expected)
+        # An epoch number passes through unchanged.
+        self.assertEqual(agg._to_epoch(1796466600.0), 1796466600.0)
+        # An offset-bearing string is honoured rather than assumed.
+        self.assertEqual(
+            agg._to_epoch("2026-12-05T10:30:00+02:00"),
+            _dt.datetime.fromisoformat("2026-12-05T10:30:00+02:00").timestamp(),
+        )
+        # A naive string is treated as UTC, which is how the plugin writes them.
+        self.assertEqual(agg._to_epoch("2026-12-05T10:30:00"), expected)
+        # Round-trip: what we format out is what we read back.
+        self.assertEqual(agg._fmt_iso(expected), "2026-12-05T10:30:00Z")
+
+    def test_sol_is_visible_but_never_counted_as_a_dispatch(self) -> None:
+        """Sol must appear in routes/tiers/roles, and must NOT inflate dispatch totals.
+
+        It is the single-shot judge: it produces gate events, not `route` events, so it was absent
+        everywhere despite judging every gate call. Showing it is right; counting its gate calls as
+        dispatches was not — that produced a negative free share because Sol counted as paid while
+        being excluded from the dispatch total.
+        """
+        agg = self._agg()
+        # Sol is appended alongside a real ladder; with no config there are no tiers to join.
+        cfg = self.tmp / "config.yaml"
+        cfg.write_text(
+            "model:\n  default: x\n"
+            "delegation:\n  backends:\n    orchestrate:\n"
+            "        tiers:\n"
+            "          - name: flint\n            model: recursive/flint-v1.1:free\n"
+            "        default_tier: flint\n",
+            encoding="utf-8",
+        )
+        data = agg.overview(basalt_online=False)
+        routes = {r["tier"]: r for r in data["routes"]}
+        self.assertIn("sol", routes, "sol must appear in the Routes table")
+        if routes["sol"]["dispatches"]:
+            self.assertEqual(routes["sol"]["counted_from"], "gate_calls")
+            self.assertTrue(routes["sol"]["single_shot"])
+
+        tiers = {t["name"]: t for t in data["config"]["tiers"]}
+        self.assertIn("sol", tiers, "sol must appear in the tier ladder")
+        self.assertTrue(tiers["sol"]["single_shot"])
+
+        o = data["overview"]
+        # The split must be internally consistent and must ignore judge calls.
+        self.assertEqual(o["free_dispatches"] + o["paid_dispatches"], o["dispatches_total"])
+        self.assertGreaterEqual(o["free_dispatches"], 0,
+                                "a negative free share means judge calls leaked into the split")
+        self.assertEqual(o["dispatches_total"] + o.get("judge_calls_total", 0),
+                         sum(r["dispatches"] for r in data["routes"]))
 
     def test_desktop_plugin_uses_only_allowed_imports(self) -> None:
         """A runtime desktop plugin may import ONLY '@hermes/plugin-sdk' and 'react'.

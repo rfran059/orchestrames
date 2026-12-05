@@ -623,7 +623,17 @@ function AlertBanner({ alerts, onJump }) {
               children: a.level,
             }),
             jsx('span', { style: { fontWeight: 500, flexShrink: 0 }, children: a.title }),
-            jsx('span', { style: { color: C.muted, flex: 1 }, children: a.detail }),
+            // The DETAIL is the actionable part ("1 routed with no stop event"), so it carries the
+            // alert's own colour rather than muted grey. Muted detail read as background text and the
+            // specific problem was the part most likely to be skimmed past.
+            jsx('span', {
+              style: {
+                color: tone(a.level),
+                flex: 1,
+                fontWeight: a.level === 'error' ? 500 : 400,
+              },
+              children: a.detail,
+            }),
             a.view && jsx('button', {
               onClick: () => onJump(a.view),
               style: { ...S.tab(false), padding: '1px 7px', fontSize: '11px', textDecoration: 'underline' },
@@ -654,7 +664,13 @@ function RoleStrip({ roles, intentState }) {
         jsxs('div', {
           style: { ...S.stat, borderColor: tone(r.matches_intended) },
           children: [
-            jsx('div', { style: S.statLabel, children: r.role }),
+            jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: '6px' },
+              children: [
+                jsx('div', { style: S.statLabel, children: r.role }),
+                r.single_shot && jsx('span', { style: { fontSize: '9px', color: C.warn,
+                  textTransform: 'uppercase', letterSpacing: '0.05em' }, children: 'judge' }),
+              ],
+            }),
             jsxs('div', { style: { display: 'flex', alignItems: 'baseline', gap: '6px' }, children: [
               jsx('div', { style: { ...S.statValue, fontSize: '16px' }, children: r.tier }),
               r.intended_tier && r.intended_tier !== r.tier &&
@@ -767,9 +783,26 @@ function OverviewView({ data, probe }) {
                 jsxs('div', {
                   style: { display: 'flex', gap: '8px', alignItems: 'baseline', fontSize: '11.5px' },
                   children: [
-                    jsx('span', { style: { color: c.ok ? C.ok : C.bad, flexShrink: 0 }, children: c.ok ? '✓' : '✕' }),
-                    jsx('span', { style: { flex: 1 }, children: c.label }),
-                    jsx('span', { style: { ...S.mono, color: C.muted, textAlign: 'right' }, children: c.detail }),
+                    // Same severity model as the Health tab: PASS green, FAIL red, ADV amber. The
+                    // overview summarised with a bare tick/cross and grey detail, so a failing check
+                    // here looked like ordinary text while the same row was red one tab over.
+                    jsx('span', {
+                      style: {
+                        color: c.ok ? C.ok : c.advisory ? C.warn : C.bad,
+                        flexShrink: 0, fontFamily: C.mono, fontWeight: 600,
+                      },
+                      children: c.ok ? '✓' : c.advisory ? '!' : '✕',
+                    }),
+                    jsx('span', { style: { flex: 1, color: c.ok ? undefined : (c.advisory ? C.warn : C.fg) },
+                      children: c.label }),
+                    jsx('span', {
+                      style: {
+                        ...S.mono, textAlign: 'right',
+                        color: c.ok ? C.muted : c.advisory ? C.warn : C.bad,
+                        fontWeight: c.ok ? 400 : 600,
+                      },
+                      children: c.detail,
+                    }),
                   ],
                 }, c.id)
               ),
@@ -788,11 +821,15 @@ function RoutesView({ data }) {
     return copy
   }, [routes, sort])
 
-  const totalDispatches = routes.reduce((n, r) => n + (r.dispatches || 0), 0)
+  // Sol's count is gate calls, not dispatches; keep them separable so the header total is honest.
+  const judgeCalls = routes.filter((r) => r.single_shot).reduce((n, r) => n + (r.dispatches || 0), 0)
+  const totalDispatches = routes
+    .filter((r) => !r.single_shot)
+    .reduce((n, r) => n + (r.dispatches || 0), 0)
 
   return jsx(Card, {
     title: 'Routes',
-    desc: `${routes.length} ${routes.length === 1 ? "route" : "routes"}, ${totalDispatches} ${totalDispatches === 1 ? "dispatch" : "dispatches"}. Sorted by ${sort}. "Reroutes" counts Basalt-offline fallbacks; "overflows" counts quota exhaustion spilling to the paid tier.`,
+    desc: `${routes.length} ${routes.length === 1 ? "route" : "routes"}, ${totalDispatches} ${totalDispatches === 1 ? "dispatch" : "dispatches"}${judgeCalls ? ` plus ${judgeCalls} judge call${judgeCalls === 1 ? "" : "s"}` : ""}. Sorted by ${sort}. "Reroutes" counts Basalt-offline fallbacks; "overflows" counts quota exhaustion spilling to the paid tier.`,
     right: jsx('div', {
       style: { display: 'flex', gap: '4px' },
       children: ['dispatches', 'reroutes', 'overflows', 'escalations'].map((k) =>
@@ -823,9 +860,18 @@ function RoutesView({ data }) {
               children: sorted.map((r) =>
                 jsxs('tr', {
                   children: [
-                    jsx('td', { style: S.td, children: jsx('span', { style: S.pill(C.muted), children: r.tier }) }),
+                    jsx('td', { style: S.td, children: jsxs('span', { style: { display: 'inline-flex', gap: '5px' },
+                      children: [
+                        jsx('span', { style: S.pill(r.single_shot ? C.warn : C.muted), children: r.tier }),
+                        r.single_shot && jsx('span', { style: { fontSize: '9.5px', color: C.muted }, children: 'judge' }),
+                      ],
+                    }) }),
                     jsxs('td', { style: { ...S.td, maxWidth: '300px' }, children: [
                       jsx('div', { style: S.mono, children: r.model }),
+                      r.single_shot && jsx('div', {
+                        style: { fontSize: '10px', color: C.warn },
+                        children: 'single-shot judge — count is gate calls, not dispatches',
+                      }),
                       r.top_label && jsx('div', {
                         style: { fontSize: '10px', color: C.muted }, children: r.top_label,
                       }),
@@ -1255,9 +1301,12 @@ function ConfigView({ data, onSave }) {
                     style: S.pill(t.supports_vision ? C.ok : C.muted),
                     children: t.supports_vision ? 'image' : 'text only',
                   }) }),
-                  jsx('td', { style: S.td, children: jsx('span', {
-                    style: S.pill(t.paid ? C.warn : C.ok),
-                    children: t.paid ? 'paid' : 'free',
+                  jsx('td', { style: S.td, children: jsxs('span', { style: { display: 'inline-flex', gap: '5px' },
+                    children: [
+                      jsx('span', { style: S.pill(t.paid ? C.warn : C.ok),
+                        children: t.paid ? 'paid' : 'free' }),
+                      t.single_shot && jsx('span', { style: { fontSize: '9.5px', color: C.muted }, children: 'judge' }),
+                    ],
                   }) }),
                   jsx('td', { style: S.tdNum, children: caps[t.name] != null ? num(caps[t.name]) : '—' }),
                 ] }, t.name)
@@ -1349,6 +1398,77 @@ function ConfigView({ data, onSave }) {
                       ],
                     }, role)
                   ) }),
+              ],
+            }),
+
+            // --- escalation thresholds ---
+            jsxs('div', {
+              children: [
+                jsx('div', { style: { ...S.statLabel, marginBottom: '6px' }, children: 'Escalate after N consecutive failures' }),
+                jsx('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px' },
+                  children: Object.entries(c.escalation || {}).sort().map(([name, val]) =>
+                    jsxs('div', {
+                      style: { display: 'flex', alignItems: 'center', gap: '8px' },
+                      children: [
+                        jsx('span', { style: { ...S.mono, width: '180px', flexShrink: 0, fontSize: '11px' }, children: name }),
+                        jsx('input', {
+                          type: 'number', min: 1, max: 20,
+                          value: draft[`esc:${name}`] ?? val,
+                          onChange: (e) => setDraft((d) => ({ ...d, [`esc:${name}`]: e.target.value })),
+                          style: fieldStyle,
+                        }),
+                        jsx('button', {
+                          disabled: saving === 'escalation',
+                          onClick: () => save('escalation', { [name]: Number(draft[`esc:${name}`] ?? val) }, name),
+                          style: { ...S.tab(false), border: `1px solid ${C.border}`, opacity: saving ? 0.5 : 1 },
+                          children: saving === 'escalation' ? '…' : 'save',
+                        }),
+                        jsx('span', { style: { fontSize: '10px', color: C.muted }, children: '1-20' }),
+                      ],
+                    }, name)
+                  ) }),
+              ],
+            }),
+
+            // --- escalation ladder ---
+            jsxs('div', {
+              children: [
+                jsx('div', { style: { ...S.statLabel, marginBottom: '4px' }, children: 'Escalation ladder' }),
+                jsx('div', { style: { fontSize: '10px', color: C.muted, marginBottom: '6px', lineHeight: 1.5 },
+                  children: 'Order a failed task climbs. Only configured tiers are valid; a retired name here would send the retry to a tier that cannot route.' }),
+                jsx('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' },
+                  children: [
+                    jsx('span', { style: { ...S.mono, fontSize: '11px', color: C.fg },
+                      children: (draft.ladder ?? (c.escalation_ladder || []).join(' → ')) }),
+                    jsx('select', {
+                      value: '',
+                      onChange: (e) => {
+                        const pick = e.target.value
+                        if (!pick) return
+                        const cur = draft.ladder ? draft.ladder.split(' → ') : (c.escalation_ladder || [])
+                        setDraft((d) => ({ ...d, ladder: [...cur, pick].join(' → ') }))
+                        e.target.value = ''
+                      },
+                      style: { ...fieldStyle, width: '110px' },
+                      children: [jsx('option', { value: '', children: 'append…' }),
+                        ...tiers.map((t) => jsx('option', { value: t.name, children: t.name }, t.name))],
+                    }),
+                    jsx('button', {
+                      onClick: () => setDraft((d) => { const n = { ...d }; delete n.ladder; return n }),
+                      style: { ...S.tab(false), border: `1px solid ${C.border}` },
+                      children: 'reset',
+                    }),
+                    jsx('button', {
+                      disabled: saving === 'telemetry.escalation_ladder',
+                      onClick: () => {
+                        const list = (draft.ladder ?? (c.escalation_ladder || []).join(' → '))
+                          .split('→').map((x) => x.trim()).filter(Boolean)
+                        save('telemetry.escalation_ladder', list, 'escalation ladder')
+                      },
+                      style: { ...S.tab(false), border: `1px solid ${C.border}`, opacity: saving ? 0.5 : 1 },
+                      children: saving === 'telemetry.escalation_ladder' ? '…' : 'save',
+                    }),
+                  ] }),
               ],
             }),
 

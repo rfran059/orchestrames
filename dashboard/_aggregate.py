@@ -12,6 +12,7 @@ is a one-function change rather than a hunt through the views.
 
 from __future__ import annotations
 
+import calendar
 import json
 import os
 import time
@@ -40,6 +41,8 @@ SETTINGS_WRITE_INTENT = {
         "max_parallel_subagents",
         "local_context_window",
         "default_tier",
+        "escalation",
+        "telemetry.escalation_ladder",
     ],
 }
 
@@ -123,6 +126,11 @@ def _to_epoch(ts: Any) -> float | None:
 
     The ledger contains both: older records were written with `...Z` timestamps and newer ones with
     floats, so a single parser that assumed one form crashed the whole view on the other.
+
+    ISO strings are parsed as UTC. `time.mktime` was used here and it interprets its argument as
+    LOCAL time, so every `...Z` row was shifted by the host's UTC offset — 8 hours on PST — which
+    made ordinary ledger entries render AHEAD of the clock and look future-dated. `calendar.timegm`
+    is the UTC counterpart and is the correct one for a `Z` timestamp.
     """
     if ts is None:
         return None
@@ -136,9 +144,18 @@ def _to_epoch(ts: Any) -> float | None:
         return float(text)
     except ValueError:
         pass
+    # Prefer a real ISO parse, which carries the offset when one is present.
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            # No offset in the string: these are UTC by construction (see store._utc_iso).
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.timestamp()
+    except ValueError:
+        pass
     for fmt in ("%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S"):
         try:
-            return time.mktime(time.strptime(text, fmt))
+            return calendar.timegm(time.strptime(text, fmt))
         except ValueError:
             continue
     return None
@@ -154,6 +171,24 @@ def _fmt_iso(ts: Any) -> str | None:
 # ------------------------------------------------------------------------------------- settings
 
 DEFAULT_LADDER = ["qwen4x4", "swiftx1", "flint", "beam", "deepseek"]
+
+# Sol is NOT a subagent tier: it is the single-shot judge reached through sol_plan / sol_check. It
+# never receives a dispatch, so it produces no `route` event — which is why it was invisible in
+# Routes, absent from the Config ladder, and unranked in the role strip despite judging every gate
+# call. Declared once here and appended to the places that should show it.
+SOL_TIER = {
+    "name": "sol",
+    "model": "gpt-6.2-sol",
+    "provider": "openai-codex",
+    "context_length": 1050000,
+    "supports_vision": False,
+    "paid": True,
+    "single_shot": True,
+    "description": (
+        "GPT 6.2 Sol via Codex OAuth (1.05M ctx). Single-shot judge only — sol_plan and sol_check. "
+        "Never a delegated subagent. Paid: provider quota applies."
+    ),
+}
 
 # Tier names that no longer exist, mapped to what they mean now. The ladder once had a single
 # `local` tier (the 65k Swift slot) plus a `deep` tier that was a mislabelled duplicate of the same
@@ -171,6 +206,10 @@ DEFAULT_OFFLINE = {"scout": "flint", "worker": "flint", "coder": "flint", "think
 # Online role intent, mirroring `settings.ROLE_DEFAULT_TIERS`. Duplicated rather than imported: the
 # dashboard runs in a process that may not have loaded the plugin package, and this module states
 # explicitly that it duplicates the plugin rather than importing it.
+# Roles that do not dispatch a child at all. Shown in the role strip so the judge is visible
+# alongside the workers, but never counted as a dispatch target.
+SOL_ROLES = ("judge",)
+
 DEFAULT_ROLE_TIERS = {
     "scout": "qwen4x4", "worker": "qwen4x4", "coder": "qwen4x4",
     "thinker": "beam", "specialist": "deepseek", "reviewer": "deepseek",
@@ -272,7 +311,10 @@ def read_settings() -> dict[str, Any]:
     models = raw.get("model") if isinstance(raw.get("model"), Mapping) else {}
     return {
         "config_path": str(_config_path()),
-        "config_found": bool(raw),
+        # Ask the FILE whether a config exists. `_load_raw_config` merges built-in defaults in when
+        # the file is absent, so `bool(raw)` was always true and the view claimed to have read a
+        # config it never had.
+        "config_found": _config_path().exists(),
         "main_model": str((models or {}).get("default") or ""),
         "main_provider": str((models or {}).get("provider") or ""),
         "backend": str(deleg.get("backend") or "") if isinstance(deleg, Mapping) else "",
@@ -287,7 +329,14 @@ def read_settings() -> dict[str, Any]:
         "role_default_tiers": online,
         "escalation_ladder": (backend.get("telemetry") or {}).get("escalation_ladder")
         or DEFAULT_LADDER,
-        "tiers": tier_rows,
+        "escalation": backend.get("escalation") or {},
+        "max_parallel_subagents": backend.get("max_parallel_subagents"),
+        # Sol is appended as a NON-SUBAGENT tier: it judges, it never receives a dispatch. Shown in
+        # the ladder so the paid side of the stack is visible, with `single_shot` explaining why it
+        # has no monthly cap or role of its own.
+        # Sol is appended only alongside a real ladder: with no config, tier_rows is empty and
+        # appending it produced tiers == ['sol'], making every role look dangling.
+        "tiers": (tier_rows + [dict(SOL_TIER)]) if tier_rows else [],
         "basalt_health_url": str(
             backend.get("basalt_health_url") or "http://127.0.0.1:8081/v1/models"
         ),
@@ -462,6 +511,41 @@ def apply_setting(key: str, value: Any) -> dict[str, Any]:
                         "configured": sorted(tier_names)}
             block[key] = text
 
+        elif key == "escalation":
+            if not isinstance(value, Mapping):
+                return {"ok": False, "error": "escalation must be an object {setting: int}"}
+            allowed = {"local_fail_threshold", "deepseek_fail_threshold"}
+            merged = dict(block.get("escalation") or {})
+            for name, raw_v in value.items():
+                if str(name) not in allowed:
+                    return {"ok": False, "error": f"unknown escalation key {name!r}",
+                            "valid_keys": sorted(allowed)}
+                try:
+                    n = int(raw_v)
+                except (TypeError, ValueError):
+                    return {"ok": False, "error": f"{name} must be an integer"}
+                # 0 would mean "escalate on the first failure" is off, which silently disables it.
+                if not 1 <= n <= 20:
+                    return {"ok": False, "error": f"{name} must be 1-20 consecutive failures"}
+                merged[str(name)] = n
+            block[key] = merged
+
+        elif key == "telemetry.escalation_ladder":
+            if not isinstance(value, (list, tuple)):
+                return {"ok": False, "error": "escalation_ladder must be a list of tier names"}
+            cleaned = [str(v).strip() for v in value if str(v).strip()]
+            if not cleaned:
+                return {"ok": False, "error": "escalation_ladder cannot be empty"}
+            unknown = [t for t in cleaned if t not in tier_names]
+            if unknown:
+                return {"ok": False, "error": f"unknown tiers in ladder: {unknown}",
+                        "configured": sorted(tier_names)}
+            if len(set(cleaned)) != len(cleaned):
+                return {"ok": False, "error": "escalation_ladder has duplicate tiers"}
+            telemetry = dict(block.get("telemetry") or {})
+            telemetry["escalation_ladder"] = cleaned
+            block["telemetry"] = telemetry
+
         # Read-modify-write of the TEXT is intentional: only the orchestrate block changes.
         new_raw = _splice_orchestrate_block(raw, block)
         # Verify before writing. A splice that drops unrelated keys must never reach disk.
@@ -584,8 +668,10 @@ def _route_rows(ledger: Iterable[Mapping[str, Any]],
             if row["tier"] not in live_tiers:
                 continue
             # A tier that exists but whose recorded model predates a model swap is history, not a
-            # current route. Showing it implies the tier still serves that model.
-            if _tier_model(settings, row["tier"]) != row["model"]:
+            # current route. Showing it implies the tier still serves that model. When the tier has
+            # no configured model (no config at all), there is nothing to compare against, so keep it.
+            current_model = _tier_model(settings, row["tier"])
+            if current_model is not None and current_model != row["model"]:
                 continue
         out.append({
             "tier": row["tier"],
@@ -605,6 +691,44 @@ def _route_rows(ledger: Iterable[Mapping[str, Any]],
         })
     out.sort(key=lambda r: (-r["dispatches"], r["tier"]))
     return out
+
+
+def _sol_route_row(ledger: Iterable[Mapping[str, Any]]) -> dict[str, Any] | None:
+    """A Routes row for Sol, built from GATE events rather than `route` events.
+
+    Sol is reached through sol_plan/sol_check, not a dispatch, so it never emits a `route` event and
+    was entirely absent from the Routes table despite judging every gate call. Counting gate events
+    is the correct denominator: one gate call is one Sol request.
+    """
+    gates = [
+        ev for ev in ledger
+        if ev.get("event") == "gate"
+        and str(ev.get("judge_tier") or "sol").lower() == "sol"
+    ]
+    if not gates:
+        return None
+    verdicts: Counter = Counter(str(ev.get("verdict") or "?") for ev in gates)
+    last = 0.0
+    for ev in gates:
+        ts = _to_epoch(ev.get("ts"))
+        if ts is not None and ts > last:
+            last = ts
+    return {
+        "tier": "sol",
+        "model": SOL_TIER["model"],
+        "dispatches": len(gates),
+        "reroutes": 0,
+        "vision_reroutes": 0,
+        "overflows": 0,
+        "escalations": 0,
+        "last_used": _fmt_iso(last) if last else None,
+        "top_label": "judge — " + ", ".join(f"{k}:{v}" for k, v in verdicts.most_common(3)),
+        "model_current": True,
+        # Marks the row as gate-call volume, not delegated child work, so the two are not summed
+        # as if they were the same thing.
+        "counted_from": "gate_calls",
+        "single_shot": True,
+    }
 
 
 def _tier_model(settings: Mapping[str, Any], tier: str) -> str | None:
@@ -974,6 +1098,21 @@ def _health(settings: Mapping[str, Any], budget: Mapping[str, Any],
         else ("counters moving" if settings.get("free_tier_monthly_cap") else "no caps configured"),
         advisory=routed_n < 20)
 
+    # 14a. Every tier named in the escalation ladder must still exist. The ladder is walked when a
+    #      task fails, so a retired name there means the retry targets a tier that cannot route.
+    ladder_names = [str(t).lower() for t in (settings.get("escalation_ladder") or [])]
+    ladder_known = {c.lower() for c in configured} | set(LEGACY_TIER_NAMES) | {"sol"}
+    ladder_stale = [t for t in ladder_names if t and t not in ladder_known]
+    add("ladder_tiers_exist", "Escalation ladder names only configured tiers",
+        (not ladder_stale) or not configured,
+        ("retired tier(s) in ladder: " + ", ".join(ladder_stale)) if ladder_stale
+        else (f"{len(ladder_names)} rungs resolve" if ladder_names else "no ladder configured"))
+
+    # 14b. The ladder must not contain duplicates: a repeated rung silently shortens the climb.
+    add("ladder_unique", "Escalation ladder has no duplicate rungs",
+        len(set(ladder_names)) == len(ladder_names),
+        "duplicates present" if len(set(ladder_names)) != len(ladder_names) else "unique")
+
     # 14. The ledger is appendable. A read-only data dir silently stops all recording.
     try:
         probe = data_dir()
@@ -1064,6 +1203,28 @@ def _role_matrix(ledger: Iterable[Mapping[str, Any]],
             # a false "mismatch" for a role nobody wrote a rule for.
             "matches_intended": (top_tier == want) if want else None,
         })
+    # The judge never routes a child, so add it explicitly from gate events. Without this the role
+    # strip showed every worker but not the model that approves their releases.
+    gates = [ev for ev in ledger
+             if ev.get("event") == "gate"
+             and str(ev.get("judge_tier") or "sol").lower() == "sol"]
+    if gates:
+        verdicts = Counter(str(ev.get("verdict") or "?") for ev in gates)
+        out.append({
+            "role": "judge",
+            "tier": "sol",
+            "tier_counts": {"sol": len(gates)},
+            "tasks": len(gates),
+            "reroutes": 0,
+            "escalations": 0,
+            "intended_tier": "sol",
+            "intent_state": intent_state,
+            "matches_intended": True,
+            # Distinguishes judge calls from delegated children everywhere this row is summarised.
+            "single_shot": True,
+            "verdicts": dict(verdicts),
+        })
+
     out.sort(key=lambda r: (-r["tasks"], r["role"]))
     return out
 
@@ -1078,7 +1239,7 @@ def _alerts(health: Mapping[str, Any], budget: Mapping[str, Any],
     if failed:
         alerts.append({
             "level": "error",
-            "title": f"{len(failed)} invariant(s) failing",
+            "title": f"{len(failed)} {'invariant' if len(failed) == 1 else 'invariants'} failing",
             "detail": "; ".join(f"{c['label']} — {c['detail']}" for c in failed[:3]),
             "view": "health",
         })
@@ -1088,7 +1249,7 @@ def _alerts(health: Mapping[str, Any], budget: Mapping[str, Any],
             alerts.append({
                 "level": "warn",
                 "title": f"{tier['tier']} monthly allowance exhausted",
-                "detail": f"{tier['reserved']}/{tier['cap']} reserved; new work overflows to "
+                "detail": f"{tier['used']}/{tier['cap']} used; new work overflows to "
                           f"{budget.get('overflow_tier') or 'refusal'}",
                 "view": "budget",
             })
@@ -1096,14 +1257,16 @@ def _alerts(health: Mapping[str, Any], budget: Mapping[str, Any],
             alerts.append({
                 "level": "warn",
                 "title": f"{tier['tier']} at {tier['pct']}% of its monthly allowance",
-                "detail": f"{tier['reserved']}/{tier['cap']} reserved, resets {budget.get('resets')}",
+                "detail": f"{tier['used']}/{tier['cap']} used, resets {budget.get('resets')}",
                 "view": "budget",
             })
 
     if budget.get("overflow_events"):
         alerts.append({
             "level": "info",
-            "title": f"{budget['overflow_events']} dispatch(es) overflowed to a paid tier",
+            "title": (f"{budget['overflow_events']} "
+                      f"{'dispatch' if budget['overflow_events'] == 1 else 'dispatches'} "
+                      f"overflowed to a paid tier"),
             "detail": f"free-tier cap reached; overflow target {budget.get('overflow_tier') or 'none'}",
             "view": "budget",
         })
@@ -1112,7 +1275,9 @@ def _alerts(health: Mapping[str, Any], budget: Mapping[str, Any],
     if misrouted:
         alerts.append({
             "level": "info",
-            "title": f"{sum(r['vision_reroutes'] for r in misrouted)} image task(s) rerouted for vision",
+            "title": (f"{sum(r['vision_reroutes'] for r in misrouted)} "
+                      f"image {'task' if sum(r['vision_reroutes'] for r in misrouted) == 1 else 'tasks'} "
+                      f"rerouted for vision"),
             "detail": "the requested tier was text-only and the image was moved to a capable tier",
             "view": "routes",
         })
@@ -1134,19 +1299,29 @@ def overview(basalt_online: bool | None = None) -> dict[str, Any]:
     ledger = read_ledger()
 
     routes = _route_rows(ledger, settings)
-    total_dispatches = sum(r["dispatches"] for r in routes)
+    # Sol never appears in a `route` event; its row is derived from gate calls so the judge is
+    # visible in the same table as the workers, clearly marked as single-shot.
+    sol_row = _sol_route_row(ledger)
+    if sol_row is not None:
+        routes = routes + [sol_row]
+    # Sol's row counts gate calls, not dispatches. Summing it in inflated the dispatch total and the
+    # free/paid split by every judge call, so single-shot rows are excluded here and reported apart.
+    total_dispatches = sum(r["dispatches"] for r in routes if not r.get("single_shot"))
+    total_judge_calls = sum(r["dispatches"] for r in routes if r.get("single_shot"))
     tier_totals = Counter()
     for r in routes:
         tier_totals[r["tier"]] += r["dispatches"]
 
-    # Split by the tier's own `paid` flag where known, so adding a paid tier cannot silently count
-    # as free. Retired local names fold into free; anything not marked paid is treated as free.
+    # Split by the tier's own `paid` flag where known. Single-shot rows (Sol's gate calls) are
+    # EXCLUDED from both sides: they are not dispatches, and including them in paid while excluding
+    # them from the total produced a negative free share (-13/27 at one point).
     paid_names = {
         str(t.get("name")) for t in (settings.get("tiers") or [])
         if t.get("paid")
-    } | {"deepseek", "sol", "deepseek_pro", "gpt"}
-    paid_dispatches = sum(n for t, n in tier_totals.items() if t in paid_names)
-    free_dispatches = total_dispatches - paid_dispatches
+    } | {"deepseek", "sol"}
+    dispatch_totals = {t: n for t, n in tier_totals.items() if t not in ("sol",)}
+    paid_dispatches = sum(n for t, n in dispatch_totals.items() if t in paid_names)
+    free_dispatches = max(0, total_dispatches - paid_dispatches)
 
     basalt = {
         "url": settings.get("basalt_health_url"),
@@ -1169,6 +1344,7 @@ def overview(basalt_online: bool | None = None) -> dict[str, Any]:
             "conversations": len(state.get("conversations") or {}),
             "ledger_events": len(ledger),
             "dispatches_total": total_dispatches,
+            "judge_calls_total": total_judge_calls,
             "dispatches_by_tier": dict(tier_totals),
             "free_dispatches": free_dispatches,
             "paid_dispatches": paid_dispatches,
