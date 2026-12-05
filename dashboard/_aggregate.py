@@ -260,6 +260,48 @@ def _load_raw_config() -> dict[str, Any]:
     return {}
 
 
+def codex_allowance() -> dict[str, Any]:
+    """Live Codex Plus allowance, read from the same source Hermes itself uses.
+
+    Hermes exposes this through `agent.account_usage.fetch_account_usage`, which reads the Codex
+    usage API with the OAuth credential already on disk. Reading it the same way means the panel and
+    `/usage` can never disagree, and the weekly/5-hour windows come from the provider rather than
+    from a number someone typed into config.
+
+    Fail-open by design: no credential, no network or a schema change returns
+    `{"available": False, "reason": ...}` and the panel says so, rather than inventing headroom.
+    """
+    out: dict[str, Any] = {"available": False, "windows": [], "plan": None, "notes": []}
+    try:
+        from agent.account_usage import fetch_account_usage  # type: ignore
+
+        errors: list[BaseException] = []
+        snap = fetch_account_usage("openai-codex", read_only=True, on_error=errors.append)
+        if snap is None:
+            out["reason"] = (
+                f"{type(errors[0]).__name__}: {errors[0]}"
+                if errors else "no Codex credential available to this process"
+            )
+            return out
+        for w in (snap.windows or ()):
+            used = w.used_percent
+            out["windows"].append({
+                "label": str(w.label),
+                "used_percent": None if used is None else float(used),
+                "remaining_percent": None if used is None else max(0.0, 100.0 - float(used)),
+                "reset_at": w.reset_at.isoformat() if getattr(w, "reset_at", None) else None,
+                "scope": str(getattr(w, "scope", "account")),
+            })
+        out["plan"] = snap.plan
+        out["notes"] = list(snap.details or ())
+        out["available"] = bool(out["windows"])
+        if not out["available"]:
+            out["reason"] = "usage API returned no windows"
+    except Exception as exc:
+        out["reason"] = f"{type(exc).__name__}: {exc}"
+    return out
+
+
 def read_settings() -> dict[str, Any]:
     """Effective orchestration settings, read from config.yaml with the plugin's defaults.
 
@@ -1020,11 +1062,26 @@ def _budget_view(budget: Mapping[str, Any], settings: Mapping[str, Any],
                      else "consumes plan allowance (weekly and 5-hour caps); no monetary value"),
         })
 
+    # Command Code spend is COMPUTED from the token ledger at the published rate card, because the
+    # provider exposes no usage endpoint. Codex allowance is READ from Hermes's own usage API. Two
+    # different mechanisms, both able to say "this is how much is left".
+    command_code: dict[str, Any] = {"available": False}
+    try:
+        import pricing as _pricing  # type: ignore
+
+        tel_rows = _tail_jsonl(data_dir() / "telemetry.jsonl", 200000)
+        if tel_rows:
+            command_code = {"available": True, **_pricing.summarise(tel_rows)}
+    except Exception as exc:
+        command_code = {"available": False, "reason": f"{type(exc).__name__}: {exc}"}
+
     return {
         "month": month,
         "resets": _next_month_start(month),
         "tiers": tiers,
         "paid_allowances": paid_allowances,
+        "command_code": command_code,
+        "codex": codex_allowance(),
         "overflow_tier": settings.get("free_tier_cap_overflow"),
         "overflow_events": overflow_events,
         "sol_today": int(daily.get(today, 0) or 0),

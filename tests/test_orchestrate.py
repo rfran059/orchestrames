@@ -799,6 +799,97 @@ class TestDashboardAggregate(unittest.TestCase):
         ok = agg._health({"tiers": [{"name": "x", "billing": "metered"}]}, {}, [], {})
         self.assertTrue(next(c for c in ok["checks"] if c["id"] == "billing_classes_valid")["ok"])
 
+    # ------------------------------------------------------------------ Command Code billing
+
+    def _pricing(self):
+        import importlib.util
+        path = Path(__file__).resolve().parent.parent / "dashboard" / "pricing.py"
+        spec = importlib.util.spec_from_file_location("_orch_pricing", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def test_peak_is_weekday_only(self) -> None:
+        """Peak is Mon-Fri 01-04 and 06-10 UTC. The weekend is entirely off-peak.
+
+        Peak doubles the rate, and 48 of 168 hours are weekend. Treating the weekend as peaking, or
+        ignoring peak altogether, misstates spend by up to 2x.
+        """
+        from datetime import datetime, timezone
+        p = self._pricing()
+        friday_2am = datetime(2026, 12, 4, 2, 0, tzinfo=timezone.utc)    # Friday
+        saturday_2am = datetime(2026, 12, 5, 2, 0, tzinfo=timezone.utc)  # Saturday
+        friday_noon = datetime(2026, 12, 4, 12, 0, tzinfo=timezone.utc)
+        monday_7am = datetime(2026, 12, 7, 7, 0, tzinfo=timezone.utc)
+        monday_11am = datetime(2026, 12, 7, 11, 0, tzinfo=timezone.utc)
+        self.assertTrue(p.is_peak(friday_2am), "02:00 UTC Friday is peak")
+        self.assertFalse(p.is_peak(saturday_2am), "Saturday is never peak")
+        self.assertFalse(p.is_peak(friday_noon), "12:00 UTC is off-peak")
+        self.assertTrue(p.is_peak(monday_7am), "07:00 UTC is in the 06-10 window")
+        self.assertFalse(p.is_peak(monday_11am), "11:00 UTC is past the window")
+
+    def test_member_rate_beats_list_and_peak_doubles(self) -> None:
+        """GOAT pays 40% of list; a peak call is 2x the off-peak member call."""
+        from datetime import datetime, timezone
+        p = self._pricing()
+        off = datetime(2026, 12, 4, 12, 0, tzinfo=timezone.utc)
+        peak = datetime(2026, 12, 4, 2, 0, tzinfo=timezone.utc)
+        model = "deepseek/deepseek-v4.1-flash"
+        member_off = p.call_cost(model, 1_000_000, 0, 0, when=off, member=True)
+        list_off = p.call_cost(model, 1_000_000, 0, 0, when=off, member=False)
+        member_peak = p.call_cost(model, 1_000_000, 0, 0, when=peak, member=True)
+        self.assertAlmostEqual(list_off, 0.15, places=6, msg="list input rate is $0.15/M")
+        self.assertAlmostEqual(member_off, 0.06, places=6, msg="GOAT pays 40% of list")
+        self.assertAlmostEqual(member_peak, 0.12, places=6, msg="peak doubles the member rate")
+
+    def test_unknown_model_is_not_guessed(self) -> None:
+        """An unpriced model must cost 0 and be named, never silently priced as something else."""
+        from datetime import datetime, timezone
+        p = self._pricing()
+        out = p.summarise(
+            [{"ts": datetime(2026, 12, 4, 12, tzinfo=timezone.utc).timestamp(),
+              "model": "deepseek/not-a-real-model", "in_new": 1000, "cache_read": 0, "out": 10}]
+        )
+        self.assertEqual(out["usd_month"], 0.0)
+        self.assertIn("deepseek/not-a-real-model", out["unknown_models"])
+
+    def test_summarise_splits_the_windows_provider_actually_enforces(self) -> None:
+        """Month, week and 5-hour must be separate: the short window bites first."""
+        from datetime import datetime, timedelta, timezone
+        p = self._pricing()
+        now = datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc)
+        rows = [
+            # 6 hours ago: inside the 5-hour? no. inside week+month: yes.
+            {"ts": (now - timedelta(hours=6)).timestamp(), "model": "deepseek/deepseek-v4.1-flash",
+             "in_new": 1_000_000, "cache_read": 0, "out": 0},
+            # 1 hour ago: inside all three.
+            {"ts": (now - timedelta(hours=1)).timestamp(), "model": "deepseek/deepseek-v4.1-flash",
+             "in_new": 1_000_000, "cache_read": 0, "out": 0},
+        ]
+        out = p.summarise(rows, now=now)
+        self.assertGreater(out["usd_window_5h"], 0)
+        self.assertGreater(out["usd_week"], out["usd_window_5h"],
+                           "the week must include work the 5-hour window has already expired")
+
+    def test_budget_payload_carries_both_allowance_sources(self) -> None:
+        """Codex is read; Command Code is computed. Both must be present and labelled."""
+        agg = self._agg()
+        budget = agg.overview(basalt_online=False)["budget"]
+        self.assertIn("codex", budget)
+        self.assertIn("command_code", budget)
+        codex = budget["codex"]
+        self.assertIn("available", codex)
+        if codex["available"]:
+            self.assertTrue(codex["windows"], "an available snapshot must carry windows")
+            for w in codex["windows"]:
+                self.assertIn("remaining_percent", w)
+                self.assertLessEqual(w["remaining_percent"], 100.0)
+        cc = budget["command_code"]
+        self.assertIn("available", cc)
+        if cc["available"]:
+            for key in ("usd_month", "usd_week", "usd_window_5h"):
+                self.assertIsInstance(cc[key], (int, float))
+
     def test_desktop_plugin_uses_only_allowed_imports(self) -> None:
         """A runtime desktop plugin may import ONLY '@hermes/plugin-sdk' and 'react'.
 
