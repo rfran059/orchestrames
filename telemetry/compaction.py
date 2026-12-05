@@ -422,4 +422,9 @@ class CacheAwareContextEngine(ContextEngine):
         return None
 
     def __getattr__(self, item: str) -> Any:
+        # `self._inner` is itself resolved through __getattr__, so looking it up before it exists
+        # recurses until Python gives up. `copy.copy(engine)` (the base clone path the host falls
+        # back to) hit exactly that and raised RecursionError.
+        if item == "_inner":
+            raise AttributeError(item)
         return getattr(self._inner, item)

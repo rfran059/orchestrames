@@ -100,9 +100,9 @@ def is_git_commit(command: str, wrapper_pattern: str = "") -> bool:
     cmd = _unwrap_shell(command, wrapper_pattern)
     return bool(
         re.search(
-            r"(?i)(?:^|[;&|]\s*)\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*"
+            r"(?i)(?:^|[;&|\n]\s*)\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*"
             r"(?:(?:\S*/)?git(?:\.exe)?)"
-            r'(?:\s+(?:-[Cc]\s+(?:"[^"]+"|\'[^\']+\'|\S+)|--git-dir(?:=| \S+)|--work-tree(?:=| \S+)|--no-pager))*'
+            r'(?:\s+(?:-[Cc]\s+(?:"[^"]+"|\'[^\']+\'|\S+)|--git-dir(?:=\S+|\s+\S+)|--work-tree(?:=\S+|\s+\S+)|--no-pager))*'
             r"\s+(?:commit|ci)\b",
             cmd,
         )
@@ -115,9 +115,9 @@ def is_git_push(command: str, wrapper_pattern: str = "") -> bool:
     cmd = _unwrap_shell(command, wrapper_pattern)
     return bool(
         re.search(
-            r"(?i)(?:^|[;&|]\s*)\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*"
+            r"(?i)(?:^|[;&|\n]\s*)\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*"
             r"(?:(?:\S*/)?git(?:\.exe)?)"
-            r'(?:\s+(?:-[Cc]\s+(?:"[^"]+"|\'[^\']+\'|\S+)|--git-dir(?:=| \S+)|--work-tree(?:=| \S+)|--no-pager))*'
+            r'(?:\s+(?:-[Cc]\s+(?:"[^"]+"|\'[^\']+\'|\S+)|--git-dir(?:=\S+|\s+\S+)|--work-tree(?:=\S+|\s+\S+)|--no-pager))*'
             r"\s+push\b",
             cmd,
         )
@@ -154,6 +154,11 @@ def push_authorization_problem(command: str, repo_hint: str | None, approved_sha
             rest = rest[2:]
         if rest and rest[0] == "push":
             rest = rest[1:]
+        elif rest and "push" in segment:
+            # This segment merely CONTAINS the word "push" (e.g. `git commit -m "push fix"`), so it
+            # is not a push at all. The old code fell through and counted positionals from a
+            # non-push command, refusing a legitimate later `git push` with a bogus reason.
+            continue
         for flag in rest:
             if flag.startswith("-"):
                 # `flag in _UNSAFE_PUSH_FLAGS` compares WHOLE tokens, so clustered short flags
@@ -175,6 +180,14 @@ def push_authorization_problem(command: str, repo_hint: str | None, approved_sha
                 return (
                     f"refspec `{flag}` selects its own source/destination, so the pushed commit "
                     f"cannot be verified. Use `git push <remote> <branch>`."
+                )
+            elif flag.startswith("+"):
+                # `+<refspec>` is the shorthand for a forced update. "+" sits in the unsafe list but
+                # was only consulted under `flag.startswith("-")`, so it was dead there and this
+                # branch never saw `+master` either (no colon).
+                return (
+                    f"`{flag}` forces the update (the `+` prefix), which a high-lane release does "
+                    f"not authorize. Push the released commit without forcing."
                 )
         positionals = [t for t in rest if not t.startswith("-")]
         if len(positionals) > 2:
@@ -201,7 +214,9 @@ def push_authorization_problem(command: str, repo_hint: str | None, approved_sha
                 f"{'`' + branch + '` points at ' if branch else 'HEAD is '}{head[:12]}. "
                 "Push the released commit, or release the new one with sol_check."
             )
-        return None
+        # IMPORTANT: keep inspecting the remaining segments. Returning None here authorized the
+        # WHOLE command from the first good segment, so `git push origin main && git push -f ...`
+        # (and `; git push --all`) passed inspection and then executed the second, unsafe half.
     return None
 
 
@@ -223,10 +238,17 @@ def scope_violation(tool_args: Any, conv: dict[str, Any]) -> str | None:
     return None
 
 
-def is_test_or_build_command(command: str, pattern: str) -> bool:
+def is_test_or_build_command(command: str, pattern: str, wrapper_pattern: str = "") -> bool:
+    """Whether this runs a test/build command.
+
+    Unwraps a shell wrapper first, like is_git_commit/is_git_push. Without it, `bash -c 'npm test'`
+    did not match, so runtime.on_post_tool_call never incremented `consecutive_failures` for
+    wrapped runs and the escalation ladder never fired on those real failures.
+    """
     if not command:
         return False
-    return bool(re.search(pattern, command))
+    cmd = _unwrap_shell(command, wrapper_pattern)
+    return bool(re.search(pattern, cmd))
 
 
 def extract_exit_code(result: Any) -> int | None:

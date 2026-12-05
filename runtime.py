@@ -333,7 +333,9 @@ class OrchestrateRuntime:
                         "release_committed", conv_id=conv_id, command=cmd[:160], sha=sha[:16]
                     )
 
-        if not rules.is_test_or_build_command(cmd, settings.test_command_pattern):
+        if not rules.is_test_or_build_command(
+            cmd, settings.test_command_pattern, settings.shell_wrapper_pattern
+        ):
             return
 
         if exit_code is None:

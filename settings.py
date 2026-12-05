@@ -104,6 +104,10 @@ ROLE_DEFAULT_TIERS: dict[str, str] = {
 # the same intelligence class with 4x the context. Sending them to Beam was one rung too high — it
 # spent the bigger model on work that never needed it and blurred the line between "cheap worker"
 # and "long-context thinker". Beam now takes only the thinker-class tasks.
+# Free-tier monthly caps. Kept as a module constant so a partial override can MERGE against the
+# defaults instead of replacing the whole map (a tier missing from the map is UNMETERED).
+DEFAULT_FREE_TIER_MONTHLY_CAP: dict[str, int] = {"flint": 1000, "beam": 1000}
+
 OFFLINE_ROLE_TIERS: dict[str, str] = {
     "scout": "flint",         # 262k is ample for research; same class as the model it replaces
     "worker": "flint",        # mapped mechanical edits: never needed 1M or Beam's extra reasoning
@@ -201,7 +205,7 @@ class OrchestrateSettings:
     # Free tiers are metered by the provider per calendar month, independently per model.
     # {tier: cap}; 0 = unlimited. Enforced at dispatch by store.reserve_tier_slot().
     free_tier_monthly_cap: dict[str, int] = field(
-        default_factory=lambda: {"flint": 1000, "beam": 1000}
+        default_factory=lambda: dict(DEFAULT_FREE_TIER_MONTHLY_CAP)
     )
     # Where a capped free tier overflows: a tier name, or "" to refuse the task outright.
     free_tier_cap_overflow: str = "deepseek"
@@ -234,6 +238,25 @@ class OrchestrateSettings:
         return {str(t["name"]): dict(t) for t in self.tiers if isinstance(t, dict) and t.get("name")}
 
 
+def _as_bool(value: Any, default: bool = False) -> bool:
+    """Coerce a config value to bool, treating the STRING 'false' as False.
+
+    ``bool("false")`` is True, and the host passes config values through as literal strings when
+    an env placeholder is unresolved, so a documented `enabled_by_default: false` could switch the
+    plugin ON.
+    """
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return default
+    text = str(value).strip().lower()
+    if text in ("1", "true", "yes", "on"):
+        return True
+    if text in ("0", "false", "no", "off", ""):
+        return False
+    return default
+
+
 def extract_backend_block(raw_config: Any) -> dict[str, Any]:
     """Extract delegation.backends.orchestrate from full config, delegation section, or backend block."""
     if not isinstance(raw_config, dict):
@@ -246,7 +269,10 @@ def extract_backend_block(raw_config: Any) -> dict[str, Any]:
     backends = raw_config.get("backends")
     if isinstance(backends, dict) and isinstance(backends.get("orchestrate"), dict):
         return dict(backends["orchestrate"])
-    if any(k in raw_config for k in ("tiers", "sol_budget", "default_tier", "edit_tools", "basalt_health_url")):
+    # Treat any non-empty dict as the block. The old sentinel-name check silently returned {}
+    # for a backend block that customised only other keys (a caps-only or escalation-only config),
+    # so every override was replaced by defaults. `load_settings(block)` passes exactly this shape.
+    if isinstance(raw_config, dict) and raw_config:
         return dict(raw_config)
     return {}
 
@@ -292,7 +318,7 @@ def load_settings(raw_config: Any = None) -> OrchestrateSettings:
                 stacklevel=2,
             )
     if "pass_context_length_in_route" in block:
-        s.pass_context_length_in_route = bool(block["pass_context_length_in_route"])
+        s.pass_context_length_in_route = _as_bool(block["pass_context_length_in_route"])
 
     if isinstance(block.get("tiers"), list) and block["tiers"]:
         s.tiers = [dict(t) for t in block["tiers"] if isinstance(t, dict) and t.get("name")]
@@ -303,7 +329,11 @@ def load_settings(raw_config: Any = None) -> OrchestrateSettings:
                         s.basalt_health_url = str(t["health_url"])
                     elif t.get("base_url"):
                         s.basalt_health_url = str(t["base_url"]).rstrip("/") + "/models"
-                    if t.get("context_length"):
+                    # Respect an explicit top-level `local_context_window`. This ran
+                    # unconditionally and silently overwrote it, so the documented key was dead
+                    # for any config that also listed `tiers` — and the wrong window was then
+                    # reported to the user, the dashboard, and the turn context.
+                    if t.get("context_length") and "local_context_window" not in block:
                         s.local_context_window = int(t["context_length"])
     elif block.get("basalt_health_url"):
         for t in s.tiers:
@@ -317,11 +347,16 @@ def load_settings(raw_config: Any = None) -> OrchestrateSettings:
         s.role_default_tiers = merged
 
     if isinstance(block.get("free_tier_monthly_cap"), dict):
-        caps: dict[str, int] = {}
+        # START from the defaults and MERGE. Replacing the whole map dropped every tier the
+        # override did not mention (`{"flint": 250}` deleted beam's cap), and `continue` on an
+        # unparseable value REMOVED the tier — and a tier absent from the map is UNMETERED, so
+        # `flint: "1000 req"` turned a capped tier into unlimited free usage.
+        caps: dict[str, int] = dict(DEFAULT_FREE_TIER_MONTHLY_CAP)
         for k, v in block["free_tier_monthly_cap"].items():
             try:
                 caps[str(k)] = max(0, int(v))
             except (TypeError, ValueError):
+                # Keep the default entry for this tier rather than deleting the cap.
                 continue
         s.free_tier_monthly_cap = caps
     if "free_tier_cap_overflow" in block:
@@ -378,6 +413,6 @@ def load_settings(raw_config: Any = None) -> OrchestrateSettings:
     if "max_output_chars" in block:
         s.max_output_chars = max(1000, int(block["max_output_chars"]))
     if "enabled_by_default" in block:
-        s.enabled_by_default = bool(block["enabled_by_default"])
+        s.enabled_by_default = _as_bool(block["enabled_by_default"], default=True)
 
     return s

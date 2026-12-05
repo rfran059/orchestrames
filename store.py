@@ -47,6 +47,21 @@ def _next_month_start(now: dt.datetime | None = None) -> str:
     return f"{year:04d}-{month:02d}-01"
 
 
+def _month_start_after(month_key: str) -> str:
+    """The first day of the month AFTER ``month_key`` (``YYYY-MM``).
+
+    ``resets`` used to be computed from *now* even when an explicit ``month`` was supplied, so a
+    caller asking about ``2027-01`` was told it resets on 2027-01-01 — a date already gone.
+    """
+    try:
+        year, month = (int(p) for p in str(month_key).split("-")[:2])
+    except (TypeError, ValueError):
+        return _next_month_start()
+    if month == 12:
+        return f"{year + 1:04d}-01-01"
+    return f"{year:04d}-{month + 1:02d}-01"
+
+
 #: Public alias: the reset date is useful to commands and to status output.
 next_month_start = _next_month_start
 
@@ -130,6 +145,11 @@ class OrchestrateStore:
         data.setdefault("unlocked", False)
         data.setdefault("aliases", {})
         data.setdefault("conversations", {})
+        # setdefault repairs a MISSING key but not a null one: `{"aliases": null}` survives into
+        # `root["aliases"].get(...)` and raises AttributeError on every later call. Validate shape.
+        for key in ("aliases", "conversations"):
+            if not isinstance(data.get(key), dict):
+                data[key] = {}
         return data
 
     def is_enabled(self) -> bool:
@@ -280,6 +300,11 @@ class OrchestrateStore:
         data.setdefault("total", 0)
         data.setdefault("tier_requests", {})
         data.setdefault("tier_requests_month", {})
+        # Same null-vs-missing trap: a literal `null` in budget.json used to raise AttributeError
+        # from budget_status / record_sol_spend on every call.
+        for key in ("daily", "weekly", "tier_requests", "tier_requests_month"):
+            if not isinstance(data.get(key), dict):
+                data[key] = {}
         return data
 
     # -- monthly free-tier allowance ------------------------------------------
@@ -304,7 +329,7 @@ class OrchestrateStore:
             "capped": capped,
             "remaining": remaining,
             "exhausted": bool(capped and used >= cap),
-            "resets": _next_month_start(),
+            "resets": _month_start_after(mk),
         }
 
     def reserve_tier_slot(self, tier: str, cap: int, month: str | None = None) -> dict[str, Any]:
@@ -344,7 +369,7 @@ class OrchestrateStore:
                 "cap": cap,
                 "capped": capped,
                 "remaining": max(0, cap - used) if capped else None,
-                "resets": _next_month_start(),
+                "resets": _month_start_after(mk),
             }
 
     def budget_status(self, per_day: int, per_week: int) -> dict[str, Any]:

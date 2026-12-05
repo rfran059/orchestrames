@@ -54,11 +54,24 @@ class BasaltHealthMonitor:
 
     def _probe_once(self, url: str, *, timeout_s: float) -> ProbeResult:
         start = time.monotonic()
-        req = urllib.request.Request(
-            url,
-            method="GET",
-            headers={"Accept": "application/json", "User-Agent": "hermes-orchestrate-probe/2.0"},
-        )
+        try:
+            # Request() itself parses the URL and raises ValueError/InvalidURL on a malformed
+            # basalt_health_url. It used to sit OUTSIDE the try, so a bad config value escaped from
+            # check() and crashed the caller instead of reporting "offline".
+            req = urllib.request.Request(
+                url,
+                method="GET",
+                headers={"Accept": "application/json", "User-Agent": "hermes-orchestrate-probe/2.0"},
+            )
+        except Exception as exc:
+            return ProbeResult(
+                url=url,
+                online=False,
+                status_code=None,
+                latency_ms=int((time.monotonic() - start) * 1000),
+                checked_at=time.monotonic(),
+                error=f"{type(exc).__name__}: {exc}",
+            )
         try:
             with urllib.request.urlopen(req, timeout=timeout_s) as resp:
                 code = getattr(resp, "status", None) or resp.getcode()

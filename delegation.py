@@ -4,6 +4,7 @@ and image-aware routing (Flint/Beam are text-only)."""
 from __future__ import annotations
 
 import json
+import time
 import urllib.request
 from typing import Any, Callable
 
@@ -61,7 +62,7 @@ class OrchestrateDelegationProvider(DelegationProvider):
         self._escalation = escalation
         # OrchestrateStore used for monthly free-tier reservations; None disables metering.
         self._quota_store = quota
-        self._vision_cache: dict[str, bool] = {}
+        self._vision_cache: dict[str, tuple[bool, float]] = {}
 
     @property
     def name(self) -> str:
@@ -253,12 +254,21 @@ class OrchestrateDelegationProvider(DelegationProvider):
         original_tier = requested_tier
         if vision_required and not self._tier_supports_vision(requested_tier, tiers[requested_tier], settings):
             fallback = VISION_FALLBACK_TIER.get(requested_tier, "deepseek")
-            if fallback not in tiers:
+            # Capability, not mere presence. `fallback in tiers` accepted a text-only tier and the
+            # route was still labelled `vision-rerouted`, so an image was sent to Flint/Beam — the
+            # exact outcome this guard exists to prevent, reported as success.
+            if fallback not in tiers or not self._tier_supports_vision(fallback, tiers[fallback], settings):
                 fallback = next(
                     (t for t in VISION_CAPABLE_TIERS if t in tiers and self._tier_supports_vision(t, tiers[t], settings)),
-                    "deepseek",
+                    None,
                 )
-            if fallback in tiers:
+            if fallback is None:
+                raise DelegationRouteError(
+                    f"Task requires vision but no configured tier can accept images "
+                    f"(requested {requested_tier!r}). Flint and Beam are text-only; configure a "
+                    f"vision-capable tier (deepseek or a Basalt model that advertises image input)."
+                )
+            if fallback != requested_tier:
                 requested_tier = fallback
                 vision_reroute = True
 
@@ -307,14 +317,21 @@ class OrchestrateDelegationProvider(DelegationProvider):
             chosen_tier, tiers[chosen_tier], settings
         ):
             fallback = VISION_FALLBACK_TIER.get(chosen_tier, "deepseek")
-            if fallback not in tiers:
+            if fallback not in tiers or not self._tier_supports_vision(
+                fallback, tiers[fallback], settings
+            ):
                 fallback = next(
                     (t for t in VISION_CAPABLE_TIERS if t in tiers and self._tier_supports_vision(t, tiers[t], settings)),
-                    chosen_tier,
+                    None,
                 )
-            if fallback in tiers:
-                chosen_tier = fallback
-                vision_reroute = True
+            if fallback is None:
+                raise DelegationRouteError(
+                    f"Task requires vision but it was routed through {chosen_tier!r} and no "
+                    f"configured tier can accept images. Refusing rather than sending an image to "
+                    f"a text-only model."
+                )
+            chosen_tier = fallback
+            vision_reroute = True
 
         # -- monthly free-tier allowance ---------------------------------------
         # Reserve BEFORE the route is handed back, so two concurrent children cannot both claim the
@@ -391,8 +408,12 @@ class OrchestrateDelegationProvider(DelegationProvider):
         tiers: dict[str, dict[str, Any]],
         settings: OrchestrateSettings,
         agent_role: str | None,
+        _depth: int = 0,
     ) -> tuple[str, bool, dict[str, Any]]:
-        """Reserve one request against ``tier``'s monthly allowance, overflowing when exhausted."""
+        """Reserve one request against ``tier``'s monthly allowance, overflowing when exhausted.
+
+        ``_depth`` bounds overflow chaining: one hop only.
+        """
         caps = settings.free_tier_monthly_cap or {}
         if tier not in caps:
             return tier, False, {}
@@ -429,11 +450,26 @@ class OrchestrateDelegationProvider(DelegationProvider):
                 f"Monthly allowance for `{tier}` is exhausted ({res['used']}/{cap}) and it is also "
                 f"the configured overflow tier; refusing rather than looping."
             )
-        # Overflow: reserve nothing further, but make the paid dispatch visible.
-        res["overflow_to"] = overflow
-        if agent_role and overflow not in tiers:
-            raise DelegationRouteError(f"Overflow tier {overflow!r} is not configured.")
-        return overflow, True, res
+        # Meter the OVERFLOW TARGET too. It used to be handed back unreserved, so once the first
+        # tier was exhausted every subsequent task overflowed into it without limit — and the
+        # default overflow tier (`deepseek`) plus `beam` are both quota-limited at the provider.
+        # `_depth` guarantees one hop, so flint -> beam -> flint cannot loop.
+        if _depth >= 1:
+            raise DelegationRouteError(
+                f"Monthly allowance for `{tier}` is exhausted and the overflow tier `{overflow}` "
+                f"is also exhausted; refusing rather than overflowing twice."
+            )
+        target, target_overflowed, target_res = self._apply_monthly_cap(
+            overflow, tiers, settings, agent_role, _depth=_depth + 1
+        )
+        if target_overflowed:
+            raise DelegationRouteError(
+                f"Monthly allowance for `{tier}` is exhausted and `{overflow}` overflowed again; "
+                f"refusing rather than chaining overflows."
+            )
+        res["overflow_to"] = target
+        res["overflow_quota"] = target_res
+        return target, True, res
 
     def _tier_supports_vision(
         self, tier_name: str, tier_cfg: dict[str, Any] | None, settings: OrchestrateSettings
@@ -452,8 +488,13 @@ class OrchestrateDelegationProvider(DelegationProvider):
             return True
         cached = self._vision_cache.get(tier_name)
         if cached is not None:
-            return cached
+            capability, checked_at = cached
+            # Honour the probe TTL. Caching forever meant a vision-capable quant seen once kept
+            # receiving images after Basalt swapped in a text-only one — the module's own comment
+            # ("whichever quant is resident decides it") held only until the first probe.
+            if (time.monotonic() - checked_at) < settings.basalt_probe_ttl_s:
+                return capability
         probe_url = str(cfg.get("health_url") or settings.basalt_health_url)
         capability = self._probe_vision(probe_url, settings)
-        self._vision_cache[tier_name] = capability
+        self._vision_cache[tier_name] = (capability, time.monotonic())
         return capability

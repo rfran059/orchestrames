@@ -2023,6 +2023,114 @@ class TestGateScope(unittest.TestCase):
         with self.assertRaises(DelegationRouteError):
             provider.route_task({"agent_role": "specialist", "goal": "x"}, cfg)
 
+    def test_recovered_defects_batch(self) -> None:
+        """Regressions for the defects recovered from the parallel review."""
+        # --- gate: equals-form git-dir and newline separators were invisible -------------
+        for cmd in (
+            "git --git-dir=/repo/.git push",
+            "git --work-tree=/r commit -m x",
+            "git add -A\ngit push origin main",
+            "cd x\ngit commit -m y",
+        ):
+            self.assertTrue(
+                rules.is_git_push(cmd) or rules.is_git_commit(cmd),
+                f"gate must see {cmd!r}",
+            )
+
+        # --- gate: multi-segment and +refspec force --------------------------------------
+        repo = self.tmp / "rec_repo"
+        repo.mkdir()
+
+        def git(*a: str) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(["git", *a], cwd=repo, check=True, capture_output=True, text=True)
+
+        git("init", "-q", "-b", "main")
+        git("config", "user.email", "t@t.t")
+        git("config", "user.name", "t")
+        (repo / "a.py").write_text("x=1\n", encoding="utf-8")
+        git("add", "-A")
+        git("commit", "-qm", "one")
+        head = git("rev-parse", "HEAD").stdout.strip()
+        rp = str(repo)
+
+        for cmd in (
+            "git push origin main && git push -f origin main",
+            "git push origin main; git push --all",
+            "git push +master",
+            "git push origin +main",
+        ):
+            self.assertIsNotNone(rules.push_authorization_problem(cmd, rp, head), cmd)
+        # A harmless commit message containing "push" must not block the real push.
+        self.assertIsNone(
+            rules.push_authorization_problem('git commit -m "push fix" && git push origin main', rp, head)
+        )
+
+        # --- delegation: the overflow target is metered ----------------------------------
+        calls: list[str] = []
+
+        def reserve(tier: str, cap: int) -> dict:
+            calls.append(tier)
+            granted = tier != "flint"
+            return {"granted": granted, "tier": tier, "month": "2026-12",
+                    "used": 1, "cap": cap, "resets": "2026-13-01"}
+
+        store = mock.MagicMock()
+        store.reserve_tier_slot.side_effect = reserve
+        prov = OrchestrateDelegationProvider(health=BasaltHealthMonitor(), quota=store)
+        prov._health.check = lambda *a, **k: __import__(
+            "orchestrate.health", fromlist=["ProbeResult"]
+        ).ProbeResult(url="x", online=False, status_code=None, latency_ms=1,
+                      checked_at=0.0, error="off")
+        cfg = {"delegation": {"backend": "orchestrate", "backends": {"orchestrate": {
+            "tiers": [{"name": "flint", "provider": "c", "model": "f"},
+                      {"name": "beam", "provider": "c", "model": "b"}],
+            "free_tier_monthly_cap": {"flint": 1, "beam": 100},
+            "free_tier_cap_overflow": "beam"}}}}
+        prov.route_task({"agent_role": "coder", "goal": "t"}, cfg)
+        self.assertIn("beam", calls, "the overflow tier must also be reserved")
+
+        # --- delegation: refuse an image when no tier can accept one ---------------------
+        from orchestrate.delegation import DelegationRouteError
+
+        cfg_tonly = {"delegation": {"backend": "orchestrate", "backends": {"orchestrate": {
+            "tiers": [{"name": "flint", "provider": "c", "model": "f", "supports_vision": False}]}}}}
+        with self.assertRaises(DelegationRouteError):
+            OrchestrateDelegationProvider(health=BasaltHealthMonitor()).route_task(
+                {"tier": "flint", "goal": "img", "vision_required": True}, cfg_tonly
+            )
+
+        # --- settings: cap merge, block extraction, window, bool coercion ----------------
+        from orchestrate.settings import load_settings as _ls
+
+        self.assertEqual(_ls({"free_tier_monthly_cap": {"flint": 250}}).free_tier_monthly_cap["beam"], 1000)
+        self.assertEqual(
+            _ls({"free_tier_monthly_cap": {"flint": "1000 req"}}).free_tier_monthly_cap["flint"], 1000,
+            "an unparseable cap must keep the default, not become unmetered",
+        )
+        self.assertEqual(_ls({"free_tier_monthly_cap": {"flint": 50}}).free_tier_monthly_cap["flint"], 50)
+        self.assertEqual(
+            _ls({"local_context_window": 131072,
+                 "tiers": [{"name": "local", "model": "m", "context_length": 65536}]}).local_context_window,
+            131072,
+        )
+        self.assertFalse(_ls({"enabled_by_default": "false"}).enabled_by_default)
+
+        # --- store: null keys repaired, resets follows the requested month ---------------
+        d = self.tmp / "nullstate"
+        d.mkdir()
+        (d / "state.json").write_text('{"aliases": null, "conversations": null}', encoding="utf-8")
+        st = OrchestrateStore(data_dir=str(d))
+        st.get_conv("c1")  # must not raise
+
+        st2 = OrchestrateStore(data_dir=str(self.tmp / "monstate"))
+        self.assertEqual(st2.quota_status("flint", 10, month="2027-01")["resets"], "2027-02-01")
+        self.assertEqual(st2.quota_status("flint", 10, month="2027-12")["resets"], "2028-01-01")
+
+        # --- health: a malformed url is offline, not an exception ------------------------
+        mon = BasaltHealthMonitor()
+        for bad in ("not a url", "http://[::1/v1", ""):
+            self.assertFalse(mon.check(bad, force=True, timeout_s=1).online, bad)
+
     def test_status_shows_the_effective_offline_routes_not_a_stale_label(self) -> None:
         """Status must name the real reroute map while Basalt is down.
 

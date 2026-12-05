@@ -78,6 +78,11 @@ class TaskEscalationTracker:
         fp = self.fingerprint(goal, role or label)
         with self._lock:
             self._inflight[child_id] = (parent_sid, fp, tier, label)
+            # Also index by child_session_id: `subagent_stop` sends that and NOT
+            # `child_subagent_id`, so a start/stop pair could never match on the primary key.
+            sid = str(self._pick(kwargs, "child_session_id") or "")
+            if sid and sid != child_id:
+                self._inflight[f"sid:{sid}"] = (parent_sid, fp, tier, label)
 
     def on_subagent_stop(self, **kwargs: Any) -> None:
         child_id = str(
@@ -94,15 +99,33 @@ class TaskEscalationTracker:
         )
         verified = kwargs.get("verified")
 
+        # `interrupted` (a /stop, a killed child) and `cancelled` are NOT successes: the task did
+        # not complete, so retrying it should still escalate. The host reports `interrupted` as a
+        # child_status and it was absent from this set, so a killed child incremented tasks_ok and
+        # the escalation ladder never advanced on an unfinished task.
         ok = (
-            status not in {"error", "failed", "timeout", "cancelled"}
+            status not in {"error", "failed", "timeout", "cancelled", "interrupted", "stopped"}
             and not error
             and not exhausted
             and (verified is not False)
         )
 
         with self._lock:
-            meta = self._inflight.pop(child_id, None)
+            # Pop by ANY id the host may send. The stop payload carries `child_session_id` and no
+            # `child_subagent_id`, so keying `_inflight` only by the start-time id made this pop
+            # always miss and sent the code down the fallback path, where it recomputed the
+            # fingerprint from a goal the stop payload never sends — storing the failure under a key
+            # `resolve_route` never looks up, so escalation never fired at all.
+            meta = None
+            for key in (
+                str(self._pick(kwargs, "child_subagent_id", "task_id") or ""),
+                str(self._pick(kwargs, "child_session_id") or ""),
+            ):
+                if key and key in self._inflight:
+                    meta = self._inflight.pop(key)
+                    break
+            if meta is None:
+                meta = self._inflight.pop(child_id, None)
             if meta is not None:
                 parent_sid, fp, tier_name, route_label = meta
             else:
@@ -157,7 +180,10 @@ class TaskEscalationTracker:
         try:
             idx = ladder.index(tier)
         except ValueError:
-            return ladder[0] if ladder else None
+            # Returning ladder[0] here meant an unrecognised tier "escalated" to `local` — the
+            # CHEAPEST rung — so a failing beam task was retried on the weakest model. Refuse to
+            # guess: None means "cannot escalate", and the caller keeps the requested tier.
+            return None
         if idx + 1 < len(ladder):
             return ladder[idx + 1]
         return None
