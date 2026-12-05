@@ -138,6 +138,22 @@ def set_setting(body: dict[str, Any]) -> dict[str, Any]:
         return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
 
+@router.post("/remedy")
+def remedy(body: dict[str, Any]) -> dict[str, Any]:
+    """Run a remediation offered by a failing health check.
+
+    Kept separate from /setting: a remedy acknowledges a recorded gap, it does not change config.
+    Validation lives in `_aggregate.apply_remedy`, which accepts only declared kinds.
+    """
+    kind = str(body.get("kind") or "").strip()
+    if not kind:
+        return {"ok": False, "error": "body must include 'kind'"}
+    try:
+        return _aggregate().apply_remedy(kind, body.get("payload") or {})
+    except Exception as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
 @router.get("/overview")
 def overview() -> dict[str, Any]:
     """Everything the Orchestration tab renders, in one payload.

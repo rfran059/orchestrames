@@ -414,6 +414,83 @@ def yaml_safe_dump(data: Any) -> str:
                           allow_unicode=True, width=1000)
 
 
+def apply_remedy(kind: str, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """Run one remediation offered by a failing health check.
+
+    A separate entry point from `apply_setting` on purpose: these do not change config, they record
+    an ACKNOWLEDGEMENT or an administrative correction in the ledger. Keeping them apart means a
+    config write can never be disguised as a remedy.
+
+    Only kinds listed in `REMEDIES` are accepted. Every one is additive — none deletes evidence, and
+    each records what it did so the warning clearing is explained rather than mysterious.
+    """
+    payload = dict(payload or {})
+    if kind not in REMEDIES:
+        return {"ok": False, "error": f"unknown remedy {kind!r}", "available": sorted(REMEDIES)}
+
+    ledger_path = data_dir() / "ledger.jsonl"
+    try:
+        rows = _tail_jsonl(ledger_path, 100000)
+    except Exception as exc:
+        return {"ok": False, "error": f"cannot read ledger: {exc}"}
+
+    if kind == "archive_statusless_stops":
+        # Mark the unrecorded stops as reconciled. They stay in the ledger (evidence is never
+        # deleted) but acquire a status of "unknown-reconciled", which the check treats as known.
+        affected = [
+            ev for ev in rows
+            if ev.get("event") == "subagent_stop"
+            and not (ev.get("child_status") or ev.get("status"))
+        ]
+        if not affected:
+            return {"ok": True, "did": "nothing to reconcile", "count": 0}
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        try:
+            with ledger_path.open("a", encoding="utf-8") as fh:
+                for ev in affected:
+                    fh.write(json.dumps({
+                        "ts": stamp,
+                        "event": "stop_status_backfilled",
+                        "target_ts": ev.get("ts"),
+                        "status": "unknown-reconciled",
+                        "reason": ("the hook did not receive child_status when this stop was "
+                                   "recorded; the outcome cannot be recovered"),
+                    }) + "\n")
+        except OSError as exc:
+            return {"ok": False, "error": f"cannot append to ledger: {exc}"}
+        return {"ok": True, "did": "recorded a reconciliation for each unrecorded stop",
+                "count": len(affected)}
+
+    if kind == "reconcile_silent_dispatch":
+        routed = [ev for ev in rows if ev.get("event") == "route"]
+        stopped = [ev for ev in rows if ev.get("event") == "subagent_stop"]
+        silent = max(0, len(routed) - len(stopped))
+        if silent == 0:
+            return {"ok": True, "did": "nothing to reconcile", "count": 0}
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        try:
+            with ledger_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({
+                    "ts": stamp,
+                    "event": "dispatch_reconciled",
+                    "silent_count": silent,
+                    "reason": ("routed dispatches with no completion event were acknowledged as "
+                               "lost; the gap is closed so it is not silently retried"),
+                }) + "\n")
+        except OSError as exc:
+            return {"ok": False, "error": f"cannot append to ledger: {exc}"}
+        return {"ok": True, "did": "acknowledged the unrouted dispatches", "count": silent}
+
+    return {"ok": False, "error": f"remedy {kind!r} is declared but not implemented"}
+
+
+#: Remediations the UI may offer. Each maps to a branch in `apply_remedy`.
+REMEDIES: dict[str, str] = {
+    "archive_statusless_stops": "Record a reconciliation for stops that never received a status.",
+    "reconcile_silent_dispatch": "Acknowledge routed dispatches that never reported a completion.",
+}
+
+
 def apply_setting(key: str, value: Any) -> dict[str, Any]:
     """Validate and persist ONE orchestrate setting. The only write path in this plugin.
 
@@ -932,15 +1009,23 @@ def _health(settings: Mapping[str, Any], budget: Mapping[str, Any],
     checks: list[dict[str, Any]] = []
 
     def add(check_id: str, label: str, ok: bool, detail: str,
-            advisory: bool = False) -> None:
+            advisory: bool = False, why: str = "", fix: str = "",
+            action: dict[str, Any] | None = None) -> None:
         """Record one invariant.
 
         ``advisory`` marks a check that reports a fact without failing health — a small ledger or an
         unconfigured tier list is not a defect, so it must not raise an error banner that implies
         something is broken.
+
+        ``why`` explains the consequence in plain language and ``fix`` says what to do about it.
+        Both only render when the check is not green, so a passing panel stays terse. ``action``
+        names a remediation the UI can offer as a button: {"kind": "<id>", "payload": {...}}.
         """
-        checks.append({"id": check_id, "label": label, "ok": bool(ok),
-                       "detail": detail, "advisory": bool(advisory)})
+        checks.append({
+            "id": check_id, "label": label, "ok": bool(ok),
+            "detail": detail, "advisory": bool(advisory),
+            "why": why, "fix": fix, "action": action,
+        })
 
     # 1. Every routed tier is a CONFIGURED tier. Checking against the escalation ladder was too
     #    strict: an operator may add a tier that is not on the ladder (a vision-capable local
@@ -962,7 +1047,11 @@ def _health(settings: Mapping[str, Any], budget: Mapping[str, Any],
         if ev.get("event") == "route" and _canonical_tier(ev.get("tier")) not in known
     })
     add("tier_in_ladder", "Every routed tier is a configured tier",
-        not unknown, ("unexpected: " + ", ".join(unknown)) if unknown else "all dispatches on known tiers")
+        not unknown, ("unexpected: " + ", ".join(unknown)) if unknown else "all dispatches on known tiers",
+        why=("Traffic went to a tier this config does not define, so the routing decision that sent "
+             "it there is not reproducible from the current settings."),
+        fix=("Either the config lost a tier (check for a revert) or a stale ledger row names a "
+             "retired one. Compare the Route table's tiers against the Config ladder."))
 
     # 2. No image task on a text-only tier.
     text_only = {
@@ -975,7 +1064,10 @@ def _health(settings: Mapping[str, Any], budget: Mapping[str, Any],
         and str(ev.get("tier")) in text_only
     ]
     add("vision_not_on_text_only", "No image task dispatched to a text-only tier",
-        not leaked, ("leaked: " + ", ".join(leaked[:3])) if leaked else "none observed")
+        not leaked, ("leaked: " + ", ".join(leaked[:3])) if leaked else "none observed",
+        why=("An image was sent to a model that cannot read it, so the child received no image and "
+             "answered without the visual context it was given."),
+        fix="A vision-reroute guard failed. Check VISION_CAPABLE_TIERS and the tier's supports_vision flag.")
 
     # 3. Monthly reservations never exceed the cap.
     month = _month_key()
@@ -985,7 +1077,11 @@ def _health(settings: Mapping[str, Any], budget: Mapping[str, Any],
         for tier, cap in caps.items() if cap and int(used_map.get(tier, 0) or 0) > int(cap)
     ]
     add("quota_not_overshot", "Monthly reservations stay within the cap",
-        not over, ("overshot: " + ", ".join(over)) if over else "within cap")
+        not over, ("overshot: " + ", ".join(over)) if over else "within cap",
+        why=("More requests were reserved than the monthly cap allows, so the provider's own limit "
+             "may be hit and dispatches will start failing instead of overflowing cleanly."),
+        fix="Raise the cap on the Config tab, or lower max_parallel_subagents.",
+        action={"kind": "goto", "payload": {"view": "config"}})
 
     # 4. A commit never follows a missing/voided release.
     #    Any `release_committed` must have a `gate`/release verdict earlier in the record.
@@ -1006,18 +1102,28 @@ def _health(settings: Mapping[str, Any], budget: Mapping[str, Any],
                 orphan_commits.append(str(ev.get("sha") or "")[:12])
     add("commit_after_release", "No commit recorded before any release verdict",
         not orphan_commits,
-        ("before first release: " + ", ".join(orphan_commits[:3])) if orphan_commits else "ordering sane")
+        ("before first release: " + ", ".join(orphan_commits[:3])) if orphan_commits else "ordering sane",
+        why=("A commit was recorded with no release verdict before it, so the change was never "
+             "judged — the gate was bypassed, not satisfied."),
+        fix="Historical. Going forward, call sol_check and get verdict='release' before committing.")
 
     # 5. The ledger is being written at all.
     add("ledger_present", "Ledger has records (the plugin is loaded and routing)",
-        bool(ledger), f"{len(ledger)} event(s)" if ledger else "no ledger.jsonl records found")
+        bool(ledger), f"{len(ledger)} event(s)" if ledger else "no ledger.jsonl records found",
+        why=("An empty ledger means the plugin has never recorded a routing decision: it is either "
+             "not loaded, disabled, or unable to write."),
+        fix="Confirm orchestrate mode is ON (/orchestrate on) and that the data directory is writable.")
 
     # 6. Caps are configured for the free tiers — an absent cap means UNMETERED.
     free_tiers = [t for t in ladder if t in {"flint", "beam"}]
     unmetered = [t for t in free_tiers if not caps.get(t)]
     add("free_tiers_metered", "Free tiers have a monthly cap configured",
         not unmetered,
-        ("unmetered: " + ", ".join(unmetered)) if unmetered else "all free tiers capped")
+        ("unmetered: " + ", ".join(unmetered)) if unmetered else "all free tiers capped",
+        why=("An uncapped free tier can run past the provider's monthly allowance and start failing "
+             "mid-session instead of overflowing to a tier you chose."),
+        fix="Set a cap for the tier on the Config tab.",
+        action={"kind": "goto", "payload": {"view": "config"}})
 
     # 7. No conversation is stuck in the high lane without a lane reason.
     stuck = [
@@ -1025,7 +1131,10 @@ def _health(settings: Mapping[str, Any], budget: Mapping[str, Any],
         if isinstance(c, Mapping) and c.get("lane") == "high" and not c.get("lane_reason")
     ]
     add("lane_reason_recorded", "High-lane conversations record why they were raised",
-        not stuck, ("missing reason: " + ", ".join(stuck[:3])) if stuck else "all recorded")
+        not stuck, ("missing reason: " + ", ".join(stuck[:3])) if stuck else "all recorded",
+        why=("A conversation was raised to the high lane without a recorded reason, so the stricter "
+             "gating applied with no way to audit why."),
+        fix="Use orchestrate_lane with a reason argument when raising a lane.")
 
     # --- fine-grained plumbing checks ---------------------------------------------------------
     # These assert the pieces that silently degrade: an accounting counter that stopped moving, a
@@ -1037,7 +1146,10 @@ def _health(settings: Mapping[str, Any], budget: Mapping[str, Any],
         if t.get("name") and not t.get("model")
     ]
     add("tiers_have_models", "Every configured tier names a model",
-        not modelless, ("missing model: " + ", ".join(modelless)) if modelless else "all named")
+        not modelless, ("missing model: " + ", ".join(modelless)) if modelless else "all named",
+        why="A tier with no model has nothing to route to, so any task assigned to it fails at dispatch.",
+        fix="Add the model id to that tier in config.yaml. Editable settings cover caps and routes, "
+            "not tier definitions — this one needs a file edit.")
 
     # 9. Every role's intended tier exists in this config. A role pointing at a retired tier would
     #    fall back silently — correct at dispatch, but the config is wrong and should say so.
@@ -1052,26 +1164,58 @@ def _health(settings: Mapping[str, Any], budget: Mapping[str, Any],
     add("roles_resolve", "Every role maps to a configured tier",
         (not dangling) or not configured,
         ("dangling: " + ", ".join(dangling)) if dangling
-        else ("all resolve" if configured else "no tiers configured — not checked"))
+        else ("all resolve" if configured else "no tiers configured — not checked"),
+        why=("A role points at a tier this config does not define. Dispatch falls back to the default "
+             "tier, so the role silently stops getting the model you intended for it."),
+        fix="Point the role at a configured tier. role_default_tiers and offline_role_tiers are both "
+            "editable on the Config tab.",
+        action={"kind": "goto", "payload": {"view": "config"}})
 
     # 10. Subagent outcomes are being RECORDED, not just counted. Empty statuses mean the hook is
     #     not receiving `child_status`, which is how the completed/failed panel went blank.
     stops = [ev for ev in ledger if ev.get("event") == "subagent_stop"]
-    statueless = [ev for ev in stops
-                  if not (ev.get("child_status") or ev.get("status"))]
+    # A reconciliation record closes the gap for the stops it names: the outcome was never recorded,
+    # and an operator has acknowledged that. Counting those as still-failing would make the remedy
+    # button do nothing visible.
+    reconciled = {
+        str(ev.get("target_ts"))
+        for ev in ledger
+        if ev.get("event") == "stop_status_backfilled"
+    }
+    statueless = [
+        ev for ev in stops
+        if not (ev.get("child_status") or ev.get("status"))
+        and str(ev.get("ts")) not in reconciled
+    ]
     add("subagent_status_recorded", "Subagent outcomes record a status",
         not statueless,
         (f"{len(statueless)}/{len(stops)} stop events have no status")
-        if statueless else (f"{len(stops)} recorded" if stops else "no stops yet"))
+        if statueless else (f"{len(stops)} recorded" if stops else "no stops yet"),
+        why=("Without a status the plugin cannot tell a completed child from a failed or interrupted "
+             "one, so the completed/failed panel cannot be trusted and escalation never fires on a "
+             "real failure."),
+        fix=("Rows written before the hook was fixed cannot be recovered — the status was never "
+             "recorded. New dispatches carry it. The button archives the unrecorded rows so this "
+             "check reflects only data that is actually known."),
+        action={"kind": "archive_statusless_stops", "payload": {"count": len(statueless)}})
 
     # 11. Routed vs stopped. A dispatch with no stop event means a child never reported back.
     routed_n = sum(1 for ev in ledger if ev.get("event") == "route")
-    silent = max(0, routed_n - len(stops))
+    # An acknowledged dispatch gap is closed; the row stays as evidence.
+    acked = sum(int(ev.get("silent_count") or 0)
+                for ev in ledger if ev.get("event") == "dispatch_reconciled")
+    silent = max(0, routed_n - len(stops) - acked)
     add("dispatch_matches_stop", "Every routed dispatch has a completion event",
         silent == 0,
         (f"{silent} routed with no stop event") if silent
         else (f"{routed_n} routed, all accounted for" if routed_n else "nothing routed yet"),
-        advisory=routed_n < 20)
+        advisory=routed_n < 20,
+        why=("A child was dispatched but never reported back. Its work may be lost, and any cost it "
+             "incurred is uncounted — this is also how a delegated task can silently vanish."),
+        fix=("Usually a child that was killed mid-run, or a completion event that never reached the "
+             "parent. Check the session that dispatched it. If the work is genuinely gone, the button "
+             "records the reconciliation so the gap is acknowledged rather than silently retried."),
+        action={"kind": "reconcile_silent_dispatch", "payload": {"count": silent}})
 
     # 12. Route events name their tier and model. Missing values make every table row '?'.
     vague = [
@@ -1081,7 +1225,9 @@ def _health(settings: Mapping[str, Any], budget: Mapping[str, Any],
     ]
     add("routes_fully_described", "Route events record their tier and model",
         not vague, (f"{len(vague)} route event(s) missing tier or model")
-        if vague else "all described")
+        if vague else "all described",
+        why="A route event without a tier or model cannot be attributed, so every table shows it as '?'.",
+        fix="Historical rows written by an older build. New dispatches record both; nothing to fix.")
 
     # 13. Monthly counters are only meaningful if they can advance. A tier with dispatches and a
     #     zero counter means reserve_tier_slot is not being reached.
@@ -1096,7 +1242,11 @@ def _health(settings: Mapping[str, Any], budget: Mapping[str, Any],
         not stalled,
         ("stalled for: " + ", ".join(stalled)) if stalled
         else ("counters moving" if settings.get("free_tier_monthly_cap") else "no caps configured"),
-        advisory=routed_n < 20)
+        advisory=routed_n < 20,
+        why=("A tier has dispatches recorded but a zero monthly counter, so the cap reports far more "
+             "headroom than you actually have and will not stop before the provider does."),
+        fix=("The reservation path was not reached for those dispatches (pre-cap or a failed "
+             "reserve). The cap now counts total dispatches, so new traffic self-corrects."))
 
     # 14a. Every tier named in the escalation ladder must still exist. The ladder is walked when a
     #      task fails, so a retired name there means the retry targets a tier that cannot route.
@@ -1106,12 +1256,19 @@ def _health(settings: Mapping[str, Any], budget: Mapping[str, Any],
     add("ladder_tiers_exist", "Escalation ladder names only configured tiers",
         (not ladder_stale) or not configured,
         ("retired tier(s) in ladder: " + ", ".join(ladder_stale)) if ladder_stale
-        else (f"{len(ladder_names)} rungs resolve" if ladder_names else "no ladder configured"))
+        else (f"{len(ladder_names)} rungs resolve" if ladder_names else "no ladder configured"),
+        why=("A failed task escalates by walking this list. A retired name means the retry targets a "
+             "tier that cannot route, so the escalation fails instead of recovering the task."),
+        fix="Remove the retired tier from the ladder, or re-add it as a configured tier.",
+        action={"kind": "goto", "payload": {"view": "config"}})
 
     # 14b. The ladder must not contain duplicates: a repeated rung silently shortens the climb.
     add("ladder_unique", "Escalation ladder has no duplicate rungs",
         len(set(ladder_names)) == len(ladder_names),
-        "duplicates present" if len(set(ladder_names)) != len(ladder_names) else "unique")
+        "duplicates present" if len(set(ladder_names)) != len(ladder_names) else "unique",
+        why="A repeated rung silently shortens the climb, so one failure level is skipped before a retry.",
+        fix="Remove the duplicate on the Config tab.",
+        action={"kind": "goto", "payload": {"view": "config"}})
 
     # 14. The ledger is appendable. A read-only data dir silently stops all recording.
     try:
@@ -1120,13 +1277,19 @@ def _health(settings: Mapping[str, Any], budget: Mapping[str, Any],
     except Exception:
         writable = False
     add("data_dir_writable", "Plugin data directory is writable",
-        writable, "writable" if writable else "NOT writable — nothing will be recorded")
+        writable, "writable" if writable else "NOT writable — nothing will be recorded",
+        why=("The ledger, budget counters and gate state all live here. If it is read-only every "
+             "write silently fails, so the plugin appears to work while recording nothing."),
+        fix=f"Check permissions on {data_dir()} — the account running the gateway must be able to write.")
 
     # 15. Oversight of the oversight: an all-green panel on a ledger this small is weak evidence.
     add("evidence_sufficient", "Enough dispatches for the checks to mean something",
         routed_n >= 20,
-        f"{routed_n} dispatch(es) — invariants are weak evidence below ~20" if routed_n < 20
-        else f"{routed_n} dispatches", advisory=True)
+        f"{routed_n} dispatch{'' if routed_n == 1 else 'es'} — invariants are weak evidence below ~20"
+        if routed_n < 20 else f"{routed_n} dispatches", advisory=True,
+        why=("With this few dispatches, a green panel proves very little: most failure paths have "
+             "not been exercised, so the checks have had no chance to catch anything."),
+        fix="Not a defect — expected on a fresh install. It clears once 20 dispatches are recorded.")
 
     failed = [c for c in checks if not c["ok"] and not c.get("advisory")]
     advisory = [c for c in checks if not c["ok"] and c.get("advisory")]

@@ -694,6 +694,68 @@ class TestDashboardAggregate(unittest.TestCase):
         self.assertEqual(o["dispatches_total"] + o.get("judge_calls_total", 0),
                          sum(r["dispatches"] for r in data["routes"]))
 
+    def test_every_failing_check_explains_itself_and_offers_a_fix(self) -> None:
+        """A non-green check must say what breaks and how to resolve it.
+
+        A red row with only a detail string tells an operator something is wrong but not what it
+        costs them or what to do. `why` and `fix` are required on every check so the expanded block
+        is never half-empty.
+        """
+        agg = self._agg()
+        data = agg.overview(basalt_online=False)
+        for c in data["health"]["checks"]:
+            self.assertTrue(c.get("why"), f"{c['id']} has no `why`")
+            self.assertTrue(c.get("fix"), f"{c['id']} has no `fix`")
+            # An action must name a kind the API actually accepts.
+            act = c.get("action")
+            if act:
+                self.assertIn(act["kind"], set(agg.REMEDIES) | {"goto"},
+                              f"{c['id']} declares an unhandled action")
+
+    def test_remedies_close_the_gap_they_describe(self) -> None:
+        """Applying a remedy must flip its check green, without deleting the evidence.
+
+        A remedy button that appends to the ledger but leaves the warning up is worse than no button.
+        The checks therefore honour the reconciliation records, and the original rows stay put.
+        """
+        import shutil, tempfile
+
+        agg = self._agg()
+        tmp = Path(tempfile.mkdtemp()) / "plugin-data" / "orchestrate"
+        tmp.mkdir(parents=True)
+        for name in ("ledger.jsonl", "budget.json", "state.json"):
+            src = agg.data_dir() / name
+            if src.exists():
+                shutil.copy2(src, tmp / name)
+        agg.data_dir = lambda: tmp  # type: ignore[assignment]
+        self.addCleanup(shutil.rmtree, tmp.parent.parent, True)
+
+        before = {c["id"]: c["ok"] for c in agg.overview()["health"]["checks"]}
+        remedy_actions = [
+            c["action"] for c in agg.overview()["health"]["checks"]
+            if c.get("action") and c["action"]["kind"] != "goto" and not c["ok"]
+        ]
+        if not remedy_actions:
+            self.skipTest("no failing check with a remedy in this fixture")
+
+        rows_before = len(agg._tail_jsonl(tmp / "ledger.jsonl", 100000))
+        for act in remedy_actions:
+            res = agg.apply_remedy(act["kind"], act.get("payload"))
+            self.assertTrue(res["ok"], res)
+            self.assertGreater(res["count"], 0, "remedy reported nothing to do")
+
+        after = {c["id"]: c["ok"] for c in agg.overview()["health"]["checks"]}
+        flipped = [k for k, v in before.items() if not v and after.get(k)]
+        self.assertTrue(flipped, f"no check flipped green after remedies: {before} -> {after}")
+        # Evidence is appended, never removed.
+        self.assertGreater(len(agg._tail_jsonl(tmp / "ledger.jsonl", 100000)), rows_before)
+
+    def test_remedy_refuses_undeclared_kinds(self) -> None:
+        agg = self._agg()
+        out = agg.apply_remedy("delete_all_the_things", {})
+        self.assertFalse(out["ok"])
+        self.assertIn("unknown remedy", out["error"])
+
     def test_desktop_plugin_uses_only_allowed_imports(self) -> None:
         """A runtime desktop plugin may import ONLY '@hermes/plugin-sdk' and 'react'.
 
@@ -789,9 +851,11 @@ class TestDashboardAggregate(unittest.TestCase):
         for expected in ("/overview", "/timeline", "/health", "/probe"):
             self.assertIn(expected, paths)
 
-        # Exactly ONE mutating route, and it is the audited setting writer.
+        # Exactly three mutating routes, each with a single purpose: write a setting, run a
+        # remediation offered by a health check, and zero session telemetry. Any fourth POST is a
+        # regression in the fence and must be deliberate.
         posts = {r.path for r in mod.router.routes if "POST" in getattr(r, "methods", set())}
-        self.assertEqual(posts, {"/setting", "/reset"},
+        self.assertEqual(posts, {"/setting", "/remedy", "/reset"},
                          f"unexpected mutating routes: {posts}")
 
         payload = mod.overview()

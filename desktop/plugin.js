@@ -697,7 +697,7 @@ function RoleStrip({ roles, intentState }) {
 }
 
 // ----------------------------------------------------------------------------------------- views
-function OverviewView({ data, probe }) {
+function OverviewView({ data, probe, onJump }) {
   const o = data?.overview || {}
   const health = data?.health || {}
   const total = o.dispatches_total || 0
@@ -781,6 +781,11 @@ function OverviewView({ data, probe }) {
               style: { display: 'flex', flexDirection: 'column', gap: '5px' },
               children: health.checks.map((c) =>
                 jsxs('div', {
+                  style: c.ok ? undefined : {
+                    paddingBottom: '7px', borderBottom: `1px solid ${C.border}`,
+                  },
+                  children: [
+                  jsxs('div', {
                   style: { display: 'flex', gap: '8px', alignItems: 'baseline', fontSize: '11.5px' },
                   children: [
                     // Same severity model as the Health tab: PASS green, FAIL red, ADV amber. The
@@ -804,6 +809,25 @@ function OverviewView({ data, probe }) {
                       children: c.detail,
                     }),
                   ],
+                  }),
+                  // The explanation and remedy render beneath the row, only when it is not green.
+                  !c.ok && (c.why || c.fix) && jsxs('div', {
+                    style: { marginLeft: '18px', marginTop: '4px', display: 'flex',
+                      flexDirection: 'column', gap: '3px' },
+                    children: [
+                      c.why && jsx('div', { style: { fontSize: '11px', lineHeight: 1.5,
+                        color: c.advisory ? C.warn : C.fg }, children: c.why }),
+                      c.fix && jsx('div', { style: { fontSize: '11px', lineHeight: 1.5, color: C.muted },
+                        children: c.fix }),
+                      c.action && c.action.kind === 'goto' && jsx('button', {
+                        onClick: () => onJump && onJump(c.action.payload?.view || 'config'),
+                        style: { ...S.tab(false), border: `1px solid ${C.border}`,
+                          alignSelf: 'flex-start', marginTop: '2px' },
+                        children: 'open config',
+                      }),
+                    ],
+                  }),
+                ],  // end row wrapper
                 }, c.id)
               ),
             }),
@@ -1169,23 +1193,43 @@ function GatesView({ data }) {
   })
 }
 
-function HealthView({ data }) {
+function HealthView({ data, onRemedy, onJump }) {
   const h = data?.health || {}
   const checks = h.checks || []
   const failing = checks.filter((c) => !c.ok && !c.advisory)
   const advisory = checks.filter((c) => !c.ok && c.advisory)
+  const [open, setOpen] = useState({})
+  const [busy, setBusy] = useState(null)
+  const [done, setDone] = useState(null)
+
   // A failed check's detail is the actionable part, so it gets its own colour rather than sharing
   // muted grey with passing rows. Advisory failures are a different colour again: they report a
   // fact without failing health, and colouring them like defects would cry wolf.
   const detailColor = (c) => (c.ok ? C.muted : c.advisory ? C.warn : C.bad)
+  const mark = (c) => (c.ok ? 'PASS' : c.advisory ? 'ADV' : 'FAIL')
+
+  const runRemedy = async (c) => {
+    const act = c.action
+    if (!act || !onRemedy) return
+    setBusy(c.id)
+    setDone(null)
+    try {
+      const res = await onRemedy(act.kind, act.payload || {})
+      setDone({ id: c.id, ...(res || {}) })
+    } catch (err) {
+      setDone({ id: c.id, ok: false, error: err?.message || 'request failed' })
+    } finally {
+      setBusy(null)
+    }
+  }
+
   return jsx(Card, {
     title: 'Invariants',
-    desc: 'Each row is a claim that MUST hold for the plugin to be working as intended. These are checked against the real ledger and settings, not inferred. Red detail is a defect; amber detail is informational and does not fail health.',
+    desc: 'Each row is a claim that MUST hold. A non-green row explains what breaks and how to resolve it. Red is a defect; amber is informational and does not fail health.',
     right: jsx('span', { style: S.pill(statusColor(h.status)), children: `${h.passed}/${checks.length} · ${h.status || '?'}` }),
     children: !checks.length
       ? jsx(Empty, { children: 'No checks ran — the aggregate failed. See the error banner above.' })
       : jsxs('div', { children: [
-          // Failures first: on a long list they must not require scrolling to find.
           failing.length > 0 && jsxs('div', {
             style: {
               display: 'flex', gap: '8px', alignItems: 'baseline',
@@ -1198,35 +1242,85 @@ function HealthView({ data }) {
               jsx('span', { style: { color: C.muted }, children: failing.map((c) => c.label).join(' · ') }),
             ],
           }),
+
           jsx('div', { style: { display: 'flex', flexDirection: 'column', gap: '2px' },
-            children: checks.map((c) =>
-              jsxs('div', {
-                style: {
-                  display: 'flex', gap: '10px', alignItems: 'baseline',
-                  padding: '9px 4px', borderBottom: `1px solid ${C.border}`,
-                },
+            children: checks.map((c) => {
+              const isOpen = !!open[c.id]
+              const expandable = !c.ok && (c.why || c.fix)
+              return jsxs('div', {
+                style: { borderBottom: `1px solid ${C.border}` },
                 children: [
-                  jsx('span', {
+                  jsxs('div', {
+                    onClick: expandable ? () => setOpen((o) => ({ ...o, [c.id]: !o[c.id] })) : undefined,
                     style: {
-                      color: c.ok ? C.ok : c.advisory ? C.warn : C.bad,
-                      fontFamily: C.mono, flexShrink: 0,
+                      display: 'flex', gap: '10px', alignItems: 'baseline',
+                      padding: '9px 4px',
+                      cursor: expandable ? 'pointer' : 'default',
                     },
-                    children: c.ok ? 'PASS' : c.advisory ? 'ADV' : 'FAIL',
+                    children: [
+                      jsx('span', {
+                        style: { color: c.ok ? C.ok : c.advisory ? C.warn : C.bad,
+                          fontFamily: C.mono, flexShrink: 0, fontWeight: 600 },
+                        children: mark(c),
+                      }),
+                      jsx('span', { style: { flex: 1, color: c.ok ? C.fg : undefined }, children: c.label }),
+                      jsx('span', {
+                        style: { ...S.mono, color: detailColor(c), fontWeight: c.ok ? 400 : 600 },
+                        children: c.detail,
+                      }),
+                      expandable && jsx('span', {
+                        style: { color: C.muted, fontSize: '10px', flexShrink: 0 },
+                        children: isOpen ? '▾' : '▸',
+                      }),
+                    ],
                   }),
-                  jsx('span', { style: { flex: 1, color: c.ok ? C.fg : undefined }, children: c.label }),
-                  jsx('span', {
+
+                  isOpen && jsxs('div', {
                     style: {
-                      ...S.mono, color: detailColor(c),
-                      fontWeight: c.ok ? 400 : 600,
+                      margin: '0 4px 10px', padding: '10px 12px',
+                      border: `1px solid ${c.advisory ? C.warn : C.bad}`,
+                      borderRadius: '6px', display: 'flex', flexDirection: 'column', gap: '8px',
+                      background: 'transparent',
                     },
-                    children: c.detail,
+                    children: [
+                      c.why && jsxs('div', { children: [
+                        jsx('div', { style: { ...S.statLabel, marginBottom: '3px' }, children: 'What this means' }),
+                        jsx('div', { style: { fontSize: '11.5px', lineHeight: 1.55 }, children: c.why }),
+                      ] }),
+                      c.fix && jsxs('div', { children: [
+                        jsx('div', { style: { ...S.statLabel, marginBottom: '3px' }, children: 'How to resolve' }),
+                        jsx('div', { style: { fontSize: '11.5px', lineHeight: 1.55, color: C.muted }, children: c.fix }),
+                      ] }),
+                      jsxs('div', { style: { display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' }, children: [
+                        c.action && c.action.kind !== 'goto' && jsx('button', {
+                          disabled: busy === c.id,
+                          onClick: (e) => { e.stopPropagation(); runRemedy(c) },
+                          style: { ...S.tab(false), border: `1px solid ${C.ok}`, color: C.ok,
+                            opacity: busy === c.id ? 0.5 : 1 },
+                          children: busy === c.id ? 'working…' : 'resolve',
+                        }),
+                        c.action && c.action.kind === 'goto' && jsx('button', {
+                          onClick: (e) => { e.stopPropagation(); onJump && onJump(c.action.payload?.view || 'config') },
+                          style: { ...S.tab(false), border: `1px solid ${C.border}` },
+                          children: 'open config',
+                        }),
+                      ] }),
+                      done && done.id === c.id && jsxs('div', {
+                        style: { fontSize: '11px', color: done.ok ? C.ok : C.bad,
+                          borderTop: `1px solid ${C.border}`, paddingTop: '8px', lineHeight: 1.5 },
+                        children: done.ok
+                          ? `${done.did || 'done'}${done.count != null ? ` (${done.count})` : ''} — this check should now pass.`
+                          : `Failed: ${done.error}`,
+                      }),
+                    ],
                   }),
                 ],
               }, c.id)
-            ) }),
+            }) }),
         ] }),
   })
 }
+
 
 function ConfigView({ data, onSave }) {
   const c = data?.config || {}
@@ -1541,6 +1635,13 @@ function OrchestratePage({ ctx }) {
     }
   }, [ctx])
 
+  const runRemedy = useCallback(async (kind, payload) => {
+    const res = await ctx.rest('/remedy', { method: 'POST', body: { kind, payload } })
+    // Refresh so the panel reflects the recorded reconciliation rather than assuming it worked.
+    if (res && res.ok) await load()
+    return res
+  }, [ctx, load])
+
   const saveSetting = useCallback(async (key, value) => {
     const res = await ctx.rest('/setting', { method: 'POST', body: { key, value } })
     // Refresh so the view reflects what was actually written, not what was requested.
@@ -1627,14 +1728,14 @@ function OrchestratePage({ ctx }) {
             style: { display: 'flex', flexDirection: 'column', gap: '14px' },
             children: [
               jsx(RoleStrip, { roles: data?.roles, intentState: data?.role_intent_state }),
-              jsx(OverviewView, { data, probe }),
+              jsx(OverviewView, { data, probe, onJump: setView }),
             ],
           }),
           view === 'routes' && jsx(RoutesView, { data }),
           view === 'timeline' && jsx(TimelineView, { data }),
           view === 'budget' && jsx(BudgetView, { data }),
           view === 'gates' && jsx(GatesView, { data }),
-          view === 'health' && jsx(HealthView, { data }),
+          view === 'health' && jsx(HealthView, { data, onRemedy: runRemedy, onJump: setView }),
           view === 'config' && jsx(ConfigView, { data, onSave: saveSetting }),
         ],
       }),
