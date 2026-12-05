@@ -203,13 +203,9 @@ class OrchestrateRuntime:
                 ),
             }
 
-        if tool_name in settings.edit_tools:
-            scope_denial = rules.scope_violation(tool_args, conv)
-            if scope_denial:
-                self.store.append_ledger(
-                    "block", reason="out_of_scope", tool=tool_name, detail=scope_denial, conv_id=conv_id
-                )
-                return {"action": "block", "message": f"Blocked by orchestrate: {scope_denial}"}
+        # No plan gate and no scope gate: edits are not blocked in this lane. `scope_violation`
+        # still exists as a documented no-op for API compatibility, but it can never return a
+        # denial, so it is not consulted here.
 
         if tool_name in settings.shell_tools:
             cmd = rules.extract_command(tool_args)
@@ -274,6 +270,17 @@ class OrchestrateRuntime:
                 "block", reason="commit_form", tool="terminal", command=cmd[:160], detail=history_problem, conv_id=conv_id
             )
             return {"action": "block", "message": f"Blocked by orchestrate release gate: {history_problem}"}
+
+        # Bind the release to WHAT WILL ACTUALLY BE COMMITTED. The fingerprint compares HEAD to the
+        # working tree (which is what makes staging order irrelevant), so on its own it cannot see a
+        # staged version that differs from an approved-looking worktree copy. Refuse that case.
+        index_problem = gitstate.staged_index_problem(repo_hint or "")
+        if index_problem:
+            self.store.append_ledger(
+                "block", reason="index_worktree_divergence", tool="terminal", command=cmd[:160],
+                detail=index_problem, conv_id=conv_id,
+            )
+            return {"action": "block", "message": f"Blocked by orchestrate release gate: {index_problem}"}
 
         _, live_fp = gitstate.compute_diff_fingerprint(repo_hint)
         if not live_fp or live_fp != release_fp:
@@ -417,7 +424,6 @@ class OrchestrateRuntime:
         if target == "high" and current != "high":
             updates.update(
                 {
-                    "plan_approved": False,
                     "plan_verdict": None,
                     "release_verdict": None,
                     "release_fingerprint": None,
@@ -449,7 +455,6 @@ class OrchestrateRuntime:
             "conversation_id": conv_id,
             "lane": conv["lane"],
             "lane_reason": conv["lane_reason"],
-            "plan_approved": conv["plan_approved"],
             "plan_verdict": conv["plan_verdict"],
             "plan_questions": list(conv.get("plan_questions") or []),
             "release_verdict": conv["release_verdict"],

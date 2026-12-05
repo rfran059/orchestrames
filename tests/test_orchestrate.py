@@ -220,19 +220,29 @@ class TestOrchestratePluginV2(unittest.TestCase):
             with self.assertRaises(DelegationRouteError):
                 provider.route_task({"tier": "sol", "goal": "sneak sol"}, dcfg)
 
-            # Shut down Basalt -> scout skips to Beam (1M), worker skips to Flint (262k)
+            # Shut down Basalt -> ALL of Basalt's work goes to Flint (same intelligence class).
+            # Beam is reserved for thinker-class work and must NOT pick up cheap research.
             srv.shutdown()
             srv.server_close()
             thread.join(timeout=2)
             self.health.invalidate()
 
             r_scout_off = provider.route_task({"agent_role": "scout", "goal": "map files offline"}, dcfg)
-            self.assertEqual(r_scout_off["model"], "reflection/beam-contributor:free")
-            self.assertEqual(r_scout_off["label"], "beam:scout(basalt-offline)")
+            self.assertEqual(r_scout_off["model"], "recursive/flint-v1.1:free")
+            self.assertEqual(r_scout_off["label"], "flint:scout(basalt-offline)")
 
             r_worker_off = provider.route_task({"agent_role": "worker", "goal": "mapped edit offline"}, dcfg)
             self.assertEqual(r_worker_off["model"], "recursive/flint-v1.1:free")
             self.assertEqual(r_worker_off["label"], "flint:worker(basalt-offline)")
+
+            # Beam keeps its own task class: the thinker role is unaffected by Basalt going down.
+            r_thinker_off = provider.route_task({"agent_role": "thinker", "goal": "refactor module"}, dcfg)
+            self.assertEqual(r_thinker_off["model"], "reflection/beam-contributor:free")
+            self.assertEqual(r_thinker_off["label"], "beam:thinker")
+
+            # A bare `tier=local` (no role) also degrades to Flint, not Beam.
+            r_local_off = provider.route_task({"tier": "local", "goal": "anything"}, dcfg)
+            self.assertEqual(r_local_off["model"], "recursive/flint-v1.1:free")
 
             rt = OrchestrateRuntime(
                 store=self.store, get_settings=lambda: load_settings(cfg), health=self.health
@@ -416,7 +426,25 @@ class TestOrchestratePluginV2(unittest.TestCase):
                 tool_args={"command": f'git -C "{repo}" commit -m "sneaky"'},
             )
             self.assertEqual(blk_void["action"], "block")
-            self.assertIn("fingerprint mismatch", blk_void["message"])
+            # A post-release worktree edit is caught by one of two independent checks: the
+            # index/worktree divergence (the edit is unstaged while auth.py is staged) or the
+            # content fingerprint. Either is a correct refusal; assert it names a real reason.
+            self.assertTrue(
+                ("fingerprint mismatch" in blk_void["message"])
+                or ("differs from the working tree" in blk_void["message"]),
+                blk_void["message"],
+            )
+
+            # And the fingerprint check itself still fires when index and worktree agree: stage the
+            # sneaky edit so the divergence check passes, and the content hash must catch it.
+            subprocess.run(["git", "add", "auth.py"], cwd=repo, capture_output=True)
+            blk_fp = runtime.on_pre_tool_call(
+                conversation_id="c1",
+                tool_name="terminal",
+                tool_args={"command": f'git -C "{repo}" commit -m "sneaky2"'},
+            )
+            self.assertEqual(blk_fp["action"], "block")
+            self.assertIn("fingerprint mismatch", blk_fp["message"])
 
     def test_escalation_counter_and_reset(self) -> None:
         runtime = OrchestrateRuntime(store=self.store, get_settings=lambda: self.settings, health=self.health)
@@ -979,8 +1007,7 @@ class TestAskUserRelay(unittest.TestCase):
     def test_ask_user_verdict_is_relayed_to_the_human(self) -> None:
         conv = {
             "lane": "high",
-            "plan_approved": False,
-            "plan_verdict": "ask_user",
+                        "plan_verdict": "ask_user",
             "plan_questions": [
                 "Should the migration drop the legacy `users.email` column or keep it?",
                 "Is a 15-minute maintenance window acceptable?",
@@ -1001,8 +1028,7 @@ class TestAskUserRelay(unittest.TestCase):
     def test_ask_user_without_questions_still_stops(self) -> None:
         conv = {
             "lane": "high",
-            "plan_approved": False,
-            "plan_verdict": "ask_user",
+                        "plan_verdict": "ask_user",
             "plan_questions": [],
             "release_verdict": None,
             "consecutive_failures": 0,
@@ -1014,7 +1040,7 @@ class TestAskUserRelay(unittest.TestCase):
         self.assertNotIn("SOL ASKED YOU A QUESTION", ctx)
 
     def test_change_and_run_verdicts_keep_the_old_guidance(self) -> None:
-        base = {"lane": "high", "plan_approved": False, "release_verdict": None,
+        base = {"lane": "high", "release_verdict": None,
                 "consecutive_failures": 0, "stop_count": 0, "plan_questions": []}
         # The per-edit plan gate is gone: a 'change' verdict no longer blocks edits, so the context
         # must not claim file edits are blocked. The release gate is what remains.
@@ -1359,6 +1385,278 @@ class TestGateScope(unittest.TestCase):
                 tool_args={"command": "git commit -m x"},
             )
         )
+
+    def test_no_edit_is_blocked_by_a_plan_or_scope_gate(self) -> None:
+        """The lane advertises 'no plan gate'. A left-over `plan_scope_files` must not block edits.
+
+        This guarded a real regression: `scope_violation` stayed wired after the plan gate was
+        removed, so an out-of-list path was still refused while the docs promised it would not be.
+        """
+        self.store.update_conv(
+            "parent", lane="high", plan_scope_files=["only_this.py"],
+        )
+        for path in ("only_this.py", "some_other_file.py", "src/deep/nested.py"):
+            self.assertIsNone(
+                self.runtime.on_pre_tool_call(
+                    conversation_id="parent", tool_name="write_file", tool_args={"path": path}
+                ),
+                f"write_file to {path} must not be blocked by a plan/scope gate",
+            )
+
+    def test_lane_description_does_not_promise_a_plan_gate(self) -> None:
+        """The turn context must describe the gate that exists, not the one that was removed."""
+        from orchestrate.rules import build_turn_context
+        settings = load_settings(None)
+        ctx = build_turn_context(
+            conv=self.store.get_conv("parent"),
+            budget=self.store.budget_status(0, 0),
+            settings=settings,
+            unlocked=False,
+        )
+        # Retired wording must be ABSENT, not merely outnumbered.
+        self.assertNotIn("read-only allowlist", ctx)
+        self.assertNotIn("gate=plan BEFORE edits", ctx)
+        self.assertNotIn("sol_plan gate=plan", ctx)
+        # The replacement wording must be on the Lanes line itself.
+        lanes_line = next((ln for ln in ctx.splitlines() if ln.startswith("Lanes:")), "")
+        self.assertTrue(lanes_line, "turn context must carry a Lanes line")
+        self.assertIn("advisory", lanes_line)
+        self.assertIn("voids", lanes_line)
+        # And the gate block text, when present, states its own scope.
+        self.assertIn("workflow control, not a boundary", ctx)
+
+    def test_tool_schema_does_not_advertise_a_blocking_plan_gate(self) -> None:
+        """The sol_plan tool description is shown to the model every turn; it must not lie either."""
+        from orchestrate.schemas import SOL_PLAN_TOOL_SCHEMA
+
+        desc = SOL_PLAN_TOOL_SCHEMA["description"]
+        gate_desc = SOL_PLAN_TOOL_SCHEMA["parameters"]["properties"]["gate"]["description"]
+        for text in (desc, gate_desc):
+            self.assertNotIn("before editing files", text.lower())
+            self.assertNotIn("pre-edit approval", text.lower())
+            self.assertIn("advisory", text.lower())
+
+    def test_out_of_scope_write_after_release_voids_the_commit_gate(self) -> None:
+        """The invariant behind removing the scope check: a permitted edit still voids a release.
+
+        Removing the per-edit scope gate widens WHAT may be written, not WHETHER a written change
+        needs a fresh release. This exercises the real commit gate against a real repo: stage and
+        release a genuinely committable change, confirm the commit is allowed, perform an extra
+        write the scope gate would formerly have refused, then confirm the same commit is blocked.
+        """
+        repo = self.tmp / "scope_release_repo"
+        repo.mkdir()
+
+        def git(*args: str) -> subprocess.CompletedProcess[str]:
+            # check=True: a setup failure must fail the test, not silently produce a fixture that
+            # cannot commit (which would make the assertions below vacuous).
+            return subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True, text=True)
+
+        git("init", "-q", "-b", "main")
+        git("config", "user.email", "t@t.t")
+        git("config", "user.name", "t")
+        (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+        git("add", "-A")
+        git("commit", "-qm", "init")
+        base_head = git("rev-parse", "HEAD").stdout.strip()
+        self.assertTrue(base_head, "fixture must have a base commit")
+
+        # The reviewed change, STAGED — so the command under test genuinely commits it.
+        (repo / "app.py").write_text("x = 2  # reviewed\n", encoding="utf-8")
+        git("add", "app.py")
+        staged = git("diff", "--cached", "--name-only").stdout.split()
+        self.assertIn("app.py", staged, "the reviewed change must actually be staged")
+
+        snap = gitstate.collect_snapshot(
+            str(repo), max_diff_chars=load_settings(None).max_diff_chars
+        )
+        self.assertTrue(snap.has_changes, "collect_snapshot must see the staged change")
+        self.store.update_conv(
+            "parent", lane="high", plan_scope_files=["app.py"],
+            release_verdict="release", release_fingerprint=snap.fingerprint,
+            release_repo_path=snap.repo_root,
+        )
+
+        commit = f'git -C "{repo}" commit -m "reviewed"'
+
+        # The released, staged change really commits.
+        self.assertIsNone(
+            self.runtime.on_pre_tool_call(
+                conversation_id="parent", tool_name="terminal", tool_args={"command": commit}
+            ),
+            "the reviewed staged change must be committable",
+        )
+        done = git("commit", "-m", "reviewed")
+        self.assertEqual(done.returncode, 0)
+        committed_head = git("rev-parse", "HEAD").stdout.strip()
+        self.assertNotEqual(committed_head, base_head, "the commit must have advanced HEAD")
+
+        # Reset to the reviewed-but-uncommitted state so the gate is exercised once more.
+        git("reset", "--soft", "HEAD~1")
+        self.assertIn("app.py", git("diff", "--cached", "--name-only").stdout.split())
+
+        # A write the removed scope gate WOULD have refused (outside plan_scope_files).
+        # It must be permitted as an edit...
+        self.assertIsNone(
+            self.runtime.on_pre_tool_call(
+                conversation_id="parent", tool_name="write_file",
+                tool_args={"path": "outside_scope.py", "content": "y = 1\n"},
+            ),
+            "edits are not gated by scope",
+        )
+        (repo / "outside_scope.py").write_text("y = 1\n", encoding="utf-8")  # left UNTRACKED
+
+        # ...but it changes the worktree, so the outstanding release must no longer commit.
+        blocked = self.runtime.on_pre_tool_call(
+            conversation_id="parent", tool_name="terminal", tool_args={"command": commit}
+        )
+        self.assertIsNotNone(blocked, "an unreviewed write must void the release")
+        self.assertEqual(blocked["action"], "block")
+        self.assertIn("fingerprint mismatch", blocked["message"])
+
+    def test_legacy_offline_scout_beam_mapping_warns(self) -> None:
+        """An installation still on the old `scout: beam` default must be told, not silently stuck."""
+        with self.assertWarns(UserWarning) as caught:
+            settings = load_settings({"delegation": {"backends": {"orchestrate": {
+                "offline_role_tiers": {"scout": "beam"},
+            }}}})
+        self.assertIn("scout", str(caught.warning))
+        # The override is still honoured — we warn, we do not override the operator.
+        self.assertEqual(settings.offline_role_tiers["scout"], "beam")
+
+    def test_default_offline_mapping_sends_basalt_work_to_flint(self) -> None:
+        """The shipped default: scout AND worker are Basalt-class, so both go to Flint."""
+        defaults = load_settings(None).offline_role_tiers
+        self.assertEqual(defaults["scout"], "flint")
+        self.assertEqual(defaults["worker"], "flint")
+        self.assertEqual(defaults["thinker"], "beam")
+
+    def test_index_hidden_by_worktree_cannot_commit_an_unreviewed_version(self) -> None:
+        """The hole this closes: stage X, leave approved-looking Y in the worktree.
+
+        `git diff HEAD` compares HEAD to the WORKING TREE, so the fingerprint still matched while
+        `git commit` would have recorded the unreviewed staged X.
+        """
+        repo = self.tmp / "hidden_index_repo"
+        repo.mkdir()
+
+        def git(*args: str) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True, text=True)
+
+        git("init", "-q", "-b", "main")
+        git("config", "user.email", "t@t.t")
+        git("config", "user.name", "t")
+        (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+        git("add", "-A")
+        git("commit", "-qm", "init")
+
+        # The APPROVED version, staged and matching the worktree -> release it.
+        (repo / "app.py").write_text("x = 2  # approved\n", encoding="utf-8")
+        git("add", "app.py")
+        snap = gitstate.collect_snapshot(
+            str(repo), max_diff_chars=load_settings(None).max_diff_chars
+        )
+        self.store.update_conv(
+            "parent", lane="high", release_verdict="release",
+            release_fingerprint=snap.fingerprint, release_repo_path=snap.repo_root,
+        )
+        commit = f'git -C "{repo}" commit -m "approved"'
+        self.assertIsNone(
+            self.runtime.on_pre_tool_call(
+                conversation_id="parent", tool_name="terminal", tool_args={"command": commit}
+            ),
+            "the approved, index-matching change must commit",
+        )
+
+        # Attacker path: stage something ELSE, then restore the approved text in the worktree.
+        (repo / "app.py").write_text("x = 99  # UNREVIEWED\n", encoding="utf-8")
+        git("add", "app.py")
+        (repo / "app.py").write_text("x = 2  # approved\n", encoding="utf-8")
+
+        # The worktree-vs-HEAD fingerprint still matches the release...
+        _, live = gitstate.compute_diff_fingerprint(str(repo))
+        self.assertEqual(live, snap.fingerprint, "precondition: the fingerprint is unchanged")
+
+        # ...but the commit must be refused because the index carries other content.
+        blocked = self.runtime.on_pre_tool_call(
+            conversation_id="parent", tool_name="terminal", tool_args={"command": commit}
+        )
+        self.assertIsNotNone(blocked, "a staged/working-tree divergence must be refused")
+        self.assertEqual(blocked["action"], "block")
+        self.assertIn("differs from the working tree", blocked["message"])
+
+    def test_tracked_deletion_and_staged_addition_after_release_are_caught(self) -> None:
+        """A deletion or a freshly staged file after release must not ride an old approval."""
+        repo = self.tmp / "del_add_repo"
+        repo.mkdir()
+
+        def git(*args: str) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True, text=True)
+
+        git("init", "-q", "-b", "main")
+        git("config", "user.email", "t@t.t")
+        git("config", "user.name", "t")
+        (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+        (repo / "other.py").write_text("keep = 1\n", encoding="utf-8")
+        git("add", "-A")
+        git("commit", "-qm", "init")
+
+        (repo / "app.py").write_text("x = 2\n", encoding="utf-8")
+        git("add", "app.py")
+        snap = gitstate.collect_snapshot(
+            str(repo), max_diff_chars=load_settings(None).max_diff_chars
+        )
+        self.store.update_conv(
+            "parent", lane="high", release_verdict="release",
+            release_fingerprint=snap.fingerprint, release_repo_path=snap.repo_root,
+        )
+        commit = f'git -C "{repo}" commit -m "x"'
+
+        # A tracked DELETION staged after release: both worktree and index change, so the
+        # fingerprint must move and the commit must be refused.
+        git("rm", "-q", "other.py")
+        blocked = self.runtime.on_pre_tool_call(
+            conversation_id="parent", tool_name="terminal", tool_args={"command": commit}
+        )
+        self.assertIsNotNone(blocked, "a tracked deletion after release must void it")
+        self.assertEqual(blocked["action"], "block")
+
+        # Restore, re-release, then stage an extra untracked file: the new untracked content is in
+        # the fingerprint, so this must be refused too.
+        git("reset", "-q", "--hard", "HEAD")
+        (repo / "app.py").write_text("x = 2\n", encoding="utf-8")
+        git("add", "app.py")
+        snap2 = gitstate.collect_snapshot(
+            str(repo), max_diff_chars=load_settings(None).max_diff_chars
+        )
+        self.store.update_conv(
+            "parent", lane="high", release_verdict="release",
+            release_fingerprint=snap2.fingerprint, release_repo_path=snap2.repo_root,
+        )
+        (repo / "added.py").write_text("new = 1\n", encoding="utf-8")
+        git("add", "added.py")
+        blocked2 = self.runtime.on_pre_tool_call(
+            conversation_id="parent", tool_name="terminal", tool_args={"command": commit}
+        )
+        self.assertIsNotNone(blocked2, "a newly staged file after release must void it")
+        self.assertEqual(blocked2["action"], "block")
+
+    def test_probe_offline_reports_the_effective_route_map(self) -> None:
+        """The probe must name the routes actually in force, including operator overrides."""
+        from orchestrate.commands import OrchestrateCommand
+        from orchestrate.settings import load_settings as _ls
+
+        settings = _ls(None)
+        cmd = OrchestrateCommand(
+            store=self.store,
+            get_settings=lambda: settings,
+            health=BasaltHealthMonitor(),
+        )
+        out = cmd.handle("probe", conversation_id="c-probe")
+        self.assertIn("Basalt OFFLINE", out)
+        self.assertIn("Effective offline routes:", out)
+        for role, tier in (settings.offline_role_tiers or {}).items():
+            self.assertIn(f"{role}->{tier}", out)
 
     def test_legacy_readonly_commands_config_warns_instead_of_failing(self) -> None:
         """An existing config with the removed allowlist must still load, loudly."""

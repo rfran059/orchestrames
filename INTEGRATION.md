@@ -9,8 +9,8 @@ All models run on Hermes's native default **medium** thinking (no `reasoning_eff
 | Tier | Role (`agent_role`) | Model ID | Context Window | Behavior |
 |---|---|---|---|---|
 | **0: Local** | `scout`, `worker` | `swift15-iq3_xxs-np8-65k` | `65,536` (×8 slots) | Read-only research, explicitly mapped edits. Image input only when the resident model supports it (probed live, not assumed). Auto-probed at `http://127.0.0.1:8081/v1/models` |
-| **1: Free Coder** | `coder` (+ `worker` when Basalt offline) | `recursive/flint-v1.1:free` | `262,144` | Multi-turn coding loops, tests, lint/build fixes, simple bugs. **Text only** |
-| **2: Free Thinker** | `thinker` (+ `scout` when Basalt offline) | `reflection/beam-contributor:free` | `1,000,000` | Moderate debugging, multi-file refactors, 1M synthesis. **Text only** |
+| **1: Free Coder** | `coder` (+ `worker`, `scout` when Basalt offline) | `recursive/flint-v1.1:free` | `262,144` | Multi-turn coding loops, tests, lint/build fixes, simple bugs. **Also the default home for Basalt's work when Basalt is down** — same intelligence class, 4x the context. **Text only** |
+| **2: Free Thinker** | `thinker` only | `reflection/beam-contributor:free` | `1,000,000` | **Reserved** for work the small models cannot hold: long-context synthesis, multi-file refactors, cross-module reasoning. Not a bigger box for cheap work. **Text only** |
 | **3: Paid Core** | Main session + `specialist`, `reviewer` | `deepseek/deepseek-v4.1-flash` | `1,000,000` | Orchestrator, hardest thinking before Sol, vision/UI, escalations, adversarial review |
 | **4: Gate Judge** | `sol_plan`, `sol_check` | `gpt-6.2-sol` | `1,050,000` | Single-shot budgeted plan, deadlock, and fingerprinted release gates (DeepSeek fallback when budget spent **or the plan's Sol quota is exhausted**) |
 
@@ -38,7 +38,7 @@ Parallel subagents are capped at **8** (`delegation.max_concurrent_children: 8` 
 | `schemas.py` | Tool schemas and structured JSON verdict schemas |
 | `delegation.py` | `OrchestrateDelegationProvider` (live Basalt probe, offline auto-reroute, task-level escalation, blocks Sol) |
 | `gates.py` | Single-shot `sol_plan` and `sol_check` with daily/weekly Sol budget and DeepSeek fallback |
-| `gitstate.py` | Windows-safe UTF-8 git diff collector and SHA-256 fingerprint over HEAD + staged + unstaged + untracked |
+| `gitstate.py` | Windows-safe UTF-8 git diff collector; SHA-256 fingerprint over HEAD vs the working tree (staging-order independent) plus every untracked file's full content; and `staged_index_problem`, which refuses a commit whose index differs from the reviewed worktree |
 | `rules.py` | Turn context builder (live Basalt ONLINE/OFFLINE state), high-risk regexes, Windows `git.exe` matchers |
 | `runtime.py` | Core lifecycle hooks + `orchestrate_lane` & `orchestrate_status` (now includes telemetry summary) |
 | `store.py` | Thread-safe, Windows-safe atomic JSON state, Sol budget, tier dispatch counts, JSONL ledger |
@@ -52,7 +52,7 @@ Parallel subagents are capped at **8** (`delegation.max_concurrent_children: 8` 
 
 ## 4. Install Steps
 
-Verified layout (this describes the reference install; run `install_orchestrate.py` for yours):
+Verified layout (this describes the reference install — adapt the paths to your `HERMES_HOME`):
 
 - Plugin: `%HERMES_HOME%\plugins\orchestrate\` — resolve `HERMES_HOME` from the environment,
   and note that on Windows `$HERMES_HOME` and `~\.hermes` are often *different* directories.
@@ -101,6 +101,14 @@ hermes plugins doctor   "<plugins>/orchestrate" --ci
 - **A running session keeps its old delegation backend.** `delegate_task` is built at
   session start, so a session begun before the switch keeps `model_map`; use `/new` (or
   `/delegation orchestrate --now`) to route on the new backend.
+- **The high lane has exactly one gate, and it is a workflow control, not a security
+  boundary.** It gates `git commit` (needs a fresh `sol_check` release) and `git push`
+  (needs that exact released commit SHA), and refuses `execute_code`/`python_repl`/
+  `run_code`/`code_interpreter`. It reads the `terminal` tool's command string, so a commit
+  launched from a script, Makefile, or `subprocess` call never reaches it. Shell is
+  otherwise unrestricted. The per-edit plan gate and the read-only shell allowlist were
+  removed because a `pre_tool_call` hook cannot enforce either — do not treat what is left
+  as sandboxing. `sol_plan(gate="plan")` is optional advisory review and blocks no edits.
 
 ## 5. Smoke test
 

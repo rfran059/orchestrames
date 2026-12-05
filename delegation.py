@@ -131,11 +131,16 @@ class OrchestrateDelegationProvider(DelegationProvider):
         cap = settings.max_parallel_subagents
         vision_names = " or ".join(f"`{n}`" for n in VISION_CAPABLE_TIERS)
         return (
-            f"5-tier orchestrate routing is active (max {cap} parallel subagents). Pick `agent_role` per task: "
+            f"5-tier orchestrate routing is active (max {cap} parallel subagents). Pick `agent_role` per task. "
+            "The ladder runs low intelligence first: `local` (Qwen-class) -> `flint` (small, 262k) -> "
+            "`beam` (larger, 1M) -> `deepseek`. "
             "`scout` (read-only research) and `worker` (explicitly mapped disjoint edits) run on local Basalt (65k) "
-            "when running, or auto-skip to Beam (1M) / Flint (262k) when Basalt is offline; "
-            "`coder` runs on free Flint 1.1 (262k) for multi-turn coding/tests/lint/simple bugs; "
-            "`thinker` runs on free Beam 1.0 Contributor (1M) for moderate debugging/refactors/synthesis; "
+            "when it is up. When Basalt is offline they DEFAULT to FLINT (262k) — the same intelligence class — "
+            "so research and mapped edits never escalate to a bigger model; `offline_role_tiers` may override "
+            "this, and /orchestrate probe reports the routes actually in force. "
+            "`coder` runs on free Flint 1.1 (262k) for multi-turn coding/tests/lint/simple bugs. "
+            "`thinker` runs on free Beam 1.0 Contributor (1M) and is RESERVED for work the small models "
+            "cannot hold: long-context synthesis, multi-file refactors, cross-module reasoning. "
             "`specialist` and `reviewer` run on DeepSeek V4.1 Flash (1M) for hard thinking, vision, and review. "
             f"IMPORTANT: Flint and Beam are text-only and cannot accept images; any task carrying images must set "
             f"`vision_required: true` so it runs on {vision_names}."

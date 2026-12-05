@@ -125,6 +125,32 @@ def _hash_worktree(repo_root: str, hasher: "hashlib._Hash") -> None:
     _hash_untracked_files(repo_root, hasher)
 
 
+def staged_index_problem(repo_root: str) -> str | None:
+    """Why the INDEX differs from the working tree, or None.
+
+    This closes a real hole in the worktree-vs-HEAD fingerprint. That hash compares HEAD to the
+    WORKING TREE, so a caller could stage one version of a file and leave a different, approved-
+    looking version in the worktree: the fingerprint would still match while `git commit` recorded
+    the unreviewed staged content. A release authorizes exactly what will be committed, so a
+    commit is refused unless the index and the worktree agree.
+
+    ``git diff --quiet`` (no ``--cached``) is exactly that comparison: "" (empty) means every
+    staged path matches its worktree copy.
+    """
+    proc = _run_git(["diff", "--quiet", "--no-ext-diff"], cwd=repo_root)
+    if proc.returncode == 0:
+        return None
+    if proc.returncode == 1:
+        changed = _run_git(["diff", "--name-only"], cwd=repo_root).stdout.split()
+        listed = ", ".join(changed[:5]) or "unknown paths"
+        return (
+            "the staged content differs from the working tree "
+            f"({listed}). A release authorizes exactly what will be committed, so stage the "
+            "reviewed version (or re-run sol_check on what you intend to commit)."
+        )
+    return "could not compare the index against the working tree"
+
+
 def compute_diff_fingerprint(repo_path: str | None = None) -> tuple[str | None, str | None]:
     """Return (repo_root, sha256_hex) over HEAD + worktree content vs HEAD + untracked files.
 

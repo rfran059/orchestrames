@@ -1,3 +1,26 @@
+# Byte-compiled / cache
 __pycache__/
-*.pyc
+*.py[cod]
+*$py.class
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local runtime state — never commit
+plugin-data/
+telemetry.jsonl
+ledger.jsonl
+state.json
+*.log
+
+# Environment
+.venv/
+venv/
+.env
+*.local.yaml
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

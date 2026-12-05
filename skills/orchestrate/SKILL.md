@@ -16,8 +16,8 @@ Save paid API spend by pushing work down the ladder—while keeping every model 
 |---|---|---|---|---|
 | **0 (Local)** | `scout` | `swift15-iq3_xxs-np8-65k` | 65,536 (×8) | **Read-only** parallel repo research, `file:line` mapping, grep sweeps. No heavy reasoning |
 | **0 (Local)** | `worker` | `swift15-iq3_xxs-np8-65k` | 65,536 (×8) | **Explicitly mapped, mechanical edits** on disjoint files from a concrete diff/spec. No open-ended debugging |
-| **1 (Free)** | `coder` | `recursive/flint-v1.1:free` | 262,144 | Multi-turn coding loops, test writing, lint/build fixes, straightforward bugs, tool-heavy execution. **Text only** |
-| **2 (Free)** | `thinker` | `reflection/beam-contributor:free` | 1,000,000 | Moderate debugging, multi-file refactors, feature design, long-context synthesis. **Text only** |
+| **1 (Free)** | `coder` | `recursive/flint-v1.1:free` | 262,144 | Multi-turn coding loops, test writing, lint/build fixes, straightforward bugs, tool-heavy execution. **Also takes `scout`/`worker` work whenever Basalt is offline** — same intelligence class, 4x the context. **Text only** |
+| **2 (Free)** | `thinker` | `reflection/beam-contributor:free` | 1,000,000 | **Reserved for work the small models cannot hold:** long-context synthesis, multi-file refactors, cross-module reasoning, debugging that spans modules. Routine debugging stays on Flint. Not a bigger box for cheap work. **Text only** |
 | **3 (Paid)** | `specialist` / `reviewer` / you | `deepseek/deepseek-v4.1-flash` | 1,000,000 | Hardest thinking before Sol, complex cross-file architecture, UI/image tasks, escalations, independent adversarial review |
 | **4 (Gate)** | `sol_plan` / `sol_check` | `gpt-6.2-sol` | 1,050,000 | Single-shot, budgeted high-risk plan, deadlock diagnosis, and fingerprinted release gates. Cannot edit files |
 
@@ -35,7 +35,7 @@ The Flint 1.1 and Beam 1.0 Contributor APIs **do not accept image input**. Never
 
 Before every turn and before every `local` dispatch, the plugin probes `http://127.0.0.1:8081/v1/models`:
 - **When Basalt is ONLINE:** Use `scout` and `worker` (up to 8 in parallel) exclusively for read-only research and explicitly mapped edits. Never ask the local `IQ3_XXS` quant to do open-ended architecture or tricky debugging—hand thinking tasks to `coder` (Flint) or `thinker` (Beam).
-- **When Basalt is OFFLINE:** Skip local completely and fan out up to **8 parallel subagents** across **Beam** (`thinker`/`scout`, 1M ctx) and **Flint** (`coder`/`worker`, 262k ctx). Any `local` task is also automatically rerouted by the plugin (`scout -> beam`, `worker -> flint`) without touching paid DeepSeek.
+- **When Basalt is OFFLINE:** Basalt's work does not escalate — by default it lands on **Flint** (`scout`/`worker`/`coder`, 262k ctx), the same intelligence class as the local model with 4x the context. Keep **Beam** (`thinker`, 1M) for what genuinely needs it: long-context synthesis, multi-file refactors, cross-module reasoning. Never route cheap research or mapped edits to Beam. `offline_role_tiers` can override this map; run `/orchestrate probe` to see the routes actually in force.
 
 ## v3 Automatic Guardrails & Telemetry
 

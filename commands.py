@@ -67,6 +67,12 @@ class OrchestrateCommand:
                 ttl_s=settings.basalt_probe_ttl_s,
                 force=True,
             )
+            # Report the EFFECTIVE map, not the defaults: an operator override of
+            # offline_role_tiers is honoured by the router, so naming only the defaults would lie.
+            offline_summary = ", ".join(
+                f"{role}->{tier}"
+                for role, tier in sorted((settings.offline_role_tiers or {}).items())
+            ) or "(none configured)"
             if p.online:
                 return (
                     f"Basalt ONLINE at {p.url} (HTTP {p.status_code}, {p.latency_ms}ms). "
@@ -74,7 +80,9 @@ class OrchestrateCommand:
                 )
             return (
                 f"Basalt OFFLINE at {p.url} ({p.error}, {p.latency_ms}ms). "
-                "Scouts will auto-reroute to Beam (1M) and mapped workers to Flint (262k)."
+                f"Effective offline routes: {offline_summary}. "
+                "Local work therefore lands on Flint by default — the same intelligence class, with "
+                "4x the context — while Beam stays reserved for long-context/cross-module work."
             )
 
         if sub == "on":
@@ -236,7 +244,8 @@ class OrchestrateCommand:
                 f"Gates: {'UNLOCKED' if self.store.is_unlocked() else 'ENFORCED'}",
                 f"Basalt ({p.url}): {basalt_str} | Max parallel subagents: {settings.max_parallel_subagents}",
                 f"Session ({conv_id}): lane={conv['lane']} ({conv['lane_reason']})",
-                f"  plan_approved={conv['plan_approved']} | release_verdict={conv['release_verdict']} (fp={fp})",
+                f"  release_verdict={conv['release_verdict']} (fp={fp}) | "
+                f"push_approved={conv.get('push_approved_sha') or 'none'}",
                 f"  consecutive_failures={conv['consecutive_failures']} | stop_count={conv['stop_count']}",
                 f"Sol: {b.get('summary') or 'uncapped'} | "
                 f"Dispatches: local={tc.get('local', 0)}, flint={tc.get('flint', 0)}, beam={tc.get('beam', 0)}, deepseek={tc.get('deepseek', 0)}",

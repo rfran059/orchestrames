@@ -193,7 +193,6 @@ class OrchestrateStore:
             # Per-conversation gate bypass. The legacy global flag in the state root is migrated
             # here on first load and then never applied process-wide again.
             "unlocked": False,
-            "plan_approved": False,
             "plan_verdict": None,
             "plan_summary": "",
             "plan_questions": [],

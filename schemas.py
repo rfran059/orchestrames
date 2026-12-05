@@ -8,8 +8,9 @@ SOL_PLAN_TOOL_SCHEMA: dict[str, Any] = {
     "name": "sol_plan",
     "description": (
         "Single-shot judge call to GPT 6.2 Sol (falls back to DeepSeek if daily/weekly budget is spent). "
-        "Use gate='plan' before editing files in the high-risk lane, or gate='deadlock' after repeated "
-        "specialist failures on the same fault. Returns a structured verdict (run/change/ask_user) and findings."
+        "gate='plan' is an OPTIONAL advisory plan review — it blocks nothing — or gate='deadlock' after "
+        "repeated specialist failures on the same fault. Note that calling gate='plan' voids an "
+        "outstanding release verdict. Returns a structured verdict (run/change/ask_user) and findings."
     ),
     "parameters": {
         "type": "object",
@@ -17,7 +18,10 @@ SOL_PLAN_TOOL_SCHEMA: dict[str, Any] = {
             "gate": {
                 "type": "string",
                 "enum": ["plan", "deadlock"],
-                "description": "'plan' for high-risk pre-edit approval; 'deadlock' for diagnosing repeated failures.",
+                "description": (
+                    "'plan' for an optional advisory plan review (gates nothing, but voids an "
+                    "outstanding release); 'deadlock' for diagnosing repeated failures."
+                ),
             },
             "goal": {
                 "type": "string",

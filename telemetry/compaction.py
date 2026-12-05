@@ -1,4 +1,12 @@
-"""Cache-aware ContextEngine wrapping Hermes's built-in ContextCompressor."""
+"""Cache-aware ContextEngine wrapping Hermes's built-in ContextCompressor.
+
+NOTE ON A PRIVATE IMPORT: this module imports ``agent.context_compressor.ContextCompressor``
+and ``agent.context_engine.ContextEngine`` from Hermes core. There is no public plugin API for
+registering a compaction engine that wraps the built-in one, so this is the seam it needs.
+The import is wrapped in a try/except with a pass-through fallback below: if a future Hermes
+release moves or renames these, the plugin keeps working and compaction simply reverts to
+Hermes's built-in policy instead of crashing. Do not remove that guard.
+"""
 
 from __future__ import annotations
 

@@ -33,8 +33,9 @@ DEFAULT_TIERS: list[dict[str, Any]] = [
     {
         "name": "flint",
         "description": (
-            "Flint 1.1 free (262k ctx) on Command Code. Multi-turn coding loops, test writing, "
-            "lint/build fixes, straightforward bugs, and mapped workers when Basalt is offline. "
+            "Flint 1.1 free (262k ctx) on Command Code. The LOCAL-MODEL REPLACEMENT: takes Basalt's "
+            "work (read-only research, mapped mechanical edits) whenever Basalt is down, plus "
+            "multi-turn coding loops, test writing, lint/build fixes and straightforward bugs. "
             "TEXT ONLY: it cannot accept images."
         ),
         "provider": "commandcode",
@@ -46,9 +47,10 @@ DEFAULT_TIERS: list[dict[str, Any]] = [
     {
         "name": "beam",
         "description": (
-            "Beam 1.0 Contributor free (1M ctx) on Command Code. Moderate debugging, multi-file "
-            "refactors, feature planning, long-context synthesis, and scouts when Basalt is offline. "
-            "TEXT ONLY: it cannot accept images."
+            "Beam 1.0 Contributor free (1M ctx) on Command Code. Reserved for tasks the small models "
+            "cannot hold: long-context synthesis, multi-file refactors, cross-module reasoning, and "
+            "debugging that spans modules. Routine debugging stays on Flint. Not a bigger box for "
+            "cheap work. TEXT ONLY: it cannot accept images."
         ),
         "provider": "commandcode",
         "model": "reflection/beam-contributor:free",
@@ -82,20 +84,31 @@ VISION_FALLBACK_TIER: dict[str, str] = {
     "local": "deepseek",
 }
 
-# Default tier for each team role when Basalt is ONLINE
+# Default tier for each team role when Basalt is ONLINE.
+# Ladder, cheapest/lowest-intelligence first: local (Qwen-class) -> flint (small, 262k) -> beam
+# (larger, 1M) -> deepseek. Flint is the SAME intelligence class as the local Basalt model, so the
+# work Basalt would have taken belongs on flint whenever Basalt is unavailable. Beam is deliberately
+# kept a rung higher and given a DIFFERENT task class: long-context synthesis and multi-file
+# reasoning that the small models cannot hold, not just "the same work on a bigger box".
 ROLE_DEFAULT_TIERS: dict[str, str] = {
-    "scout": "local",         # read-only codebase research & file:line mapping
-    "worker": "local",        # explicitly mapped, disjoint-file mechanical edits
+    "scout": "local",         # read-only codebase research & file:line mapping (flint when offline)
+    "worker": "local",        # explicitly mapped, disjoint-file mechanical edits (flint when offline)
     "coder": "flint",         # multi-turn coding, tests, lint/build fixes, simple bugs (262k)
-    "thinker": "beam",        # moderate debugging, multi-file refactors, 1M synthesis
+    "thinker": "beam",        # long-context synthesis, multi-file refactors, reasoning small models cannot hold
     "specialist": "deepseek", # hardest thinking before Sol, vision, escalations (1M)
     "reviewer": "deepseek",   # independent adversarial review in fresh context (1M)
 }
 
-# Automatic reroute map used when local Basalt is OFFLINE
+# Automatic reroute map used when local Basalt is OFFLINE.
+# FLINT, not Beam: scout and worker are Basalt-class work (research and mapped edits), and flint is
+# the same intelligence class with 4x the context. Sending them to Beam was one rung too high — it
+# spent the bigger model on work that never needed it and blurred the line between "cheap worker"
+# and "long-context thinker". Beam now takes only the thinker-class tasks.
 OFFLINE_ROLE_TIERS: dict[str, str] = {
-    "scout": "beam",          # 1M context, high throughput for codebase reading/research
-    "worker": "flint",        # low tool-call error rate for mapped edits & tests
+    "scout": "flint",         # 262k is ample for research; same class as the model it replaces
+    "worker": "flint",        # mapped mechanical edits: never needed 1M or Beam's extra reasoning
+    "coder": "flint",
+    "thinker": "beam",        # stays on Beam: this is the tier that actually benefits from it
 }
 
 DEFAULT_EDIT_TOOLS: list[str] = [
@@ -167,7 +180,8 @@ DEFAULT_COMMIT_COMMAND_PATTERN = (
 # plugin work.
 SHELL_WRAPPER_PATTERN = r"(?i)^\s*(?:ba|z|fi|k|da)?sh(?:\.exe)?\s+-[a-z]*c\s+(.+)$"
 
-# Tools whose arguments carry executable source rather than a path. They are gated like an edit tool.
+# Tools whose arguments carry executable source rather than a path. They are blocked outright in the
+# high lane (there is no edit gate to be "like" any more).
 DEFAULT_CODE_TOOLS: list[str] = ["execute_code", "python_repl", "run_code", "code_interpreter"]
 
 
@@ -264,6 +278,19 @@ def load_settings(raw_config: Any = None) -> OrchestrateSettings:
         for k, v in block["offline_role_tiers"].items():
             merged_off[str(k)] = str(v)
         s.offline_role_tiers = merged_off
+        # The previously shipped example mapped `scout` to `beam`. An installation still carrying
+        # that value keeps spending the 1M model on cheap research, which is exactly what the
+        # re-tiering removed. Warn rather than silently override: an intentional override is
+        # legitimate, but the operator should know the default changed.
+        legacy = block["offline_role_tiers"]
+        if str(legacy.get("scout", "")).strip().lower() == "beam":
+            warnings.warn(
+                "orchestrate: offline_role_tiers.scout is 'beam' (the previous default). Scout work "
+                "is Basalt-class and now defaults to 'flint' — same intelligence class, 4x the "
+                "context, and it keeps Beam free for long-context work. This override is still "
+                "honoured; remove it or set it to 'flint' to adopt the new ladder.",
+                stacklevel=2,
+            )
     if "pass_context_length_in_route" in block:
         s.pass_context_length_in_route = bool(block["pass_context_length_in_route"])
 

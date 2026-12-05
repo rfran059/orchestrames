@@ -193,33 +193,14 @@ def _default_settings() -> Any:
 
 
 def scope_violation(tool_args: Any, conv: dict[str, Any]) -> str | None:
-    """Why an edit target is outside the approved scope, or None.
+    """Retired: the per-edit scope gate was removed.
 
-    An empty allowlist means the judge approved the whole repository. Anything unresolvable is
-    reported so the caller can fail closed.
+    It blocked edits whose path was not in the file list the judge was shown, which is a per-edit
+    plan gate under another name — and it made the documented contract ("no plan gate; the release
+    gate is the control") false. Kept as a no-op so an older state.json carrying
+    ``plan_scope_files`` cannot resurrect the block.
     """
-    allowed = conv.get("plan_scope_files") or []
-    if not allowed:
-        return None
-    if not isinstance(tool_args, dict):
-        return None
-    target = None
-    for key in ("path", "file_path", "filename", "target"):
-        val = tool_args.get(key)
-        if isinstance(val, str) and val.strip():
-            target = val.strip().replace("\\", "/")
-            break
-    if not target:
-        return None
-    norm = target.lstrip("./").lower()
-    for entry in allowed:
-        entry_norm = str(entry).replace("\\", "/").lstrip("./").lower()
-        if norm == entry_norm or norm.endswith("/" + entry_norm):
-            return None
-    return (
-        f"`{target}` is outside the scope the plan gate approved "
-        f"({', '.join(str(a) for a in allowed)}). Re-run sol_plan for the new scope."
-    )
+    return None
 
 
 def is_test_or_build_command(command: str, pattern: str) -> bool:
@@ -289,8 +270,10 @@ def build_turn_context(
     else:
         local_line = (
             f"Local Basalt: OFFLINE ({settings.basalt_health_url} not responding) — "
-            f"skip local; fan out up to {cap} parallel subagents on free Flint (`coder`/`worker`, 262k) "
-            "and Beam (`thinker`/`scout`, 1M). Any `local` route auto-reroutes to Beam/Flint."
+            f"skip local; by DEFAULT Basalt's work (read-only research, mapped edits) runs on free "
+            f"Flint (`scout`/`worker`/`coder`, 262k) — same intelligence class, 4x the context. "
+            "Beam (`thinker`, 1M) is reserved for long-context synthesis and multi-file reasoning. "
+            "Check /orchestrate probe for the routes actually in force; `offline_role_tiers` can override."
         )
 
     lines: list[str] = [
@@ -302,10 +285,12 @@ def build_turn_context(
         ),
         local_line,
         (
-            f"Ladder (<= {cap} parallel subagents): "
-            "local (scout/worker: research & mapped edits, 65k) -> "
-            "flint (coder: multi-turn coding/tests/lint/simple bugs, 262k, free) -> "
-            "beam (thinker: moderate debug/multi-file refactor/synthesis, 1M, free) -> "
+            f"Ladder (<= {cap} parallel subagents), low intelligence first: "
+            "local (scout/worker: research & mapped edits, Qwen-class, 65k) -> "
+            "flint (coder, and scout/worker when Basalt is down: coding/tests/lint/simple bugs, "
+            "262k, free) -> "
+            "beam (thinker ONLY: long-context synthesis, multi-file refactors, cross-module "
+            "reasoning, 1M, free) -> "
             "deepseek (you + specialist/reviewer: hard thinking/vision/escalation, 1M) -> "
             "sol (single-shot sol_plan/sol_check only, 1.05M)."
         ),
@@ -317,7 +302,9 @@ def build_turn_context(
         ),
         (
             "Lanes: quick (do directly) | standard (scout/worker -> coder/thinker -> proof -> DeepSeek reviewer) | "
-            "high (sol_plan gate=plan BEFORE edits -> build/specialist -> proof -> DeepSeek reviewer -> sol_check BEFORE git commit/push)."
+            "high (build/specialist -> proof -> DeepSeek reviewer -> sol_check BEFORE git commit/push; "
+            "sol_plan(gate=plan) is optional advisory review — it blocks no edits, but calling it voids "
+            "an outstanding release verdict)."
         ),
         (
             "ASKING THE USER: you hold the project picture, so when a decision is genuinely the user's "
@@ -366,7 +353,9 @@ def build_turn_context(
         else:
             lines.append(
                 "GATE ACTIVE: git commit / git push are BLOCKED until sol_check returns verdict='release'. "
-                "Shell commands in this lane must be on the read-only allowlist; use the file tools for edits."
+                "Code-execution tools (execute_code, python_repl, run_code, code_interpreter) are refused "
+                "in this lane; shell is otherwise unrestricted. This gate reads the terminal command "
+                "string, so it is a workflow control, not a boundary."
             )
 
     if stops >= 2:

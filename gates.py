@@ -209,16 +209,13 @@ class GateHandlers:
         summary = str(parsed.get("summary") or "")
 
         if gate == "plan":
-            approved = verdict == "run"
             self.store.update_conv(
                 conv_id,
-                plan_approved=approved,
                 plan_verdict=verdict,
                 plan_summary=summary,
                 plan_questions=list(parsed.get("questions") or []),
-                # Scope is recorded but no longer gates edits: the per-edit plan gate was removed
-                # because a pre_tool_call hook cannot enforce it soundly. It still lets the release
-                # gate flag an edit that landed outside what the judge was shown.
+                # Recorded for diagnostics only: nothing reads plan_scope_files, and the per-edit
+                # plan gate was removed because a pre_tool_call hook cannot enforce one soundly.
                 plan_scope_files=[str(f) for f in (files or [])],
                 release_verdict=None,
                 release_fingerprint=None,

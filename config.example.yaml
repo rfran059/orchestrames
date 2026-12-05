@@ -37,9 +37,13 @@ delegation:
       basalt_probe_timeout_s: 0.75
       basalt_probe_ttl_s: 15.0
       local_offline_tier: flint
+      # When Basalt is offline, its work (research + mapped edits) goes to Flint — the same
+      # intelligence class, 4x the context. Beam stays reserved for thinker-class work.
       offline_role_tiers:
-        scout: beam                # 1M ctx fast research when Basalt is offline
-        worker: flint              # 262k low-error tool edits when Basalt is offline
+        scout: flint               # 262k is ample for research; no need for a bigger model
+        worker: flint              # mapped mechanical edits never needed 1M
+        coder: flint
+        thinker: beam              # stays on Beam: long-context synthesis is what it is for
       # Set to true only if your installed Hermes build reads `context_length` from route_task() dicts
       pass_context_length_in_route: false
       sol_budget:
@@ -101,7 +105,7 @@ delegation:
           supports_vision: false
           fallback_providers: []
         - name: beam
-          description: Beam 1.0 Contributor free (1M ctx), Command Code. Moderate debugging, refactors. TEXT ONLY.
+          description: Beam 1.0 Contributor free (1M ctx), Command Code. RESERVED for long-context synthesis, multi-file refactors, cross-module reasoning. Not for cheap research. TEXT ONLY.
           provider: commandcode
           model: reflection/beam-contributor:free
           context_length: 1000000
