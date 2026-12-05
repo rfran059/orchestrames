@@ -220,13 +220,6 @@ def push_authorization_problem(command: str, repo_hint: str | None, approved_sha
     return None
 
 
-def _default_settings() -> Any:
-    """Lazily import the settings defaults (avoids a circular import at module load)."""
-    from .settings import load_settings
-
-    return load_settings(None)
-
-
 def scope_violation(tool_args: Any, conv: dict[str, Any]) -> str | None:
     """Retired: the per-edit scope gate was removed.
 

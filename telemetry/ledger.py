@@ -412,6 +412,16 @@ class TelemetryLedger:
                 or "subagent"
             )
             model_name = str(model or "unknown")
+            if model_name == "unknown":
+                # `subagent_stop` carries no model, so this defaulted to "unknown" and created a
+                # SECOND route row (`Subagent: scout (unknown)`, 0 tokens) beside the real
+                # `subagent:scout:<model>` row that holds the tokens — splitting one child's
+                # telemetry across two rows. Recover the model from the route already recorded for
+                # this child/label before falling back.
+                model_name = (
+                    self._recover_route_model(state, label, child_subagent_id, child_session_id)
+                    or "unknown"
+                )
             route_key = f"subagent:{label}:{model_name}"
             rs = self._get_or_create_route(
                 state,
@@ -821,6 +831,36 @@ class TelemetryLedger:
             "last_cache_bust": last_cache_bust.to_dict() if last_cache_bust else None,
             "routes": [r.to_dict() for r in ordered],
         }
+
+    def _recover_route_model(
+        self,
+        state: "_SessionState",
+        label: str,
+        child_subagent_id: str | None,
+        child_session_id: str | None,
+    ) -> str | None:
+        """Best-effort model for a child, from any route already recorded against it.
+
+        Used by ``record_subagent_outcome`` because ``subagent_stop`` sends no model. Without it
+        the outcome created a second ``(unknown)`` route row next to the real one, splitting a
+        child's token accounting across two rows.
+        """
+        prefix = f"subagent:{label}:"
+        for key, rs in state.routes.items():
+            if key.startswith(prefix) and not key.endswith(":unknown") and rs.model:
+                return str(rs.model)
+        # Fall back to the label the router recorded for this child, then to any single route.
+        for ident in (child_subagent_id, child_session_id):
+            if not ident:
+                continue
+            mapped = self._subagent_route_label.get(str(ident)) or self._child_route_label.get(
+                str(ident)
+            )
+            if mapped:
+                for key, rs in state.routes.items():
+                    if mapped in key and not key.endswith(":unknown") and rs.model:
+                        return str(rs.model)
+        return None
 
     def _get_or_create_route(
         self,

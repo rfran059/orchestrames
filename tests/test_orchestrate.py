@@ -2023,6 +2023,60 @@ class TestGateScope(unittest.TestCase):
         with self.assertRaises(DelegationRouteError):
             provider.route_task({"agent_role": "specialist", "goal": "x"}, cfg)
 
+    def test_malformed_telemetry_config_does_not_raise_at_attach(self) -> None:
+        """One bad number must not take the whole telemetry subsystem down.
+
+        Every coercion was `caster(merged.get(key, default))` unguarded, so `loop_repeat_threshold:
+        "3x"` or `cache_ttl_seconds: "5s"` raised during attach and telemetry never loaded.
+        """
+        from orchestrate.telemetry.config import TelemetryConfig
+
+        cfg = TelemetryConfig.from_mapping({
+            "loop_repeat_threshold": "3x",
+            "loop_oscillation_window": "auto",
+            "cache_ttl_seconds": "5s",
+            "max_log_bytes": "big",
+            "rolling_window_seconds": None,
+            "default_context_length": "lots",
+        })
+        self.assertEqual(cfg.loop_repeat_threshold, TelemetryConfig.loop_repeat_threshold)
+        self.assertEqual(cfg.cache_ttl_seconds, TelemetryConfig.cache_ttl_seconds)
+
+        # Clamping and valid values are unaffected.
+        self.assertEqual(TelemetryConfig.from_mapping({"loop_repeat_threshold": 0}).loop_repeat_threshold, 1)
+        self.assertEqual(TelemetryConfig.from_mapping({"loop_repeat_threshold": 7}).loop_repeat_threshold, 7)
+
+    def test_subagent_outcome_does_not_create_an_unknown_route_row(self) -> None:
+        """`subagent_stop` sends no model; the outcome must land on the child's real route.
+
+        Defaulting to "unknown" created a SECOND route row (`Subagent: scout (unknown)`, 0 tokens)
+        beside the real `subagent:scout:<model>` row that holds the tokens, so one child's
+        telemetry was split across two rows and /tokens reported both.
+        """
+        from orchestrate.telemetry.config import TelemetryConfig
+        from orchestrate.telemetry.ledger import TelemetryLedger
+
+        led = TelemetryLedger(TelemetryConfig(data_dir=self.tmp / "unknownroute"))
+        try:
+            led.on_session_start("s1", conversation_id="c1")
+            led.record_api_call(
+                session_id="s1", conversation_id="c1",
+                subagent_id="child-1", parent_session_id="s1", route_label="scout",
+                model="deepseek/deepseek-v4.1-flash", kind="subagent",
+                usage_raw={"prompt_cache_miss_tokens": 100, "completion_tokens": 10},
+            )
+            led.record_subagent_outcome(
+                parent_session_id="s1", conversation_id="c1",
+                child_session_id="child-1", child_subagent_id=None,
+                route_label="scout", model=None, ok=True,
+            )
+            snap = led.snapshot(session_id="s1", conversation_id="c1", window="session")
+            keys = [r["route_key"] for r in snap["routes"]]
+            self.assertFalse([k for k in keys if k.endswith(":unknown")], keys)
+            self.assertTrue(any("deepseek" in k for k in keys), keys)
+        finally:
+            led.close()
+
     def test_recovered_defects_batch(self) -> None:
         """Regressions for the defects recovered from the parallel review."""
         # --- gate: equals-form git-dir and newline separators were invisible -------------

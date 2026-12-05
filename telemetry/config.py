@@ -174,6 +174,25 @@ class TelemetryConfig:
                 return tuple(str(x) for x in val)
             return default
 
+        def _coerce(key: str, caster: Any, default: Any, *, minimum: Any = None) -> Any:  # noqa: ANN401
+            """Coerce one config value, falling back to ``default`` instead of raising.
+
+            Every coercion used ``caster(merged.get(key, default))`` unguarded, so a malformed
+            value raised at ATTACH time — the whole telemetry subsystem failed to load because one
+            number was written as "5s" or "auto". Clamping still applies on the success path.
+            """
+            raw_val = merged.get(key, default)
+            try:
+                value = caster(raw_val)
+            except (TypeError, ValueError):
+                value = default
+            if minimum is not None:
+                try:
+                    value = max(minimum, value)
+                except TypeError:
+                    value = default
+            return value
+
         return cls(
             plugin_id=str(merged.get("plugin_id") or plugin_id),
             primary_label=str(merged.get("primary_label") or cls.primary_label),
@@ -181,36 +200,36 @@ class TelemetryConfig:
             paid_model_patterns=_tuple("paid_model_patterns", cls.paid_model_patterns),
             escalation_ladder=_tuple("escalation_ladder", cls.escalation_ladder),
             context_engine_name=str(merged.get("context_engine_name") or cls.context_engine_name),
-            default_context_length=max(
-                4096, int(merged.get("default_context_length", cls.default_context_length))
+            default_context_length=_coerce(
+                "default_context_length", int, cls.default_context_length, minimum=4096
             ),
-            cache_ttl_seconds=float(merged.get("cache_ttl_seconds", cls.cache_ttl_seconds)),
-            soft_compact_ratio=float(merged.get("soft_compact_ratio", cls.soft_compact_ratio)),
-            hard_compact_ratio=float(merged.get("hard_compact_ratio", cls.hard_compact_ratio)),
-            cache_bust_min_prev_read=int(
-                merged.get("cache_bust_min_prev_read", cls.cache_bust_min_prev_read)
+            cache_ttl_seconds=_coerce("cache_ttl_seconds", float, cls.cache_ttl_seconds),
+            soft_compact_ratio=_coerce("soft_compact_ratio", float, cls.soft_compact_ratio),
+            hard_compact_ratio=_coerce("hard_compact_ratio", float, cls.hard_compact_ratio),
+            cache_bust_min_prev_read=_coerce(
+                "cache_bust_min_prev_read", int, cls.cache_bust_min_prev_read
             ),
-            cache_bust_drop_ratio=float(
-                merged.get("cache_bust_drop_ratio", cls.cache_bust_drop_ratio)
+            cache_bust_drop_ratio=_coerce(
+                "cache_bust_drop_ratio", float, cls.cache_bust_drop_ratio
             ),
             loop_guard_enabled=bool(merged.get("loop_guard_enabled", cls.loop_guard_enabled)),
-            loop_repeat_threshold=max(
-                1, int(merged.get("loop_repeat_threshold", cls.loop_repeat_threshold))
+            loop_repeat_threshold=_coerce(
+                "loop_repeat_threshold", int, cls.loop_repeat_threshold, minimum=1
             ),
-            loop_oscillation_window=max(
-                4, int(merged.get("loop_oscillation_window", cls.loop_oscillation_window))
+            loop_oscillation_window=_coerce(
+                "loop_oscillation_window", int, cls.loop_oscillation_window, minimum=4
             ),
             task_escalation_enabled=bool(
                 merged.get("task_escalation_enabled", cls.task_escalation_enabled)
             ),
-            warn_cache_hit_rate=float(
-                merged.get("warn_cache_hit_rate", cls.warn_cache_hit_rate)
+            warn_cache_hit_rate=_coerce(
+                "warn_cache_hit_rate", float, cls.warn_cache_hit_rate
             ),
             data_dir=Path(merged["data_dir"]) if merged.get("data_dir") else None,
-            max_log_bytes=max(65_536, int(merged.get("max_log_bytes", cls.max_log_bytes))),
-            log_backups=max(1, int(merged.get("log_backups", cls.log_backups))),
-            rolling_window_seconds=max(
-                60.0, float(merged.get("rolling_window_seconds", cls.rolling_window_seconds))
+            max_log_bytes=_coerce("max_log_bytes", int, cls.max_log_bytes, minimum=65_536),
+            log_backups=_coerce("log_backups", int, cls.log_backups, minimum=1),
+            rolling_window_seconds=_coerce(
+                "rolling_window_seconds", float, cls.rolling_window_seconds, minimum=60.0
             ),
             broadcast_min_interval_ms=max(
                 50, int(merged.get("broadcast_min_interval_ms", cls.broadcast_min_interval_ms))
