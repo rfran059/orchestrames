@@ -309,6 +309,51 @@ class TestDashboardAggregate(unittest.TestCase):
         self.assertEqual(modules, ["plugin.js"],
                          f"a runtime plugin is a single module; found {modules}")
 
+    def test_desktop_plugin_has_no_undeclared_identifiers(self) -> None:
+        """Every ALL-CAPS identifier referenced must be declared or imported.
+
+        This is the guard for the TAB_TAB_POLL_MS class of defect: merging two files with
+        sequential string replacements double-prefixed a constant, and the page then threw
+        "TAB_TAB_POLL_MS is not defined" at render time. No syntax check catches that — it is
+        valid JS that only fails when the component runs.
+        """
+        text = (PLUGIN_ROOT / "desktop" / "plugin.js").read_text(encoding="utf-8", errors="replace")
+
+        imported = set()
+        for block in re.findall(r"import\s+\{([^}]*)\}\s+from", text):
+            for part in block.split(","):
+                name = part.strip().split(" as ")[-1].strip()
+                if name:
+                    imported.add(name)
+
+        declared = set(re.findall(r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)", text))
+        declared |= set(re.findall(r"\b(?:async\s+)?function\s+([A-Za-z_$][\w$]*)", text))
+        declared |= set(re.findall(r"\bclass\s+([A-Za-z_$][\w$]*)", text))
+        declared |= set(re.findall(r"\bfor\s*\(\s*(?:const|let|var)\s+([A-Za-z_$][\w$]*)", text))
+        declared |= set(re.findall(r"\bcatch\s*\(\s*([A-Za-z_$][\w$]*)", text))
+
+        # Strip comments and string literals so only real references remain.
+        stripped = re.sub(r"/\*[\s\S]*?\*/", " ", text)
+        stripped = re.sub(r"^\s*//.*$", " ", stripped, flags=re.M)
+        stripped = re.sub(r"`(?:\\.|[^`\\])*`", "``", stripped)
+        stripped = re.sub(r"'(?:\\.|[^'\\])*'", "''", stripped)
+        stripped = re.sub(r'"(?:\\.|[^"\\])*"', '""', stripped)
+
+        suspicious = set()
+        for match in re.finditer(r"(?:^|[^.\w$])([A-Z][A-Z0-9_]{3,})\b", stripped):
+            name = match.group(1)
+            if name in imported or name in declared:
+                continue
+            tail = stripped[match.end():]
+            if re.match(r"^\s*:", tail):  # object key, not a reference
+                continue
+            suspicious.add(name)
+
+        self.assertFalse(
+            sorted(suspicious),
+            f"undeclared identifiers referenced in desktop/plugin.js: {sorted(suspicious)}",
+        )
+
     def test_desktop_plugin_registers_the_tab_and_the_chip(self) -> None:
         """The tab and the status chip must both be registered, from the same entry point."""
         text = (PLUGIN_ROOT / "desktop" / "plugin.js").read_text(encoding="utf-8", errors="replace")

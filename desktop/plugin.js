@@ -1122,7 +1122,7 @@ function OrchestratePage({ ctx }) {
   useEffect(() => {
     load()
     loadProbe()
-    const id = setInterval(() => { load(); loadProbe() }, TAB_TAB_POLL_MS)
+    const id = setInterval(() => { load(); loadProbe() }, TAB_POLL_MS)
     return () => clearInterval(id)
   }, [load, loadProbe])
 
