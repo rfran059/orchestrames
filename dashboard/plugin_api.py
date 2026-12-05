@@ -10,6 +10,8 @@ reads the SAME live ledger the hooks write to, reached through the loaded agent 
 from __future__ import annotations
 
 import sys
+import time
+from pathlib import Path
 from typing import Any, Optional
 
 from fastapi import APIRouter, Query
@@ -91,3 +93,96 @@ def reset(session_id: Optional[str] = Query(None)) -> dict[str, Any]:
         payload["health"] = "warn"
         payload["health_reason"] = f"reset failed: {type(exc).__name__}"
         return payload
+
+
+# -------------------------------------------------------------------------------------- tab API
+# The Orchestration tab reads these. They are file-backed (see dashboard/_aggregate.py) so they work
+# even when this dashboard process has not loaded the plugin, which is the common cold-start case.
+
+def _aggregate():  # imported lazily so a dashboard that never opens the tab pays nothing
+    try:
+        from . import _aggregate as agg  # imported as part of the package
+    except ImportError:  # Hermes loads plugin_api.py directly
+        import importlib.util as _ilu
+        import sys as _sys
+
+        name = "orchestrate_dashboard_aggregate"
+        agg = _sys.modules.get(name)
+        if agg is None:
+            here = Path(__file__).resolve().parent
+            spec = _ilu.spec_from_file_location(name, here / "_aggregate.py")
+            if spec is None or spec.loader is None:
+                raise ImportError("cannot load _aggregate.py")
+            agg = _ilu.module_from_spec(spec)
+            _sys.modules[name] = agg
+            spec.loader.exec_module(agg)
+    return agg
+
+
+@router.get("/overview")
+def overview() -> dict[str, Any]:
+    """Everything the Orchestration tab renders, in one payload."""
+    try:
+        return _aggregate().overview()
+    except Exception as exc:
+        return {
+            "error": f"{type(exc).__name__}: {exc}",
+            "generated_at": None,
+            "overview": {}, "routes": [], "timeline": [],
+            "budget": {}, "gates": {}, "config": {},
+            "health": {"checks": [], "passed": 0, "failed": 0, "ok": False,
+                       "status": "fail"},
+            "write_intent": {"supported": False, "reason": "aggregate failed"},
+        }
+
+
+@router.get("/timeline")
+def timeline(limit: int = Query(200, ge=1, le=2000)) -> dict[str, Any]:
+    """Ledger events, newest first."""
+    try:
+        agg = _aggregate()
+        ledger = agg.read_ledger()
+        rows = agg._timeline(ledger, limit=limit)
+        return {"count": len(rows), "events": rows}
+    except Exception as exc:
+        return {"count": 0, "events": [], "error": f"{type(exc).__name__}: {exc}"}
+
+
+@router.get("/health")
+def health() -> dict[str, Any]:
+    """Invariant checks only — the machine-checkable 'is orchestration working' view."""
+    try:
+        return _aggregate().overview()["health"]
+    except Exception as exc:
+        return {"checks": [], "ok": False, "status": "fail",
+                "error": f"{type(exc).__name__}: {exc}"}
+
+
+@router.get("/probe")
+def probe() -> dict[str, Any]:
+    """Live Basalt reachability. The ONLY route here that touches the network."""
+    try:
+        agg = _aggregate()
+        url = agg.read_settings().get("basalt_health_url")
+        import urllib.request
+
+        started = time.monotonic()
+        if not url:
+            return {"url": None, "online": False, "status_code": None,
+                    "latency_ms": 0, "error": "no basalt_health_url configured"}
+        try:
+            req = urllib.request.Request(str(url), headers={"Accept": "application/json"})
+            with urllib.request.urlopen(req, timeout=1.5) as resp:
+                raw_code = getattr(resp, "status", None) or resp.getcode() or 0
+                code_int = int(raw_code)
+                resp.read(256)
+            online = 200 <= code_int < 300
+            return {"url": str(url), "online": online, "status_code": code_int,
+                    "latency_ms": int((time.monotonic() - started) * 1000)}
+        except Exception as exc:
+            return {"url": str(url), "online": False, "status_code": None,
+                    "latency_ms": int((time.monotonic() - started) * 1000),
+                    "error": type(exc).__name__}
+    except Exception as exc:
+        return {"url": None, "online": False,
+                "error": f"{type(exc).__name__}: {exc}"}

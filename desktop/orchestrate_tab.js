@@ -1,0 +1,726 @@
+// Orchestration tab — seven read-only views over the orchestrate ledger.
+//
+// Deliberately a separate module from desktop/plugin.js so the status-bar chip stays small and
+// fast: the chip polls every 3s and must never carry the weight of a full page.
+//
+// Data comes from /api/plugins/orchestrate/overview (one payload, all panels) so opening the tab
+// costs a single request. /probe is the only route that touches the network and is fetched
+// separately so a slow Basalt never holds up the page.
+
+import { jsx, jsxs } from 'react/jsx-runtime'
+import { useCallback, useEffect, useMemo, useState } from 'react'
+import { Button, Separator } from '@hermes/plugin-sdk'
+
+const TAB_ID = 'orchestrate'
+const POLL_MS = 15000
+
+const VIEWS = [
+  { id: 'overview', label: 'Overview' },
+  { id: 'routes', label: 'Routes' },
+  { id: 'timeline', label: 'Timeline' },
+  { id: 'budget', label: 'Budget' },
+  { id: 'gates', label: 'Gates' },
+  { id: 'health', label: 'Health' },
+  { id: 'config', label: 'Config' },
+]
+
+// --------------------------------------------------------------------------------- design tokens
+const C = {
+  fg: 'var(--foreground, #e5e7eb)',
+  muted: 'var(--muted-foreground, #9ca3af)',
+  border: 'var(--border, #27272a)',
+  card: 'var(--card, transparent)',
+  accent: 'var(--accent, rgba(255,255,255,0.06))',
+  ok: '#22c55e',
+  warn: '#f59e0b',
+  bad: '#ef4444',
+  mono: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
+}
+
+const S = {
+  page: { padding: '20px 24px', maxWidth: '1180px', color: C.fg, fontSize: '13px' },
+  header: { display: 'flex', alignItems: 'center', gap: '10px', marginBottom: '4px' },
+  h1: { fontSize: '17px', fontWeight: 600, margin: 0 },
+  sub: { color: C.muted, fontSize: '12px', marginTop: '2px' },
+  tabs: { display: 'flex', gap: '2px', flexWrap: 'wrap', margin: '14px 0 16px' },
+  tab: (active) => ({
+    padding: '5px 11px', borderRadius: '5px', border: 'none', cursor: 'pointer',
+    fontSize: '12px', fontWeight: active ? 600 : 400,
+    background: active ? C.accent : 'transparent',
+    color: active ? C.fg : C.muted,
+  }),
+  card: {
+    border: `1px solid ${C.border}`, borderRadius: '8px',
+    padding: '14px 16px', marginBottom: '12px', background: C.card,
+  },
+  cardTitle: { fontSize: '12px', fontWeight: 600, marginBottom: '2px' },
+  cardDesc: { fontSize: '11px', color: C.muted, marginBottom: '10px', lineHeight: 1.45 },
+  grid: (min = 150) => ({
+    display: 'grid', gap: '10px',
+    gridTemplateColumns: `repeat(auto-fit, minmax(${min}px, 1fr))`,
+  }),
+  stat: {
+    border: `1px solid ${C.border}`, borderRadius: '7px', padding: '10px 12px',
+    background: C.card,
+  },
+  statLabel: { fontSize: '10px', color: C.muted, textTransform: 'uppercase',
+    letterSpacing: '0.05em', marginBottom: '4px' },
+  statValue: { fontSize: '19px', fontWeight: 600, fontVariantNumeric: 'tabular-nums' },
+  statNote: { fontSize: '10px', color: C.muted, marginTop: '2px' },
+  table: { width: '100%', borderCollapse: 'collapse', fontSize: '12px' },
+  th: {
+    textAlign: 'left', fontWeight: 500, fontSize: '10px', color: C.muted,
+    textTransform: 'uppercase', letterSpacing: '0.04em',
+    padding: '6px 8px', borderBottom: `1px solid ${C.border}`, whiteSpace: 'nowrap',
+  },
+  td: {
+    padding: '6px 8px', borderBottom: `1px solid ${C.border}`,
+    fontVariantNumeric: 'tabular-nums', verticalAlign: 'top',
+  },
+  tdNum: {
+    padding: '6px 8px', borderBottom: `1px solid ${C.border}`,
+    fontVariantNumeric: 'tabular-nums', textAlign: 'right', whiteSpace: 'nowrap',
+  },
+  mono: { fontFamily: C.mono, fontSize: '11px' },
+  pill: (color) => ({
+    display: 'inline-block', padding: '1px 7px', borderRadius: '9999px',
+    fontSize: '10px', fontWeight: 500, border: `1px solid ${color}`,
+    color, whiteSpace: 'nowrap',
+  }),
+  empty: { padding: '22px 8px', textAlign: 'center', color: C.muted, fontSize: '12px' },
+  bar: { height: '5px', borderRadius: '9999px', background: C.border,
+    overflow: 'hidden', marginTop: '5px' },
+}
+
+function num(n) {
+  const v = Number(n || 0)
+  if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(2)}M`
+  if (v >= 1_000) return `${(v / 1_000).toFixed(1)}k`
+  return String(v)
+}
+
+function pct(n) {
+  if (n === null || n === undefined) return '—'
+  return `${Number(n).toFixed(1)}%`
+}
+
+function ago(iso) {
+  if (!iso) return '—'
+  const t = Date.parse(iso)
+  if (Number.isNaN(t)) return '—'
+  const s = Math.max(0, Math.round((Date.now() - t) / 1000))
+  if (s < 60) return `${s}s ago`
+  if (s < 3600) return `${Math.round(s / 60)}m ago`
+  if (s < 86400) return `${Math.round(s / 3600)}h ago`
+  return `${Math.round(s / 86400)}d ago`
+}
+
+const statusColor = (s) => (s === 'ok' ? C.ok : s === 'warn' ? C.warn : s === 'fail' ? C.bad : C.muted)
+
+// ------------------------------------------------------------------------------------- primitives
+function Card({ title, desc, right, children }) {
+  return jsxs('div', {
+    style: S.card,
+    children: [
+      (title || right) && jsxs('div', {
+        style: { display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '12px' },
+        children: [
+          jsxs('div', {
+            children: [
+              title && jsx('div', { style: S.cardTitle, children: title }),
+              desc && jsx('div', { style: S.cardDesc, children: desc }),
+            ],
+          }),
+          right || null,
+        ],
+      }),
+      children,
+    ],
+  })
+}
+
+function Stat({ label, value, note, color }) {
+  return jsxs('div', {
+    style: S.stat,
+    children: [
+      jsx('div', { style: S.statLabel, children: label }),
+      jsx('div', { style: { ...S.statValue, color: color || C.fg }, children: value }),
+      note && jsx('div', { style: S.statNote, children: note }),
+    ],
+  })
+}
+
+function Empty({ children }) {
+  return jsx('div', { style: S.empty, children })
+}
+
+function Meter({ used, cap }) {
+  const p = cap ? Math.min(100, (used / cap) * 100) : 0
+  const color = p >= 100 ? C.bad : p >= 80 ? C.warn : C.ok
+  return jsx('div', { style: S.bar, children: jsx('div', {
+    style: { width: `${p}%`, height: '100%', background: color, borderRadius: '9999px' },
+  }) })
+}
+
+// ----------------------------------------------------------------------------------------- views
+function OverviewView({ data, probe }) {
+  const o = data?.overview || {}
+  const health = data?.health || {}
+  const total = o.dispatches_total || 0
+  const byTier = o.dispatches_by_tier || {}
+  const tierOrder = ['local', 'flint', 'beam', 'deepseek', 'sol']
+
+  return jsxs('div', {
+    children: [
+      jsxs('div', {
+        style: S.grid(165),
+        children: [
+          jsx(Stat, {
+            label: 'Routed tasks', value: num(total),
+            note: `${data?.timeline?.length || 0} ledger events`,
+          }),
+          jsx(Stat, {
+            label: 'Free / local share', value: pct(o.free_share_pct),
+            note: `${num(o.free_dispatches)} free · ${num(o.paid_dispatches)} paid`,
+          }),
+          jsx(Stat, {
+            label: 'Basalt (local)', value: probe == null ? '…' : probe.online ? 'online' : 'offline',
+            note: probe?.online ? `${probe.latency_ms}ms` : 'routing to free tiers',
+            color: probe == null ? C.muted : probe.online ? C.ok : C.warn,
+          }),
+          jsx(Stat, {
+            label: 'Invariants', value: health.checks?.length ? `${health.passed}/${health.checks.length}` : '—',
+            note: health.failed ? `${health.failed} failing` : 'all holding',
+            color: statusColor(health.status),
+          }),
+          jsx(Stat, {
+            label: 'Sessions tracked', value: num(o.conversations),
+            note: o.unlocked ? 'gates unlocked' : 'gates enforced',
+          }),
+        ],
+      }),
+
+      jsx(Card, {
+        title: 'Dispatch split',
+        desc: 'How work was distributed across the ladder. The plugin\'s purpose is that cheap tiers carry what they can — a heavy deepseek bar means work is escalating.',
+        children: total === 0
+          ? jsx(Empty, { children: 'No routed dispatches recorded yet.' })
+          : jsx('div', {
+              style: { display: 'flex', flexDirection: 'column', gap: '8px' },
+              children: tierOrder.filter((t) => byTier[t]).map((t) =>
+                jsxs('div', {
+                  children: [
+                    jsxs('div', {
+                      style: { display: 'flex', justifyContent: 'space-between', fontSize: '11px' },
+                      children: [
+                        jsx('span', { style: { ...S.mono, color: C.fg }, children: t }),
+                        jsx('span', {
+                          style: { color: C.muted, fontVariantNumeric: 'tabular-nums' },
+                          children: `${byTier[t]} · ${pct((byTier[t] / total) * 100)}`,
+                        }),
+                      ],
+                    }),
+                    jsx('div', { style: S.bar, children: jsx('div', {
+                      style: {
+                        width: `${(byTier[t] / total) * 100}%`, height: '100%',
+                        background: t === 'deepseek' || t === 'sol' ? C.warn : C.ok,
+                        borderRadius: '9999px',
+                      },
+                    }) }),
+                  ],
+                }, t)
+              ),
+            }),
+      }),
+
+      jsx(Card, {
+        title: 'Health summary',
+        desc: 'Machine-checkable invariants. A red row is a real defect, not a metric to interpret.',
+        right: jsx('span', {
+          style: S.pill(statusColor(health.status)),
+          children: health.status || 'unknown',
+        }),
+        children: !health.checks?.length
+          ? jsx(Empty, { children: 'No checks reported.' })
+          : jsx('div', {
+              style: { display: 'flex', flexDirection: 'column', gap: '5px' },
+              children: health.checks.map((c) =>
+                jsxs('div', {
+                  style: { display: 'flex', gap: '8px', alignItems: 'baseline', fontSize: '11.5px' },
+                  children: [
+                    jsx('span', { style: { color: c.ok ? C.ok : C.bad, flexShrink: 0 }, children: c.ok ? '✓' : '✕' }),
+                    jsx('span', { style: { flex: 1 }, children: c.label }),
+                    jsx('span', { style: { ...S.mono, color: C.muted, textAlign: 'right' }, children: c.detail }),
+                  ],
+                }, c.id)
+              ),
+            }),
+      }),
+    ],
+  })
+}
+
+function RoutesView({ data }) {
+  const routes = data?.routes || []
+  const [sort, setSort] = useState('dispatches')
+  const sorted = useMemo(() => {
+    const copy = [...routes]
+    copy.sort((a, b) => (Number(b[sort] || 0) - Number(a[sort] || 0)))
+    return copy
+  }, [routes, sort])
+
+  const totalDispatches = routes.reduce((n, r) => n + (r.dispatches || 0), 0)
+
+  return jsx(Card, {
+    title: 'Routes',
+    desc: `${routes.length} tier/model pair(s), ${totalDispatches} dispatch(es). Sorted by ${sort}. "Reroutes" counts Basalt-offline fallbacks; "overflows" counts quota exhaustion spilling to the paid tier.`,
+    right: jsx('div', {
+      style: { display: 'flex', gap: '4px' },
+      children: ['dispatches', 'reroutes', 'overflows', 'escalations'].map((k) =>
+        jsx('button', {
+          onClick: () => setSort(k),
+          style: S.tab(sort === k),
+          children: k,
+        }, k)
+      ),
+    }),
+    children: routes.length === 0
+      ? jsx(Empty, { children: 'No routes recorded. Dispatch a subagent, or check that the plugin is loaded.' })
+      : jsxs('table', {
+          style: S.table,
+          children: [
+            jsx('thead', { children: jsxs('tr', {
+              children: [
+                jsx('th', { style: S.th, children: 'Tier' }),
+                jsx('th', { style: S.th, children: 'Model' }),
+                jsx('th', { style: { ...S.th, textAlign: 'right' }, children: 'Dispatches' }),
+                jsx('th', { style: { ...S.th, textAlign: 'right' }, children: 'Reroutes' }),
+                jsx('th', { style: { ...S.th, textAlign: 'right' }, children: 'Overflows' }),
+                jsx('th', { style: { ...S.th, textAlign: 'right' }, children: 'Escalations' }),
+                jsx('th', { style: { ...S.th, textAlign: 'right' }, children: 'Last used' }),
+              ],
+            }) }),
+            jsx('tbody', {
+              children: sorted.map((r) =>
+                jsxs('tr', {
+                  children: [
+                    jsx('td', { style: S.td, children: jsx('span', { style: S.pill(C.muted), children: r.tier }) }),
+                    jsxs('td', { style: { ...S.td, maxWidth: '300px' }, children: [
+                      jsx('div', { style: S.mono, children: r.model }),
+                      r.top_label && jsx('div', {
+                        style: { fontSize: '10px', color: C.muted }, children: r.top_label,
+                      }),
+                    ] }),
+                    jsx('td', { style: S.tdNum, children: r.dispatches }),
+                    jsx('td', { style: { ...S.tdNum, color: r.reroutes ? C.warn : C.muted }, children: r.reroutes || '—' }),
+                    jsx('td', { style: { ...S.tdNum, color: r.overflows ? C.bad : C.muted }, children: r.overflows || '—' }),
+                    jsx('td', { style: { ...S.tdNum, color: r.escalations ? C.warn : C.muted }, children: r.escalations || '—' }),
+                    jsx('td', { style: { ...S.tdNum, color: C.muted }, children: ago(r.last_used) }),
+                  ],
+                }, `${r.tier}:${r.model}`)
+              ),
+            }),
+          ],
+        }),
+  })
+}
+
+function TimelineView({ data }) {
+  const [filter, setFilter] = useState('all')
+  const events = data?.timeline || []
+  const kinds = useMemo(() => {
+    const set = new Set(events.map((e) => e.kind).filter(Boolean))
+    return ['all', ...Array.from(set).sort()]
+  }, [events])
+
+  const shown = filter === 'all' ? events : events.filter((e) => e.kind === filter)
+
+  const kindColor = (k) =>
+    k === 'block' ? C.bad
+      : k === 'route' ? C.ok
+      : k === 'gate' ? C.warn
+      : k === 'release_committed' ? C.ok
+      : C.muted
+
+  return jsx(Card, {
+    title: 'Timeline',
+    desc: 'Every ledger event, newest first. This is the view that explains why something was blocked, rerouted or escalated — not just that it was.',
+    right: jsx('div', { style: { display: 'flex', gap: '3px', flexWrap: 'wrap', justifyContent: 'flex-end' },
+      children: kinds.map((k) => jsx('button', {
+        onClick: () => setFilter(k), style: S.tab(filter === k), children: k,
+      }, k)) }),
+    children: shown.length === 0
+      ? jsx(Empty, { children: 'No events in this filter.' })
+      : jsxs('table', {
+          style: S.table,
+          children: [
+            jsx('thead', { children: jsxs('tr', {
+              children: [
+                jsx('th', { style: S.th, children: 'When' }),
+                jsx('th', { style: S.th, children: 'Event' }),
+                jsx('th', { style: S.th, children: 'Reason / detail' }),
+                jsx('th', { style: S.th, children: 'Tier' }),
+              ],
+            }) }),
+            jsx('tbody', {
+              children: shown.slice(0, 300).map((e, i) =>
+                jsxs('tr', {
+                  children: [
+                    jsx('td', { style: { ...S.td, ...S.mono, color: C.muted, whiteSpace: 'nowrap' }, children: ago(e.ts) }),
+                    jsx('td', { style: S.td, children: jsx('span', { style: S.pill(kindColor(e.kind)), children: e.kind }) }),
+                    jsxs('td', { style: { ...S.td, maxWidth: '460px' }, children: [
+                      jsx('div', { children: e.reason || e.detail || e.verdict || e.gate || (e.sha ? `sha ${e.sha}` : '') || '—' }),
+                      e.command && jsx('div', { style: { ...S.mono, color: C.muted, marginTop: '2px' }, children: e.command }),
+                    ] }),
+                    jsx('td', { style: { ...S.td, ...S.mono, color: C.muted }, children: e.tier || '—' }),
+                  ],
+                }, `${e.ts}:${e.kind}:${i}`)
+              ),
+            }),
+          ],
+        }),
+  })
+}
+
+function BudgetView({ data }) {
+  const b = data?.budget || {}
+  const tiers = b.tiers || []
+  return jsxs('div', {
+    children: [
+      jsxs('div', {
+        style: S.grid(155),
+        children: [
+          jsx(Stat, { label: 'Sol today', value: num(b.sol_today), note: b.sol_budget_per_day ? `cap ${b.sol_budget_per_day}` : 'no plugin cap' }),
+          jsx(Stat, { label: 'Sol this week', value: num(b.sol_week), note: b.sol_budget_per_week ? `cap ${b.sol_budget_per_week}` : 'no plugin cap' }),
+          jsx(Stat, { label: 'Sol lifetime', value: num(b.sol_total), note: 'judge calls' }),
+          jsx(Stat, {
+            label: 'Overflow events', value: num(b.overflow_events),
+            note: b.overflow_tier ? `→ ${b.overflow_tier}` : 'refuse',
+            color: b.overflow_events ? C.warn : C.ok,
+          }),
+        ],
+      }),
+
+      jsx(Card, {
+        title: `Monthly free-tier allowances — ${b.month || ''}`,
+        desc: `Resets ${b.resets || '—'}. Reserved counts against the provider's monthly quota. Dispatched is a separate lifetime counter and is legitimately higher for dispatches that predate the cap being configured.`,
+        children: tiers.length === 0
+          ? jsx(Empty, { children: 'No free-tier caps configured — free tiers are UNMETERED.' })
+          : jsx('div', {
+              style: { display: 'flex', flexDirection: 'column', gap: '14px' },
+              children: tiers.map((t) =>
+                jsxs('div', {
+                  children: [
+                    jsxs('div', {
+                      style: { display: 'flex', justifyContent: 'space-between', alignItems: 'baseline' },
+                      children: [
+                        jsxs('div', { children: [
+                          jsx('span', { style: { ...S.mono, fontWeight: 600 }, children: t.tier }),
+                          t.exhausted && jsx('span', { style: { ...S.pill(C.bad), marginLeft: '8px' }, children: 'EXHAUSTED' }),
+                        ] }),
+                        jsxs('div', {
+                          style: { fontSize: '11px', color: C.muted, fontVariantNumeric: 'tabular-nums' },
+                          children: [
+                            `${t.reserved}/${t.cap} reserved (${pct(t.pct)}) · ${t.dispatched_lifetime} dispatched`,
+                            t.unmetered_dispatches > 0
+                              ? ` · ${t.unmetered_dispatches} before cap`
+                              : '',
+                          ],
+                        }),
+                      ],
+                    }),
+                    jsx(Meter, { used: t.reserved, cap: t.cap }),
+                  ],
+                }, t.tier)
+              ),
+            }),
+      }),
+    ],
+  })
+}
+
+function GatesView({ data }) {
+  const g = data?.gates || {}
+  const releases = g.releases || []
+  const commits = g.commits || []
+  const blocks = g.block_reasons || []
+
+  return jsxs('div', {
+    children: [
+      jsx(Card, {
+        title: 'Release verdicts',
+        desc: 'sol_check outcomes. A release binds the diff fingerprint; any further file change voids it.',
+        children: releases.length === 0
+          ? jsx(Empty, { children: 'No gate calls recorded.' })
+          : jsxs('table', { style: S.table, children: [
+              jsx('thead', { children: jsxs('tr', { children: [
+                jsx('th', { style: S.th, children: 'When' }),
+                jsx('th', { style: S.th, children: 'Gate' }),
+                jsx('th', { style: S.th, children: 'Verdict' }),
+                jsx('th', { style: S.th, children: 'Judge' }),
+                jsx('th', { style: S.th, children: 'Fingerprint' }),
+              ] }) }),
+              jsx('tbody', { children: releases.map((r, i) =>
+                jsxs('tr', { children: [
+                  jsx('td', { style: { ...S.td, ...S.mono, color: C.muted }, children: ago(r.ts) }),
+                  jsx('td', { style: S.td, children: r.gate }),
+                  jsx('td', { style: S.td, children: jsx('span', {
+                    style: S.pill(r.verdict === 'release' ? C.ok : r.verdict === 'stop' ? C.bad : C.warn),
+                    children: r.verdict,
+                  }) }),
+                  jsx('td', { style: { ...S.td, ...S.mono, color: C.muted },
+                    children: `${r.judge || '—'}${r.fallback ? ' (fallback)' : ''}` }),
+                  jsx('td', { style: { ...S.td, ...S.mono, color: C.muted }, children: r.fingerprint || '—' }),
+                ] }, i)
+              ) }),
+            ] }),
+      }),
+
+      jsx(Card, {
+        title: 'Committed releases',
+        desc: 'Commits recorded after a release verdict. The push gate authorizes exactly one of these SHAs.',
+        children: commits.length === 0
+          ? jsx(Empty, { children: 'No released commits recorded.' })
+          : jsx('div', { style: { display: 'flex', flexWrap: 'wrap', gap: '6px' },
+              children: commits.map((c, i) => jsxs('span', {
+                style: { ...S.pill(C.muted), ...S.mono, padding: '3px 9px' },
+                children: [c.sha || '?', ' · ', ago(c.ts)],
+              }, i)) }),
+      }),
+
+      jsx(Card, {
+        title: 'Blocked actions',
+        desc: 'What the gates refused, by reason. A high count on one reason usually means the workflow needs a fix, not more retries.',
+        children: blocks.length === 0
+          ? jsx(Empty, { children: 'Nothing blocked. Either the gates are quiet or the plugin is not loaded.' })
+          : jsxs('table', { style: S.table, children: [
+              jsx('thead', { children: jsxs('tr', { children: [
+                jsx('th', { style: S.th, children: 'Reason' }),
+                jsx('th', { style: { ...S.th, textAlign: 'right' }, children: 'Count' }),
+              ] }) }),
+              jsx('tbody', { children: blocks.map((b) =>
+                jsxs('tr', { children: [
+                  jsx('td', { style: { ...S.td, ...S.mono }, children: b.reason }),
+                  jsx('td', { style: S.tdNum, children: b.count }),
+                ] }, b.reason)
+              ) }),
+            ] }),
+      }),
+    ],
+  })
+}
+
+function HealthView({ data }) {
+  const h = data?.health || {}
+  return jsx(Card, {
+    title: 'Invariants',
+    desc: 'Each row is a claim that MUST hold for the plugin to be working as intended. These are checked against the real ledger and settings, not inferred.',
+    right: jsx('span', { style: S.pill(statusColor(h.status)), children: `${h.passed}/${h.checks?.length || 0} · ${h.status || '?'}` }),
+    children: !h.checks?.length
+      ? jsx(Empty, { children: 'No checks ran — the aggregate failed. See the error banner above.' })
+      : jsx('div', { style: { display: 'flex', flexDirection: 'column', gap: '2px' },
+          children: h.checks.map((c) =>
+            jsxs('div', {
+              style: {
+                display: 'flex', gap: '10px', alignItems: 'baseline',
+                padding: '9px 4px', borderBottom: `1px solid ${C.border}`,
+              },
+              children: [
+                jsx('span', { style: { color: c.ok ? C.ok : C.bad, fontFamily: C.mono }, children: c.ok ? 'PASS' : 'FAIL' }),
+                jsx('span', { style: { flex: 1 }, children: c.label }),
+                jsx('span', { style: { ...S.mono, color: c.ok ? C.muted : C.bad }, children: c.detail }),
+              ],
+            }, c.id)
+          ) }),
+  })
+}
+
+function ConfigView({ data }) {
+  const c = data?.config || {}
+  const tiers = c.tiers || []
+  const offline = c.offline_role_tiers || {}
+  const caps = c.free_tier_monthly_cap || {}
+  const write = data?.write_intent || {}
+
+  return jsxs('div', {
+    children: [
+      jsx(Card, {
+        title: 'Effective configuration',
+        desc: c.config_found
+          ? `Read from ${c.config_path}. These are the values the router is actually using.`
+          : 'config.yaml not found — showing built-in defaults.',
+        children: jsxs('div', { style: S.grid(170), children: [
+          jsx(Stat, { label: 'Main model', value: c.main_model || '—', note: c.main_provider || '' }),
+          jsx(Stat, { label: 'Backend', value: c.backend || '—', note: `default tier ${c.default_tier || '—'}` }),
+          jsx(Stat, { label: 'Max parallel', value: num(c.max_parallel_subagents), note: 'subagents' }),
+          jsx(Stat, { label: 'Local context', value: c.local_context_window ? `${num(c.local_context_window)} ctx` : '—', note: 'per lane' }),
+        ] }),
+      }),
+
+      jsx(Card, {
+        title: 'Tier ladder',
+        desc: 'Configured tiers, cheapest first. Vision capability is what the router uses to decide whether an image task can land here.',
+        children: tiers.length === 0
+          ? jsx(Empty, { children: 'No tiers array in config — the plugin defaults apply.' })
+          : jsxs('table', { style: S.table, children: [
+              jsx('thead', { children: jsxs('tr', { children: [
+                jsx('th', { style: S.th, children: 'Tier' }),
+                jsx('th', { style: S.th, children: 'Model' }),
+                jsx('th', { style: S.th, children: 'Provider' }),
+                jsx('th', { style: { ...S.th, textAlign: 'right' }, children: 'Context' }),
+                jsx('th', { style: S.th, children: 'Vision' }),
+                jsx('th', { style: { ...S.th, textAlign: 'right' }, children: 'Monthly cap' }),
+              ] }) }),
+              jsx('tbody', { children: tiers.map((t) =>
+                jsxs('tr', { children: [
+                  jsx('td', { style: S.td, children: jsx('span', { style: S.pill(C.muted), children: t.name }) }),
+                  jsx('td', { style: { ...S.td, ...S.mono }, children: t.model }),
+                  jsx('td', { style: { ...S.td, ...S.mono, color: C.muted }, children: t.provider }),
+                  jsx('td', { style: S.tdNum, children: t.context_length ? num(t.context_length) : '—' }),
+                  jsx('td', { style: S.td, children: jsx('span', {
+                    style: S.pill(t.supports_vision ? C.ok : C.muted),
+                    children: t.supports_vision ? 'image' : 'text only',
+                  }) }),
+                  jsx('td', { style: S.tdNum, children: caps[t.name] != null ? num(caps[t.name]) : '—' }),
+                ] }, t.name)
+              ) }),
+            ] }),
+      }),
+
+      jsx(Card, {
+        title: 'Basalt-offline reroutes',
+        desc: `Live state is probed separately; this is the map the router applies when Basalt does not answer.`,
+        children: Object.keys(offline).length === 0
+          ? jsx(Empty, { children: 'No offline reroute map configured.' })
+          : jsx('div', { style: S.grid(140), children: Object.entries(offline).sort().map(([role, tier]) =>
+              jsx(Stat, { label: role, value: tier, note: 'offline route' }, role)
+            ) }),
+      }),
+
+      jsx(Card, {
+        title: 'Editing',
+        desc: write.reason || 'This view is read-only.',
+        children: jsxs('div', {
+          style: { display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' },
+          children: [
+            ...(write.planned || []).map((p) =>
+              jsx('button', {
+                disabled: true,
+                style: { ...S.tab(false), opacity: 0.45, cursor: 'not-allowed', border: `1px solid ${C.border}` },
+                title: 'Not implemented — read-only build',
+                children: p,
+              }, p)
+            ),
+            jsx('span', { style: { fontSize: '11px', color: C.muted },
+              children: 'Mutations are deliberately unimplemented until there is one audited endpoint for them.' }),
+          ],
+        }),
+      }),
+    ],
+  })
+}
+
+// ------------------------------------------------------------------------------------------ shell
+export function OrchestratePage({ ctx }) {
+  const [view, setView] = useState('overview')
+  const [data, setData] = useState(null)
+  const [probe, setProbe] = useState(null)
+  const [error, setError] = useState(null)
+  const [loading, setLoading] = useState(true)
+
+  const load = useCallback(async () => {
+    try {
+      const res = await ctx.rest('/overview')
+      if (res && typeof res === 'object') {
+        setData(res)
+        setError(res.error || null)
+      }
+    } catch (err) {
+      setError(err?.message || 'backend unavailable')
+    } finally {
+      setLoading(false)
+    }
+  }, [ctx])
+
+  const loadProbe = useCallback(async () => {
+    try {
+      const res = await ctx.rest('/probe')
+      if (res && typeof res === 'object') setProbe(res)
+    } catch {
+      setProbe({ online: false, error: 'unreachable' })
+    }
+  }, [ctx])
+
+  useEffect(() => {
+    load()
+    loadProbe()
+    const id = setInterval(() => { load(); loadProbe() }, POLL_MS)
+    return () => clearInterval(id)
+  }, [load, loadProbe])
+
+  const health = data?.health || {}
+  const status = error ? 'fail' : health.status || 'idle'
+
+  return jsxs('div', {
+    style: S.page,
+    children: [
+      jsxs('div', {
+        style: { display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '16px' },
+        children: [
+          jsxs('div', {
+            children: [
+              jsxs('div', { style: S.header, children: [
+                jsx('span', {
+                  style: {
+                    width: '8px', height: '8px', borderRadius: '9999px',
+                    background: statusColor(status), flexShrink: 0,
+                  },
+                }),
+                jsx('h1', { style: S.h1, children: 'Orchestration' }),
+              ] }),
+              jsx('div', { style: S.sub, children: data?.generated_at
+                ? `Read-only · updated ${ago(data.generated_at)} · ${data.data_dir || ''}`
+                : 'Read-only · waiting for backend' }),
+            ],
+          }),
+          jsx(Button, {
+            size: 'sm', variant: 'ghost',
+            onClick: () => { setLoading(true); load(); loadProbe() },
+            style: { fontSize: '11px', height: '24px' },
+            children: loading ? 'Loading…' : 'Refresh',
+          }),
+        ],
+      }),
+
+      jsx('div', {
+        style: S.tabs,
+        children: VIEWS.map((v) =>
+          jsx('button', {
+            onClick: () => setView(v.id),
+            style: S.tab(view === v.id),
+            children: v.label,
+          }, v.id)
+        ),
+      }),
+
+      error && jsx('div', {
+        style: {
+          border: `1px solid ${C.warn}`, borderRadius: '7px', padding: '9px 12px',
+          marginBottom: '12px', fontSize: '11.5px', color: C.warn,
+        },
+        children: `Backend: ${error}`,
+      }),
+
+      view === 'overview' && jsx(OverviewView, { data, probe }),
+      view === 'routes' && jsx(RoutesView, { data }),
+      view === 'timeline' && jsx(TimelineView, { data }),
+      view === 'budget' && jsx(BudgetView, { data }),
+      view === 'gates' && jsx(GatesView, { data }),
+      view === 'health' && jsx(HealthView, { data }),
+      view === 'config' && jsx(ConfigView, { data }),
+    ],
+  })
+}
+
+export const TAB_TITLE = 'Orchestrate'
+export { TAB_ID, VIEWS }

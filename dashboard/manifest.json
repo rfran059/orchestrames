@@ -1,7 +1,12 @@
 {
   "name": "orchestrate",
-  "label": "Orchestrate Telemetry",
-  "description": "Live token spread, cache health and per-route breakdown for the orchestrate 5-tier router.",
-  "version": "3.0.0",
+  "label": "Orchestration",
+  "description": "Read-only routing, budget, gates and invariant telemetry for the orchestrate 5-tier router.",
+  "icon": "CircuitBoard",
+  "version": "3.1.0",
+  "tab": {
+    "path": "/orchestrate-dashboard",
+    "hidden": true
+  },
   "api": "plugin_api.py"
 }

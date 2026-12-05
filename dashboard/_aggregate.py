@@ -1,0 +1,528 @@
+"""Read-only aggregation for the Orchestration tab.
+
+The dashboard process is NOT guaranteed to have the plugin loaded, so this module reads the same
+files the hooks write (`plugin-data/orchestrate/*`) rather than reaching for the in-process ledger.
+Every function degrades to an empty, clearly-labelled result on a missing or malformed file — the
+tab must never render a traceback in place of a panel.
+
+Nothing here mutates state. The write seam for a future editing UI is `SETTINGS_WRITE_INTENT`
+below: every mutating control should route through a single function there, so adding write support
+is a one-function change rather than a hunt through the views.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+from collections import Counter, defaultdict
+from pathlib import Path
+from typing import Any, Iterable, Mapping
+
+#: Advertised to the frontend so it can render (disabled) edit affordances without guessing.
+SETTINGS_WRITE_INTENT = {
+    "supported": False,
+    "reason": "This build is read-only. Mutations belong behind a single audited endpoint.",
+    "planned": ["set_cap", "set_offline_role_tier", "set_lane", "unlock_gate", "reset_session"],
+}
+
+_LEDGER_TAIL = 5000
+_TELEMETRY_TAIL = 20000
+
+
+# --------------------------------------------------------------------------------------- locate
+
+def data_dir() -> Path:
+    """`plugin-data/orchestrate`, resolved from HERMES_HOME the same way the store does."""
+    override = os.environ.get("ORCHESTRATE_DATA_DIR")
+    if override:
+        return Path(override)
+    home = os.environ.get("HERMES_HOME")
+    if home:
+        return Path(home) / "plugin-data" / "orchestrate"
+    return Path.home() / ".hermes" / "plugin-data" / "orchestrate"
+
+
+def _read_json(path: Path, default: Any) -> Any:
+    try:
+        with path.open("r", encoding="utf-8") as fh:
+            return json.load(fh)
+    except (OSError, json.JSONDecodeError, ValueError):
+        return default
+
+
+def _tail_jsonl(path: Path, limit: int) -> list[dict[str, Any]]:
+    """The last ``limit`` well-formed records. Tolerates a truncated final line."""
+    if not path.exists():
+        return []
+    rows: list[dict[str, Any]] = []
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(obj, dict):
+                    rows.append(obj)
+    except OSError:
+        return []
+    return rows[-limit:] if limit and len(rows) > limit else rows
+
+
+# -------------------------------------------------------------------------------------- helpers
+
+def _month_key(ts: float | None = None) -> str:
+    return time.strftime("%Y-%m", time.gmtime(ts if ts is not None else time.time()))
+
+
+def _next_month_start(month: str | None = None) -> str:
+    key = month or _month_key()
+    try:
+        year, mon = (int(p) for p in key.split("-")[:2])
+    except (TypeError, ValueError):
+        year, mon = (int(p) for p in _month_key().split("-")[:2])
+    if mon == 12:
+        return f"{year + 1:04d}-01-01"
+    return f"{year:04d}-{mon + 1:02d}-01"
+
+
+def _to_epoch(ts: Any) -> float | None:
+    """Epoch seconds from an epoch number OR an ISO-8601 string.
+
+    The ledger contains both: older records were written with `...Z` timestamps and newer ones with
+    floats, so a single parser that assumed one form crashed the whole view on the other.
+    """
+    if ts is None:
+        return None
+    if isinstance(ts, (int, float)):
+        val = float(ts)
+        return val if val > 0 else None
+    text = str(ts).strip()
+    if not text:
+        return None
+    try:
+        return float(text)
+    except ValueError:
+        pass
+    for fmt in ("%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S"):
+        try:
+            return time.mktime(time.strptime(text, fmt))
+        except ValueError:
+            continue
+    return None
+
+
+def _fmt_iso(ts: Any) -> str | None:
+    val = _to_epoch(ts)
+    if val is None:
+        return None
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(val))
+
+
+# ------------------------------------------------------------------------------------- settings
+
+DEFAULT_LADDER = ["local", "flint", "beam", "deepseek"]
+DEFAULT_OFFLINE = {"scout": "flint", "worker": "flint", "coder": "flint", "thinker": "beam"}
+DEFAULT_CAPS = {"flint": 1000, "beam": 1000}
+
+
+def _config_path() -> Path:
+    home = os.environ.get("HERMES_HOME")
+    return (Path(home) if home else Path.home() / ".hermes") / "config.yaml"
+
+
+def read_settings() -> dict[str, Any]:
+    """Effective orchestration settings, read from config.yaml with the plugin's defaults.
+
+    Deliberately duplicate-free of the plugin: importing `orchestrate` here would fail whenever the
+    dashboard runs in a process that did not load it. The YAML is the same source the plugin reads.
+    """
+    raw: dict[str, Any] = {}
+    try:
+        import yaml  # type: ignore
+
+        with _config_path().open("r", encoding="utf-8") as fh:
+            loaded = yaml.safe_load(fh)
+        if isinstance(loaded, Mapping):
+            raw = dict(loaded)
+    except Exception:
+        raw = {}
+
+    backend: dict[str, Any] = {}
+    deleg = raw.get("delegation") if isinstance(raw.get("delegation"), Mapping) else {}
+    backends = (deleg or {}).get("backends")
+    if isinstance(backends, Mapping) and isinstance(backends.get("orchestrate"), Mapping):
+        backend = dict(backends["orchestrate"])
+
+    tiers = backend.get("tiers") if isinstance(backend.get("tiers"), list) else []
+    tier_rows = []
+    for t in tiers:
+        if not isinstance(t, Mapping):
+            continue
+        tier_rows.append({
+            "name": str(t.get("name") or ""),
+            "model": str(t.get("model") or ""),
+            "provider": str(t.get("provider") or ""),
+            "context_length": t.get("context_length"),
+            "supports_vision": bool(t.get("supports_vision", False)),
+            "description": str(t.get("description") or ""),
+        })
+
+    caps = dict(DEFAULT_CAPS)
+    if isinstance(backend.get("free_tier_monthly_cap"), Mapping):
+        for k, v in backend["free_tier_monthly_cap"].items():
+            try:
+                caps[str(k)] = max(0, int(v))
+            except (TypeError, ValueError):
+                continue
+
+    offline = dict(DEFAULT_OFFLINE)
+    if isinstance(backend.get("offline_role_tiers"), Mapping):
+        for k, v in backend["offline_role_tiers"].items():
+            offline[str(k)] = str(v)
+
+    models = raw.get("model") if isinstance(raw.get("model"), Mapping) else {}
+    return {
+        "config_path": str(_config_path()),
+        "config_found": bool(raw),
+        "main_model": str((models or {}).get("default") or ""),
+        "main_provider": str((models or {}).get("provider") or ""),
+        "backend": str(deleg.get("backend") or "") if isinstance(deleg, Mapping) else "",
+        "default_tier": str(backend.get("default_tier") or ""),
+        "max_parallel_subagents": backend.get("max_parallel_subagents"),
+        "local_context_window": backend.get("local_context_window"),
+        "sol_budget_per_day": (backend.get("sol_budget") or {}).get("per_day"),
+        "sol_budget_per_week": (backend.get("sol_budget") or {}).get("per_day"),
+        "free_tier_monthly_cap": caps,
+        "free_tier_cap_overflow": str(backend.get("free_tier_cap_overflow") or ""),
+        "offline_role_tiers": offline,
+        "escalation_ladder": (backend.get("telemetry") or {}).get("escalation_ladder")
+        or DEFAULT_LADDER,
+        "tiers": tier_rows,
+        "basalt_health_url": str(
+            backend.get("basalt_health_url") or "http://127.0.0.1:8081/v1/models"
+        ),
+    }
+
+
+# --------------------------------------------------------------------------------------- ledger
+
+def read_ledger(limit: int = _LEDGER_TAIL) -> list[dict[str, Any]]:
+    return _tail_jsonl(data_dir() / "ledger.jsonl", limit)
+
+
+def read_budget() -> dict[str, Any]:
+    raw = _read_json(data_dir() / "budget.json", {})
+    if not isinstance(raw, dict):
+        raw = {}
+    return {
+        "daily": raw.get("daily") if isinstance(raw.get("daily"), dict) else {},
+        "weekly": raw.get("weekly") if isinstance(raw.get("weekly"), dict) else {},
+        "total": int(raw.get("total") or 0),
+        "tier_requests": raw.get("tier_requests")
+        if isinstance(raw.get("tier_requests"), dict)
+        else {},
+        "tier_requests_month": raw.get("tier_requests_month")
+        if isinstance(raw.get("tier_requests_month"), dict)
+        else {},
+    }
+
+
+def read_state() -> dict[str, Any]:
+    raw = _read_json(data_dir() / "state.json", {})
+    if not isinstance(raw, dict):
+        raw = {}
+    convs = raw.get("conversations") if isinstance(raw.get("conversations"), dict) else {}
+    return {
+        "enabled": bool(raw.get("enabled", True)),
+        "unlocked": bool(raw.get("unlocked", False)),
+        "conversations": convs,
+        "aliases": raw.get("aliases") if isinstance(raw.get("aliases"), dict) else {},
+    }
+
+
+# ---------------------------------------------------------------------------------------- views
+
+def _route_rows(ledger: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """One row per (tier, model) seen in `route` events, with counts and timing."""
+    agg: dict[tuple[str, str], dict[str, Any]] = {}
+    for ev in ledger:
+        if ev.get("event") != "route":
+            continue
+        tier = str(ev.get("tier") or "?")
+        model = str(ev.get("model") or "?")
+        row = agg.setdefault(
+            (tier, model),
+            {"tier": tier, "model": model, "dispatches": 0, "reroutes": 0,
+             "vision_reroutes": 0, "overflows": 0, "escalations": 0,
+             "last_ts": None, "labels": Counter()},
+        )
+        row["dispatches"] += 1
+        if ev.get("basalt_offline_reroute"):
+            row["reroutes"] += 1
+        if ev.get("vision_rerouted"):
+            row["vision_reroutes"] += 1
+        if ev.get("cap_overflow"):
+            row["overflows"] += 1
+        if ev.get("task_escalated"):
+            row["escalations"] += 1
+        label = str(ev.get("label") or "")
+        if label:
+            row["labels"][label] += 1
+        ts = _to_epoch(ev.get("ts"))
+        if ts is not None and (row["last_ts"] is None or ts > row["last_ts"]):
+            row["last_ts"] = ts
+
+    out = []
+    for row in agg.values():
+        out.append({
+            "tier": row["tier"],
+            "model": row["model"],
+            "dispatches": row["dispatches"],
+            "reroutes": row["reroutes"],
+            "vision_reroutes": row["vision_reroutes"],
+            "overflows": row["overflows"],
+            "escalations": row["escalations"],
+            "last_used": _fmt_iso(row["last_ts"]),
+            "top_label": row["labels"].most_common(1)[0][0] if row["labels"] else "",
+        })
+    out.sort(key=lambda r: (-r["dispatches"], r["tier"]))
+    return out
+
+
+def _timeline(ledger: Iterable[Mapping[str, Any]], limit: int = 200) -> list[dict[str, Any]]:
+    rows = []
+    for ev in ledger:
+        kind = str(ev.get("event") or "")
+        rows.append({
+            "ts": _fmt_iso(ev.get("ts")),
+            "kind": kind,
+            "reason": ev.get("reason"),
+            "tier": ev.get("tier"),
+            "label": ev.get("label"),
+            "model": ev.get("model"),
+            "tool": ev.get("tool"),
+            "lane": ev.get("lane"),
+            "verdict": ev.get("verdict"),
+            "gate": ev.get("gate"),
+            "sha": (str(ev.get("sha"))[:12] if ev.get("sha") else None),
+            "detail": ev.get("detail") or ev.get("probe_error") or ev.get("fallback_reason"),
+            "command": (str(ev.get("command"))[:120] if ev.get("command") else None),
+        })
+    rows.sort(key=lambda r: r["ts"] or "", reverse=True)
+    return rows[:limit]
+
+
+def _gates(ledger: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
+    releases, pushes, blocks = [], [], Counter()
+    for ev in ledger:
+        kind = str(ev.get("event") or "")
+        if kind == "gate" and ev.get("verdict"):
+            releases.append({
+                "ts": _fmt_iso(ev.get("ts")),
+                "gate": ev.get("gate"),
+                "verdict": ev.get("verdict"),
+                "judge": ev.get("judge_tier"),
+                "fallback": bool(ev.get("fallback_used")),
+                "fingerprint": (str(ev.get("fingerprint"))[:12] if ev.get("fingerprint") else None),
+            })
+        elif kind == "release_committed":
+            pushes.append({
+                "ts": _fmt_iso(ev.get("ts")),
+                "sha": (str(ev.get("sha"))[:12] if ev.get("sha") else None),
+            })
+        elif kind == "block":
+            blocks[str(ev.get("reason") or "unknown")] += 1
+    return {
+        "releases": sorted(releases, key=lambda r: r["ts"] or "", reverse=True)[:50],
+        "commits": sorted(pushes, key=lambda r: r["ts"] or "", reverse=True)[:50],
+        "block_reasons": [{"reason": k, "count": v} for k, v in blocks.most_common()],
+        "block_total": sum(blocks.values()),
+    }
+
+
+def _budget_view(budget: Mapping[str, Any], settings: Mapping[str, Any],
+                 ledger: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
+    month = _month_key()
+    used_map = (budget.get("tier_requests_month") or {}).get(month) or {}
+    caps = settings.get("free_tier_monthly_cap") or {}
+    tiers = []
+    for tier, cap in sorted(caps.items()):
+        cap = int(cap or 0)
+        used = int(used_map.get(tier, 0) or 0)
+        dispatched = int((budget.get("tier_requests") or {}).get(tier, 0) or 0)
+        tiers.append({
+            "tier": tier,
+            "reserved": used,
+            "cap": cap,
+            "pct": round((used / cap) * 100.0, 1) if cap else 0.0,
+            "dispatched_lifetime": dispatched,
+            "exhausted": bool(cap and used >= cap),
+            # Reserved counts against the provider's quota; dispatched is a separate lifetime
+            # counter. They differ legitimately — this field makes the difference explicit rather
+            # than leaving two numbers that look contradictory.
+            "unmetered_dispatches": max(0, dispatched - used),
+        })
+
+    daily = budget.get("daily") or {}
+    weekly = budget.get("weekly") or {}
+    today = time.strftime("%Y-%m-%d", time.gmtime())
+    week = time.strftime("%Y-W%W", time.gmtime())
+    overflow_events = sum(1 for ev in ledger if ev.get("cap_overflow"))
+    return {
+        "month": month,
+        "resets": _next_month_start(month),
+        "tiers": tiers,
+        "overflow_tier": settings.get("free_tier_cap_overflow"),
+        "overflow_events": overflow_events,
+        "sol_today": int(daily.get(today, 0) or 0),
+        "sol_week": int(weekly.get(week, 0) or 0),
+        "sol_budget_per_day": settings.get("sol_budget_per_day"),
+        "sol_budget_per_week": settings.get("sol_budget_per_week"),
+        "sol_total": int(budget.get("total") or 0),
+        "dispatches_by_tier": budget.get("tier_requests") or {},
+    }
+
+
+def _health(settings: Mapping[str, Any], budget: Mapping[str, Any],
+            ledger: list[dict[str, Any]], state: Mapping[str, Any]) -> dict[str, Any]:
+    """Invariant checks. Each is a claim that MUST hold; a failure is a real defect, not a metric."""
+    ladder = [str(t).lower() for t in (settings.get("escalation_ladder") or DEFAULT_LADDER)]
+    caps = settings.get("free_tier_monthly_cap") or {}
+    checks: list[dict[str, Any]] = []
+
+    def add(check_id: str, label: str, ok: bool, detail: str) -> None:
+        checks.append({"id": check_id, "label": label, "ok": bool(ok), "detail": detail})
+
+    # 1. Every routed tier is a configured tier.
+    unknown = sorted({
+        str(ev.get("tier")) for ev in ledger
+        if ev.get("event") == "route" and str(ev.get("tier") or "").lower() not in ladder
+        and str(ev.get("tier") or "").lower() not in {"", "sol"}
+    })
+    add("tier_in_ladder", "Every routed tier is in the configured ladder",
+        not unknown, ("unexpected: " + ", ".join(unknown)) if unknown else "all dispatches on known tiers")
+
+    # 2. No image task on a text-only tier.
+    text_only = {
+        str(t.get("name")) for t in (settings.get("tiers") or [])
+        if t.get("name") and not t.get("supports_vision")
+    }
+    leaked = [
+        f"{ev.get('tier')}/{ev.get('model')}" for ev in ledger
+        if ev.get("event") == "route" and ev.get("vision_required")
+        and str(ev.get("tier")) in text_only
+    ]
+    add("vision_not_on_text_only", "No image task dispatched to a text-only tier",
+        not leaked, ("leaked: " + ", ".join(leaked[:3])) if leaked else "none observed")
+
+    # 3. Monthly reservations never exceed the cap.
+    month = _month_key()
+    used_map = (budget.get("tier_requests_month") or {}).get(month) or {}
+    over = [
+        f"{tier} {int(used_map.get(tier, 0) or 0)}/{cap}"
+        for tier, cap in caps.items() if cap and int(used_map.get(tier, 0) or 0) > int(cap)
+    ]
+    add("quota_not_overshot", "Monthly reservations stay within the cap",
+        not over, ("overshot: " + ", ".join(over)) if over else "within cap")
+
+    # 4. A commit never follows a missing/voided release.
+    #    Any `release_committed` must have a `gate`/release verdict earlier in the record.
+    release_ts = [
+        val for val in (
+            _to_epoch(ev.get("ts")) for ev in ledger
+            if ev.get("event") == "gate" and ev.get("verdict") == "release"
+        ) if val is not None
+    ]
+    orphan_commits = []
+    if release_ts:
+        first_release = min(release_ts)
+        for ev in ledger:
+            if ev.get("event") != "release_committed":
+                continue
+            ts = _to_epoch(ev.get("ts"))
+            if ts is not None and ts < first_release:
+                orphan_commits.append(str(ev.get("sha") or "")[:12])
+    add("commit_after_release", "No commit recorded before any release verdict",
+        not orphan_commits,
+        ("before first release: " + ", ".join(orphan_commits[:3])) if orphan_commits else "ordering sane")
+
+    # 5. The ledger is being written at all.
+    add("ledger_present", "Ledger has records (the plugin is loaded and routing)",
+        bool(ledger), f"{len(ledger)} event(s)" if ledger else "no ledger.jsonl records found")
+
+    # 6. Caps are configured for the free tiers — an absent cap means UNMETERED.
+    free_tiers = [t for t in ladder if t in {"flint", "beam"}]
+    unmetered = [t for t in free_tiers if not caps.get(t)]
+    add("free_tiers_metered", "Free tiers have a monthly cap configured",
+        not unmetered,
+        ("unmetered: " + ", ".join(unmetered)) if unmetered else "all free tiers capped")
+
+    # 7. No conversation is stuck in the high lane without a lane reason.
+    stuck = [
+        cid for cid, c in (state.get("conversations") or {}).items()
+        if isinstance(c, Mapping) and c.get("lane") == "high" and not c.get("lane_reason")
+    ]
+    add("lane_reason_recorded", "High-lane conversations record why they were raised",
+        not stuck, ("missing reason: " + ", ".join(stuck[:3])) if stuck else "all recorded")
+
+    failed = [c for c in checks if not c["ok"]]
+    return {
+        "checks": checks,
+        "passed": len(checks) - len(failed),
+        "failed": len(failed),
+        "ok": not failed,
+        "status": "ok" if not failed else ("warn" if len(failed) <= 2 else "fail"),
+    }
+
+
+def overview() -> dict[str, Any]:
+    """Everything the tab needs, in one payload. Each panel degrades independently."""
+    settings = read_settings()
+    budget = read_budget()
+    state = read_state()
+    ledger = read_ledger()
+
+    routes = _route_rows(ledger)
+    total_dispatches = sum(r["dispatches"] for r in routes)
+    tier_totals = Counter()
+    for r in routes:
+        tier_totals[r["tier"]] += r["dispatches"]
+
+    free_dispatches = sum(tier_totals.get(t, 0) for t in ("local", "flint", "beam"))
+    paid_dispatches = tier_totals.get("deepseek", 0) + tier_totals.get("sol", 0)
+
+    basalt = {
+        "url": settings.get("basalt_health_url"),
+        "online": None,  # set by the /probe route; this payload never makes a network call
+        "note": "live state comes from /api/plugins/orchestrate/probe",
+    }
+
+    return {
+        "generated_at": _fmt_iso(time.time()),
+        "data_dir": str(data_dir()),
+        "write_intent": SETTINGS_WRITE_INTENT,
+        "overview": {
+            "enabled": state.get("enabled"),
+            "unlocked": state.get("unlocked"),
+            "conversations": len(state.get("conversations") or {}),
+            "ledger_events": len(ledger),
+            "dispatches_total": total_dispatches,
+            "dispatches_by_tier": dict(tier_totals),
+            "free_dispatches": free_dispatches,
+            "paid_dispatches": paid_dispatches,
+            "free_share_pct": round((free_dispatches / total_dispatches) * 100.0, 1)
+            if total_dispatches else None,
+            "basalt": basalt,
+        },
+        "routes": routes,
+        "timeline": _timeline(ledger),
+        "budget": _budget_view(budget, settings, ledger),
+        "gates": _gates(ledger),
+        "health": _health(settings, budget, ledger, state),
+        "config": settings,
+    }

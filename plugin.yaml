@@ -1,5 +1,5 @@
 name: orchestrate
-version: "3.0.0"
+version: "3.1.0"
 description: >-
   5-tier Hermes Agent routing, gating & observability plugin: DeepSeek V4.1 Flash orchestrator/specialist/reviewer,
   live-probed 8-lane local Basalt with automatic offline rerouting to free Flint 1.1 (262k) and Beam 1.0 Contributor (1M),

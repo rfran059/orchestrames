@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import http.server
 import json
+import os
 import shutil
 import socketserver
 import subprocess
@@ -60,6 +61,171 @@ from orchestrate.health import BasaltHealthMonitor  # noqa: E402
 from orchestrate.runtime import OrchestrateRuntime  # noqa: E402
 from orchestrate.settings import load_settings  # noqa: E402
 from orchestrate.store import OrchestrateStore  # noqa: E402
+
+
+class TestDashboardAggregate(unittest.TestCase):
+    """The Orchestration tab's backend. File-backed, so it works without the plugin loaded."""
+
+    def setUp(self) -> None:
+        import json
+        import tempfile
+
+        self.tmp = Path(tempfile.mkdtemp())
+        (self.tmp / "plugin-data" / "orchestrate").mkdir(parents=True)
+        self.data = self.tmp / "plugin-data" / "orchestrate"
+        self._old_home = os.environ.get("HERMES_HOME")
+        self._old_override = os.environ.get("ORCHESTRATE_DATA_DIR")
+        os.environ["HERMES_HOME"] = str(self.tmp)
+        os.environ["ORCHESTRATE_DATA_DIR"] = str(self.data)
+
+        # A realistic ledger: mixed epoch/ISO timestamps, a route, a gate, a block, a reroute.
+        rows = [
+            {"event": "route", "ts": 1796380932.1, "tier": "flint", "model": "recursive/flint-v1.1:free",
+             "label": "flint:scout", "basalt_offline_reroute": True},
+            {"event": "route", "ts": "2026-12-04T10:52:14Z", "tier": "local",
+             "model": "swift15-iq3_xxs-np8-65k", "label": "local:scout"},
+            {"event": "gate", "ts": 1796381000.0, "gate": "release", "verdict": "release",
+             "judge_tier": "sol", "fingerprint": "abcdef1234567890"},
+            {"event": "block", "ts": 1796381100.0, "reason": "release_gate_missing", "tool": "terminal"},
+            {"event": "block", "ts": 1796381200.0, "reason": "release_gate_missing", "tool": "terminal"},
+            {"event": "release_committed", "ts": 1796381300.0, "sha": "deadbeefcafe1234"},
+            {"event": "route", "ts": 1796381400.0, "tier": "beam",
+             "model": "reflection/beam-contributor:free", "cap_overflow": True},
+        ]
+        with (self.data / "ledger.jsonl").open("w", encoding="utf-8") as fh:
+            for r in rows:
+                fh.write(json.dumps(r) + "\n")
+        (self.data / "budget.json").write_text(json.dumps({
+            "daily": {}, "weekly": {}, "total": 3,
+            "tier_requests": {"flint": 5, "beam": 1},
+            "tier_requests_month": {"2026-12": {"flint": 2}},
+        }), encoding="utf-8")
+        (self.data / "state.json").write_text(json.dumps({
+            "enabled": True, "unlocked": False,
+            "conversations": {"c1": {"lane": "high", "lane_reason": "keyword"}},
+        }), encoding="utf-8")
+
+    def tearDown(self) -> None:
+        import shutil
+
+        for key, old in (("HERMES_HOME", self._old_home),
+                         ("ORCHESTRATE_DATA_DIR", self._old_override)):
+            if old is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = old
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _agg(self):
+        import importlib.util as ilu
+
+        path = PLUGIN_ROOT / "dashboard" / "_aggregate.py"
+        spec = ilu.spec_from_file_location("orch_agg_test", path)
+        mod = ilu.module_from_spec(spec)
+        spec.loader.exec_module(mod)  # type: ignore[union-attr]
+        return mod
+
+    def test_overview_parses_mixed_timestamp_formats(self) -> None:
+        """The ledger historically mixed epoch floats and ISO strings; both must parse."""
+        agg = self._agg()
+        data = agg.overview()
+        self.assertNotIn("error", data)
+        # 3 route events (flint, local, beam)
+        self.assertEqual(data["overview"]["dispatches_total"], 3)
+        self.assertIsNotNone(data["overview"]["free_share_pct"])
+
+    def test_routes_aggregate_reroutes_and_overflows(self) -> None:
+        agg = self._agg()
+        routes = {(r["tier"], r["model"]): r for r in agg.overview()["routes"]}
+        flint = routes[("flint", "recursive/flint-v1.1:free")]
+        self.assertEqual(flint["reroutes"], 1, "basalt_offline_reroute must be counted")
+        beam = routes[("beam", "reflection/beam-contributor:free")]
+        self.assertEqual(beam["overflows"], 1, "cap_overflow must be counted")
+
+    def test_budget_reconciles_reserved_vs_dispatched(self) -> None:
+        """flint dispatched=5 but reserved=2 — the gap must be reported, not hidden.
+
+        This is the confusion that produced 'why does it say 2 dispatched but 1/1000 used'.
+        """
+        agg = self._agg()
+        tiers = {t["tier"]: t for t in agg.overview()["budget"]["tiers"]}
+        self.assertEqual(tiers["flint"]["reserved"], 2)
+        self.assertEqual(tiers["flint"]["dispatched_lifetime"], 5)
+        self.assertEqual(tiers["flint"]["unmetered_dispatches"], 3)
+
+    def test_gates_and_block_counts(self) -> None:
+        agg = self._agg()
+        gates = agg.overview()["gates"]
+        self.assertEqual(len(gates["releases"]), 1)
+        self.assertEqual(len(gates["commits"]), 1)
+        self.assertEqual(gates["block_total"], 2)
+        self.assertEqual(gates["block_reasons"][0]["reason"], "release_gate_missing")
+
+    def test_health_reports_each_invariant(self) -> None:
+        agg = self._agg()
+        health = agg.overview()["health"]
+        ids = {c["id"] for c in health["checks"]}
+        self.assertIn("vision_not_on_text_only", ids)
+        self.assertIn("quota_not_overshot", ids)
+        self.assertIn("ledger_present", ids)
+        self.assertTrue(health["ok"], [c for c in health["checks"] if not c["ok"]])
+
+    def test_health_catches_an_image_on_a_text_only_tier(self) -> None:
+        """The check must actually fail when the invariant is violated."""
+        import json
+
+        with (self.data / "ledger.jsonl").open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({
+                "event": "route", "ts": 1796381500.0, "tier": "flint",
+                "model": "recursive/flint-v1.1:free", "vision_required": True,
+            }) + "\n")
+        agg = self._agg()
+        # flint is text-only only if config lists it that way; without config the tier list is
+        # empty, so the check cannot fire. Seed a config.yaml that declares flint text-only.
+        cfg = self.tmp / "config.yaml"
+        cfg.write_text(
+            "delegation:\n  backend: orchestrate\n  backends:\n    orchestrate:\n"
+            "      tiers:\n        - name: flint\n          model: recursive/flint-v1.1:free\n"
+            "          supports_vision: false\n",
+            encoding="utf-8",
+        )
+        health = agg.overview()["health"]
+        failed = {c["id"] for c in health["checks"] if not c["ok"]}
+        self.assertIn("vision_not_on_text_only", failed)
+
+    def test_missing_data_dir_degrades_without_raising(self) -> None:
+        """A cold start with no plugin-data must render empty panels, not a traceback."""
+        import shutil
+
+        shutil.rmtree(self.data)
+        agg = self._agg()
+        data = agg.overview()
+        self.assertEqual(data["overview"]["dispatches_total"], 0)
+        self.assertEqual(data["routes"], [])
+        ledger_check = next(c for c in data["health"]["checks"] if c["id"] == "ledger_present")
+        self.assertFalse(ledger_check["ok"], "ledger_present must fail when empty")
+
+    def test_api_routes_are_registered_and_read_only(self) -> None:
+        """The tab needs /overview and friends; nothing here may mutate state."""
+        import importlib.util as ilu
+
+        import sys as _sys
+
+        spec = ilu.spec_from_file_location(
+            "orch_api_test", PLUGIN_ROOT / "dashboard" / "plugin_api.py"
+        )
+        mod = ilu.module_from_spec(spec)
+        try:
+            spec.loader.exec_module(mod)  # type: ignore[union-attr]
+        except Exception as exc:  # fastapi may be absent in CI
+            self.skipTest(f"fastapi unavailable: {exc}")
+        paths = {r.path for r in mod.router.routes}
+        for expected in ("/overview", "/timeline", "/health", "/probe"):
+            self.assertIn(expected, paths)
+        payload = mod.overview()
+        self.assertIn("health", payload)
+        self.assertFalse(payload["write_intent"]["supported"],
+                         "this build advertises read-only; write_intent must agree")
 
 
 class FakeState:

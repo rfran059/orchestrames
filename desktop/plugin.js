@@ -5,12 +5,19 @@ import {
   Popover,
   PopoverContent,
   PopoverTrigger,
+  PALETTE_AREA,
+  ROUTES_AREA,
   Separator,
+  SIDEBAR_NAV_AREA,
   STATUSBAR_AREAS,
 } from '@hermes/plugin-sdk'
 
+import { OrchestratePage } from './orchestrate_tab.js'
+
 // Must match plugin.yaml `name` and TelemetryConfig.plugin_id.
 const PLUGIN_ID = 'orchestrate'
+// Route the tab is mounted at. The dashboard backend serves this path (manifest.json `tab.path`).
+const TAB_ROUTE = '/orchestrate-dashboard'
 // Every plugin event on the gateway stream is namespaced `plugin.<id>.<event>`
 // (hermes_cli/plugin_events.py:PLUGIN_EVENT_PREFIX); host.onEvent subscribes by full wire name.
 const PLUGIN_EVENT_PREFIX = 'plugin.'
@@ -393,11 +400,41 @@ export default {
   name: 'Orchestrate Telemetry',
   defaultEnabled: true,
   register(ctx) {
-    ctx.register({
-      id: 'token-spread',
-      area: STATUSBAR_AREAS.right,
-      order: 115,
-      render: () => jsx(OrchestrateStatusChip, { ctx }),
-    })
+    ctx.registerMany([
+      // Status-bar chip: unchanged, still the at-a-glance view.
+      {
+        id: 'token-spread',
+        area: STATUSBAR_AREAS.right,
+        order: 115,
+        render: () => jsx(OrchestrateStatusChip, { ctx }),
+      },
+      // Full Orchestration tab: same plugin, same backend, seven read-only views.
+      {
+        id: 'page',
+        area: ROUTES_AREA,
+        data: { path: TAB_ROUTE },
+        render: () => jsx(OrchestratePage, { ctx }),
+      },
+      {
+        id: 'nav',
+        area: SIDEBAR_NAV_AREA,
+        order: 56,
+        data: { path: TAB_ROUTE, label: 'Orchestrate', codicon: 'circuit-board' },
+      },
+      {
+        id: 'open',
+        area: PALETTE_AREA,
+        data: {
+          id: 'orchestrate.open',
+          label: 'Orchestrate: Open routing and gates',
+          keywords: [
+            'orchestrate', 'routing', 'tiers', 'flint', 'beam', 'basalt', 'deepseek',
+            'sol', 'quota', 'budget', 'gates', 'telemetry', 'escalation', 'escalations',
+            'reroute', 'overflow', 'tokens',
+          ],
+          run: () => ctx.openTab?.(TAB_ROUTE) ?? ctx.navigate?.(TAB_ROUTE),
+        },
+      },
+    ])
   },
 }
