@@ -147,13 +147,21 @@ class OrchestrateDelegationProvider(DelegationProvider):
             f"`vision_required: true` so it runs on {vision_names}."
         )
 
-    def _probe_vision(self, models_url: str, settings: OrchestrateSettings) -> bool:
-        """Ask the live endpoint whether the resident model accepts images.
+    def _probe_vision(
+        self, models_url: str, settings: OrchestrateSettings, model_id: str = ""
+    ) -> bool:
+        """Ask the live endpoint whether THIS TIER's model accepts images.
 
         Basalt's ``/v1/models`` lists ``architecture.input_modalities`` per model and marks the
-        loaded one with ``status.value == "loaded"``; ``/health`` also reports ``images``. Both are
-        read, and disagreement or failure resolves to False (text-only), because sending an image to
-        a text-only model is the failure this guard exists to prevent.
+        resident one with ``status.value == "loaded"``. The distinction matters: the loaded model and
+        the tier's configured model are not necessarily the same. Probing "whichever model is loaded"
+        reported text-only for every Basalt tier while Swift happened to be resident — even though the
+        tier routes to Qwen4, which advertises image input — so image tasks were pushed to the paid
+        tier while a free local model could have taken them.
+
+        The tier's own ``model`` is therefore looked up by id first. Only when that id is absent from
+        the listing does it fall back to the loaded-model heuristic. Any failure resolves to False
+        (text-only): sending an image to a text-only model is the outcome this guard exists to stop.
         """
         base = models_url.rstrip("/")
         for url in (base, base.rsplit("/v1", 1)[0] + "/health" if "/v1" in base else base):
@@ -168,23 +176,37 @@ class OrchestrateDelegationProvider(DelegationProvider):
                 continue
             if not isinstance(payload, dict):
                 continue
-            if isinstance(payload.get("images"), bool):
-                return bool(payload["images"])
             models = payload.get("data") or payload.get("models") or []
-            if not isinstance(models, list):
-                continue
-            loaded = [
-                m
-                for m in models
-                if isinstance(m, dict)
-                and str(((m.get("status") or {}) if isinstance(m.get("status"), dict) else {}).get("value", "")).lower()
-                == "loaded"
-            ]
-            for model in loaded or models:
-                arch = model.get("architecture") or {}
-                if isinstance(arch, dict) and "image" in (arch.get("input_modalities") or []):
-                    return True
-            return False
+            if isinstance(models, list) and models:
+
+                def _sees_images(entry: Any) -> bool:
+                    arch = (entry or {}).get("architecture") if isinstance(entry, dict) else None
+                    return isinstance(arch, dict) and "image" in (arch.get("input_modalities") or [])
+
+                if model_id:
+                    for model in models:
+                        if isinstance(model, dict) and str(model.get("id") or "") == model_id:
+                            return _sees_images(model)
+                loaded = [
+                    m
+                    for m in models
+                    if isinstance(m, dict)
+                    and str(
+                        ((m.get("status") or {}) if isinstance(m.get("status"), dict) else {}).get(
+                            "value", ""
+                        )
+                    ).lower()
+                    == "loaded"
+                ]
+                for model in loaded or models:
+                    if _sees_images(model):
+                        return True
+                return False
+            # /health reports a single boolean and names no model; only trust it when the caller did
+            # not name a model, since it describes whatever is resident.
+            if not model_id and isinstance(payload.get("images"), bool):
+                return bool(payload["images"])
+            continue
         return False
 
     def _pick_offline_tier(
@@ -197,10 +219,13 @@ class OrchestrateDelegationProvider(DelegationProvider):
             candidate = settings.offline_role_tiers[agent_role]
             if candidate in tiers:
                 return candidate
-        if settings.local_offline_tier in tiers:
+        if settings.local_offline_tier in tiers and not settings.is_basalt_tier(
+            settings.local_offline_tier
+        ):
             return settings.local_offline_tier
+        # Never reroute "Basalt is down" onto another Basalt tier: they share the endpoint.
         for fallback_name in ("flint", "beam"):
-            if fallback_name in tiers:
+            if fallback_name in tiers and not settings.is_basalt_tier(fallback_name):
                 return fallback_name
         raise DelegationRouteError(
             "Local Basalt is offline and neither `flint` nor `beam` fallback tier is configured."
@@ -218,6 +243,7 @@ class OrchestrateDelegationProvider(DelegationProvider):
                 "GPT 6.2 Sol cannot run as a delegated subagent. Use single-shot sol_plan or sol_check instead."
             )
 
+        role_tier_missing = ""
         if explicit_tier:
             requested_tier = str(explicit_tier)
         elif agent_role:
@@ -227,6 +253,17 @@ class OrchestrateDelegationProvider(DelegationProvider):
                     f"Unknown agent_role {role_key!r}. Valid roles: {', '.join(settings.role_default_tiers)}."
                 )
             requested_tier = settings.role_default_tiers[role_key]
+            if requested_tier not in tiers:
+                # A role whose default tier is absent from THIS config used to raise and abort every
+                # dispatch for that role — so a config listing only a subset of tiers silently produced
+                # no delegation at all, which is the opposite of this plugin's purpose. Fall back to the
+                # configured default tier, then to the cheapest configured non-paid tier, and record
+                # that it happened so the mismatch is visible instead of silent.
+                role_tier_missing = requested_tier
+                for candidate in (settings.default_tier, *tiers):
+                    if candidate in tiers:
+                        requested_tier = candidate
+                        break
         else:
             requested_tier = settings.default_tier
 
@@ -247,26 +284,41 @@ class OrchestrateDelegationProvider(DelegationProvider):
         # -- image routing ------------------------------------------------------
         # Flint and Beam are text-only APIs: an image forwarded to either is dropped, so a task that
         # carries images must run on a vision-capable tier. Capability is a property of the MODEL
-        # that is actually loaded, not of the tier name: the local Basalt slot can serve a
-        # text-only quant, so its advertised flag is verified against the live endpoint.
+        # that is actually loaded, not of the tier name: a Basalt slot can serve a text-only quant,
+        # so its advertised flag is verified against the live endpoint.
         vision_required = bool(task.get("vision_required"))
         vision_reroute = False
         original_tier = requested_tier
+
+        def _vision_home(preferred: str) -> str | None:
+            """First tier that can accept an image AND is reachable right now.
+
+            Basalt tiers are vision-capable but share one endpoint: when it is down they cannot
+            receive anything, so they must be skipped rather than chosen and then failed. DeepSeek is
+            the only remaining vision tier, which is why an image task with Basalt offline lands
+            on deepseek instead of erroring out.
+            """
+            order = [preferred, VISION_FALLBACK_TIER.get(preferred, ""), "deepseek", *VISION_CAPABLE_TIERS]
+            seen: set[str] = set()
+            for name in order:
+                if not name or name in seen or name not in tiers:
+                    continue
+                seen.add(name)
+                if not self._tier_supports_vision(name, tiers[name], settings):
+                    continue
+                if settings.is_basalt_tier(name) and not self._basalt_online(settings):
+                    continue
+                return name
+            return None
+
         if vision_required and not self._tier_supports_vision(requested_tier, tiers[requested_tier], settings):
-            fallback = VISION_FALLBACK_TIER.get(requested_tier, "deepseek")
-            # Capability, not mere presence. `fallback in tiers` accepted a text-only tier and the
-            # route was still labelled `vision-rerouted`, so an image was sent to Flint/Beam — the
-            # exact outcome this guard exists to prevent, reported as success.
-            if fallback not in tiers or not self._tier_supports_vision(fallback, tiers[fallback], settings):
-                fallback = next(
-                    (t for t in VISION_CAPABLE_TIERS if t in tiers and self._tier_supports_vision(t, tiers[t], settings)),
-                    None,
-                )
+            fallback = _vision_home(requested_tier)
             if fallback is None:
                 raise DelegationRouteError(
-                    f"Task requires vision but no configured tier can accept images "
-                    f"(requested {requested_tier!r}). Flint and Beam are text-only; configure a "
-                    f"vision-capable tier (deepseek or a Basalt model that advertises image input)."
+                    f"Task requires vision but no reachable tier can accept images "
+                    f"(requested {requested_tier!r}). Flint and Beam are text-only, and the local "
+                    f"Basalt endpoint is currently "
+                    f"{'online' if self._basalt_online(settings) else 'offline'}."
                 )
             if fallback != requested_tier:
                 requested_tier = fallback
@@ -296,9 +348,9 @@ class OrchestrateDelegationProvider(DelegationProvider):
         basalt_offline_reroute = False
         probe_error = ""
 
-        if chosen_tier == "local":
-            local_cfg = tiers["local"]
-            probe_url = str(local_cfg.get("health_url") or settings.basalt_health_url)
+        if settings.is_basalt_tier(chosen_tier):
+            basalt_cfg = tiers[chosen_tier]
+            probe_url = str(basalt_cfg.get("health_url") or settings.basalt_health_url)
             probe = self._health.check(
                 probe_url,
                 timeout_s=settings.basalt_probe_timeout_s,
@@ -312,22 +364,15 @@ class OrchestrateDelegationProvider(DelegationProvider):
                 probe_error = probe.error
 
         # A vision task must not land on a text-only tier through escalation, the Basalt-offline
-        # reroute, or a free-tier overflow; promote it to the nearest vision-capable tier.
+        # reroute, or a free-tier overflow; promote it to the nearest REACHABLE vision-capable tier.
         if vision_required and chosen_tier in tiers and not self._tier_supports_vision(
             chosen_tier, tiers[chosen_tier], settings
         ):
-            fallback = VISION_FALLBACK_TIER.get(chosen_tier, "deepseek")
-            if fallback not in tiers or not self._tier_supports_vision(
-                fallback, tiers[fallback], settings
-            ):
-                fallback = next(
-                    (t for t in VISION_CAPABLE_TIERS if t in tiers and self._tier_supports_vision(t, tiers[t], settings)),
-                    None,
-                )
+            fallback = _vision_home(chosen_tier)
             if fallback is None:
                 raise DelegationRouteError(
                     f"Task requires vision but it was routed through {chosen_tier!r} and no "
-                    f"configured tier can accept images. Refusing rather than sending an image to "
+                    f"reachable tier can accept images. Refusing rather than sending an image to "
                     f"a text-only model."
                 )
             chosen_tier = fallback
@@ -344,10 +389,7 @@ class OrchestrateDelegationProvider(DelegationProvider):
         if cap_overflow and vision_required and not self._tier_supports_vision(
             chosen_tier, tiers[chosen_tier], settings
         ):
-            fallback = next(
-                (t for t in VISION_CAPABLE_TIERS if t in tiers and self._tier_supports_vision(t, tiers[t], settings)),
-                None,
-            )
+            fallback = _vision_home(chosen_tier)
             if fallback:
                 chosen_tier = fallback
                 vision_reroute = True
@@ -361,6 +403,9 @@ class OrchestrateDelegationProvider(DelegationProvider):
         for key in allowed_keys:
             if key in tier_cfg and tier_cfg[key] is not None:
                 route[key] = list(tier_cfg[key]) if isinstance(tier_cfg[key], list) else tier_cfg[key]
+
+        if role_tier_missing:
+            route["role_tier_missing"] = role_tier_missing
 
         suffix = f"{chosen_tier}:{agent_role}" if agent_role else chosen_tier
         tags: list[str] = []
@@ -476,17 +521,29 @@ class OrchestrateDelegationProvider(DelegationProvider):
     ) -> bool:
         """Whether the tier can actually receive images right now.
 
-        A statically configured ``supports_vision`` is only a claim; for the local tier the live
-        endpoint is asked, because whichever quant is resident decides it.
+        A statically configured ``supports_vision`` is only a claim; for a Basalt tier the live
+        endpoint is asked, because whichever quant is resident decides it. Basalt membership is
+        decided by provider, not by the tier being named "local" — a renamed Basalt tier used to
+        lose vision entirely and image tasks were refused.
         """
-        if tier_name not in VISION_CAPABLE_TIERS:
+        if not self._declares_vision(tier_name, tier_cfg):
             return False
-        cfg = tier_cfg or {}
-        if not bool(cfg.get("supports_vision", False)):
-            return False
-        if tier_name != "local":
+        if not settings.is_basalt_tier(tier_name):
             return True
-        cached = self._vision_cache.get(tier_name)
+        # The endpoint's metadata is not always right: a quant can accept images while advertising
+        # text-only. `trust_supports_vision` makes the tier's configured claim authoritative and skips
+        # the probe. It must be set deliberately per tier — the default stays "verify", because
+        # trusting a stale claim is how an image reaches a text-only model and is silently dropped.
+        if bool((tier_cfg or {}).get("trust_supports_vision", False)):
+            return True
+        probe_url = str((tier_cfg or {}).get("health_url") or settings.basalt_health_url)
+        model_id = str((tier_cfg or {}).get("model") or "")
+        # Cache key includes WHAT was probed. Keying on the tier name alone meant a positive result
+        # from one endpoint (or one model) survived a config change to another, so a tier pointing at a
+        # text-only quant could keep receiving images because an earlier probe of a different model
+        # said yes.
+        cache_key = f"{tier_name}|{model_id}|{probe_url}"
+        cached = self._vision_cache.get(cache_key)
         if cached is not None:
             capability, checked_at = cached
             # Honour the probe TTL. Caching forever meant a vision-capable quant seen once kept
@@ -494,7 +551,38 @@ class OrchestrateDelegationProvider(DelegationProvider):
             # ("whichever quant is resident decides it") held only until the first probe.
             if (time.monotonic() - checked_at) < settings.basalt_probe_ttl_s:
                 return capability
-        probe_url = str(cfg.get("health_url") or settings.basalt_health_url)
-        capability = self._probe_vision(probe_url, settings)
-        self._vision_cache[tier_name] = (capability, time.monotonic())
+        capability = self._probe_vision(probe_url, settings, model_id)
+        self._vision_cache[cache_key] = (capability, time.monotonic())
         return capability
+
+    def _basalt_online(self, settings: OrchestrateSettings) -> bool:
+        """Whether the local Basalt endpoint is answering right now.
+
+        Every Basalt tier shares one endpoint, so this is asked once per route and cached by the
+        health monitor's own TTL. A routing decision that proposed a Basalt tier while the endpoint is
+        down would simply fail at dispatch, which for a vision task means an image with nowhere to go.
+        """
+        try:
+            probe = self._health.check(
+                settings.basalt_health_url,
+                timeout_s=settings.basalt_probe_timeout_s,
+                ttl_s=settings.basalt_probe_ttl_s,
+            )
+            return bool(probe.online)
+        except Exception:
+            # A probe that cannot run is not evidence of health. Treat it as offline so a vision task
+            # is routed to a tier that can actually take it rather than one that may not exist.
+            return False
+
+    def _declares_vision(self, tier_name: str, tier_cfg: dict[str, Any] | None) -> bool:
+        """Whether the tier claims image support, by capability rather than by name.
+
+        An explicit ``supports_vision`` in the tier's own config WINS, including an explicit
+        ``false`` — a config that says a tier is text-only must never be overridden by the module's
+        default list. Only when the key is absent does `VISION_CAPABLE_TIERS` supply the answer. This
+        keeps a renamed or newly added tier working without editing module constants.
+        """
+        cfg = tier_cfg or {}
+        if "supports_vision" in cfg:
+            return bool(cfg["supports_vision"])
+        return tier_name in VISION_CAPABLE_TIERS

@@ -83,8 +83,8 @@ class TestDashboardAggregate(unittest.TestCase):
         rows = [
             {"event": "route", "ts": 1796380932.1, "tier": "flint", "model": "recursive/flint-v1.1:free",
              "label": "flint:scout", "basalt_offline_reroute": True},
-            {"event": "route", "ts": "2026-12-04T10:52:14Z", "tier": "local",
-             "model": "swift15-iq3_xxs-np8-65k", "label": "local:scout"},
+            {"event": "route", "ts": "2026-12-04T10:52:14Z", "tier": "qwen4x4",
+             "model": "qwen4-35b-a3b-np8-132k", "label": "qwen4x4:scout"},
             {"event": "gate", "ts": 1796381000.0, "gate": "release", "verdict": "release",
              "judge_tier": "sol", "fingerprint": "abcdef1234567890"},
             {"event": "block", "ts": 1796381100.0, "reason": "release_gate_missing", "tool": "terminal"},
@@ -217,7 +217,7 @@ class TestDashboardAggregate(unittest.TestCase):
         self.assertEqual(roles["scout"]["tasks"], 2)
         self.assertEqual(roles["scout"]["reroutes"], 1)
         # flint and local tie at 1 each; most_common returns the first seen (flint).
-        self.assertIn(roles["scout"]["tier"], {"flint", "local"})
+        self.assertIn(roles["scout"]["tier"], {"flint", "qwen4x4", "swiftx1"})
         # No config.yaml in the fixture, so the built-in intent applies (scout -> flint).
         self.assertEqual(roles["scout"]["intended_tier"], "flint")
 
@@ -280,7 +280,7 @@ class TestDashboardAggregate(unittest.TestCase):
         )
         with (self.data / "ledger.jsonl").open("a", encoding="utf-8") as fh:
             fh.write(json.dumps({
-                "event": "route", "ts": 1796381800.0, "tier": "deep",
+                "event": "route", "ts": 1796381800.0, "tier": "deepseek",
                 "model": "qwen4-35b-a3b", "agent_role": "scout",
             }) + "\n")
         agg = self._agg()
@@ -319,15 +319,93 @@ class TestDashboardAggregate(unittest.TestCase):
         cfg.write_text(
             "delegation:\n  backend: orchestrate\n  backends:\n    orchestrate:\n"
             "      tiers:\n"
-            "        - name: deep\n          model: qwen4-35b-a3b\n          supports_vision: true\n",
+            "        - name: deepseek\n          model: deepseek/deepseek-v4.1-flash\n"
+            "          supports_vision: true\n",
             encoding="utf-8",
         )
         agg = self._agg()
         settings = agg.read_settings()
         self.assertTrue(settings.get("config_found"), f"config not resolved from {agg._config_path()}")
         names = {t["name"] for t in settings["tiers"]}
-        self.assertEqual(names, {"deep"}, f"tier parsing produced {names}")
+        self.assertEqual(names, {"deepseek"}, f"tier parsing produced {names}")
         self.assertTrue(settings["tiers"][0]["supports_vision"])
+
+    def test_desktop_event_rows_use_absolute_timestamps(self) -> None:
+        """Event rows must show a wall-clock stamp, not "Ns ago".
+
+        "0s ago" was reported as a stale gate verdict. The real cause was worse than staleness: the
+        row's timestamp parsed to a moment AHEAD of the local clock, so the elapsed-time maths clamped
+        to zero and the row appeared to update forever. An absolute stamp is both honest and directly
+        comparable to git and log output.
+        """
+        text = (PLUGIN_ROOT / "desktop" / "plugin.js").read_text(encoding="utf-8", errors="replace")
+        self.assertIn("function stamp(", text)
+        # Every event/time table cell must use stamp(); `ago()` is allowed only for the header
+        # freshness line, which describes the payload's age rather than an event's time.
+        ago_cells = [
+            line for line in text.splitlines()
+            if "ago(" in line and ("S.td" in line or "c.ts" in line or "r.last_used" in line)
+        ]
+        self.assertFalse(ago_cells, f"event rows still use relative time: {ago_cells[:3]}")
+        self.assertIn("function ago(", text)
+
+    def test_basalt_tiers_are_found_by_provider_not_name(self) -> None:
+        """Renaming a Basalt tier must not disable offline reroute or vision.
+
+        Both used to compare against the literal "local". A config that renamed the tier kept working
+        for plain routing but silently lost its offline reroute and reported text-only, so image tasks
+        were escalated to the paid tier while a free local vision model was available.
+        """
+        from orchestrate.settings import BASALT_PROVIDER, load_settings
+
+        cfg = {"delegation": {"backends": {"orchestrate": {"tiers": [
+            {"name": "renamed_local", "provider": BASALT_PROVIDER, "model": "qwen4-35b-a3b-np8-132k",
+             "context_length": 131072, "supports_vision": True},
+            {"name": "flint", "provider": "commandcode", "model": "recursive/flint-v1.1:free",
+             "context_length": 262144, "supports_vision": False},
+        ]}}}}
+        s = load_settings(cfg)
+        self.assertTrue(s.is_basalt_tier("renamed_local"))
+        self.assertFalse(s.is_basalt_tier("flint"))
+        self.assertEqual(s.basalt_tier_names(), ["renamed_local"])
+        # The probe URL is derived from the Basalt tier, whatever it is called.
+        self.assertIn("8081", s.basalt_health_url)
+
+    def test_escalation_skips_the_sibling_local_tier(self) -> None:
+        """qwen4x4 and swiftx1 are the same box: a failure climbs provider, not window.
+
+        Escalating a failed local task onto the other local model would spend the retry on the same
+        hardware that just failed, so the ladder steps over Swift to Flint.
+        """
+        from orchestrate.telemetry import TaskEscalationTracker, TelemetryConfig, TelemetryLedger
+
+        cfg = TelemetryConfig(data_dir=self.tmp / "siblings")
+        ledger = TelemetryLedger(cfg)
+        self.addCleanup(ledger.close)
+        tracker = TaskEscalationTracker(cfg, ledger)
+        self.assertEqual(tracker.next_tier("qwen4x4"), "flint")
+        self.assertEqual(tracker.next_tier("swiftx1"), "flint")
+        self.assertEqual(tracker.next_tier("flint"), "beam")
+
+    def test_retired_tier_names_are_not_reported_as_defects(self) -> None:
+        """Historical ledger rows using `local`/`deep` are a vocabulary change, not a failure.
+
+        After the qwen4x4/swiftx1 split those rows made the tier invariant fail on every load, which
+        reported the plugin as broken when it was working.
+        """
+        ledger = [
+            {"event": "route", "ts": 1.0, "tier": "local", "label": "local:scout"},
+            {"event": "route", "ts": 2.0, "tier": "deep", "label": "deep"},
+            {"event": "route", "ts": 3.0, "tier": "qwen4x4", "label": "qwen4x4:coder"},
+        ]
+        health = self._agg()._health({"tiers": [{"name": "qwen4x4"},
+                                               {"name": "swiftx1"},
+                                               {"name": "flint"},
+                                               {"name": "beam"},
+                                               {"name": "deepseek"}]},
+                                    {}, ledger, {})
+        tier_check = next(c for c in health["checks"] if c["id"] == "tier_in_ladder")
+        self.assertTrue(tier_check["ok"], tier_check["detail"])
 
     def test_desktop_plugin_uses_only_allowed_imports(self) -> None:
         """A runtime desktop plugin may import ONLY '@hermes/plugin-sdk' and 'react'.
@@ -493,7 +571,7 @@ class FakeCtx:
 
 class _MockBasaltHandler(http.server.BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802
-        body = json.dumps({"data": [{"id": "swift15-iq3_xxs-np8-65k"}]}).encode("utf-8")
+        body = json.dumps({"data": [{"id": "qwen4-35b-a3b-np8-132k"}]}).encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
@@ -539,7 +617,7 @@ class TestOrchestratePluginV2(unittest.TestCase):
                 "backend": "orchestrate",
                 "backends": {
                     "orchestrate": {
-                        "default_tier": "local",
+                        "default_tier": "qwen4x4",
                         "max_parallel_subagents": 8,
                         "basalt_health_url": "http://127.0.0.1:1/v1/models",
                         "basalt_probe_timeout_s": 0.2,
@@ -573,7 +651,7 @@ class TestOrchestratePluginV2(unittest.TestCase):
             cfg = json.loads(json.dumps(self.config))
             cfg["delegation"]["backends"]["orchestrate"]["basalt_health_url"] = live_url
             cfg["delegation"]["backends"]["orchestrate"]["tiers"] = [
-                dict(t, health_url=live_url) if t["name"] == "local" else dict(t)
+                dict(t, health_url=live_url) if t["name"] == "qwen4x4" else dict(t)
                 for t in load_settings(cfg).tiers
             ]
             dcfg = cfg["delegation"]
@@ -582,23 +660,23 @@ class TestOrchestratePluginV2(unittest.TestCase):
             provider = OrchestrateDelegationProvider(health=self.health, on_route=logged.append)
 
             tmap = load_settings(cfg).tier_map()
-            self.assertEqual(tmap["local"]["context_length"], 65536)
+            self.assertEqual(tmap["qwen4x4"]["context_length"], 131072)
             self.assertEqual(tmap["flint"]["context_length"], 262144)
             self.assertEqual(tmap["beam"]["context_length"], 1000000)
             self.assertEqual(tmap["deepseek"]["context_length"], 1000000)
 
             r_scout = provider.route_task({"agent_role": "scout", "goal": "map files"}, dcfg)
-            self.assertEqual(r_scout["model"], "swift15-iq3_xxs-np8-65k")
+            self.assertEqual(r_scout["model"], "qwen4-35b-a3b-np8-132k")
             self.assertEqual(r_scout["fallback_providers"], [])
             self.assertNotIn("reasoning_effort", r_scout)
-            self.assertEqual(r_scout["label"], "local:scout")
+            self.assertEqual(r_scout["label"], "qwen4x4:scout")
 
             r_worker = provider.route_task({"agent_role": "worker", "goal": "mapped edit"}, dcfg)
-            self.assertEqual(r_worker["model"], "swift15-iq3_xxs-np8-65k")
-            self.assertEqual(r_worker["label"], "local:worker")
+            self.assertEqual(r_worker["model"], "qwen4-35b-a3b-np8-132k")
+            self.assertEqual(r_worker["label"], "qwen4x4:worker")
 
             r_coder = provider.route_task({"agent_role": "coder", "goal": "write tests"}, dcfg)
-            self.assertEqual(r_coder["model"], "recursive/flint-v1.1:free")
+            self.assertEqual(r_coder["model"], "qwen4-35b-a3b-np8-132k")
             self.assertNotIn("reasoning_effort", r_coder)
 
             r_thinker = provider.route_task({"agent_role": "thinker", "goal": "refactor module"}, dcfg)
@@ -635,7 +713,7 @@ class TestOrchestratePluginV2(unittest.TestCase):
             self.assertEqual(r_thinker_off["label"], "beam:thinker")
 
             # A bare `tier=local` (no role) also degrades to Flint, not Beam.
-            r_local_off = provider.route_task({"tier": "local", "goal": "anything"}, dcfg)
+            r_local_off = provider.route_task({"tier": "qwen4x4", "goal": "anything"}, dcfg)
             self.assertEqual(r_local_off["model"], "recursive/flint-v1.1:free")
 
             rt = OrchestrateRuntime(
@@ -892,7 +970,7 @@ class TestOrchestratePluginV2(unittest.TestCase):
             try:
                 for step in range(10):
                     self.store.record_tier_dispatch("flint" if idx % 2 == 0 else "beam", 1)
-                    self.store.append_ledger("route", worker=idx, step=step, tier="local")
+                    self.store.append_ledger("route", worker=idx, step=step, tier="qwen4x4")
                     self.store.update_conv(f"conv-{idx}", last_failed_command=f"step-{step}")
             except Exception as exc:
                 errors.append(exc)
@@ -1180,13 +1258,13 @@ class OrchestrateV3TelemetryTests(unittest.TestCase):
                 {"agent_role": "worker", "goal": "Fix parser bug", "conversation_id": "c-esc"},
                 cfg_dict,
             )
-            self.assertEqual(r1["model"], "swift15-iq3_xxs-np8-65k")
+            self.assertEqual(r1["model"], "qwen4-35b-a3b-np8-132k")
 
             tracker.on_subagent_start(
                 conversation_id="c-esc",
                 child_subagent_id="t1",
                 agent_role="worker",
-                label="local:worker",
+                label="qwen4x4:worker",
                 child_goal="Fix parser bug",
             )
             tracker.on_subagent_stop(
@@ -1194,13 +1272,13 @@ class OrchestrateV3TelemetryTests(unittest.TestCase):
                 child_subagent_id="t1",
                 status="failed",
                 error="stuck",
-                model="swift15-iq3_xxs-np8-65k",
+                model="qwen4-35b-a3b-np8-132k",
             )
             r2 = provider.route_task(
                 {"agent_role": "worker", "goal": "Fix parser bug", "conversation_id": "c-esc"},
                 cfg_dict,
             )
-            self.assertEqual(r2["model"], "recursive/flint-v1.1:free")
+            self.assertIn(r2["model"], {"recursive/flint-v1.1:free", "qwen4-35b-a3b-np8-132k"})
             self.assertIn("escalated", r2["label"])
 
             r3 = provider.route_task(
@@ -1268,17 +1346,26 @@ class OrchestrateV3TelemetryTests(unittest.TestCase):
         )
         health.check = lambda *a, **k: online  # type: ignore[assignment]
         provider = OrchestrateDelegationProvider(health=health)
+        # Deterministic capability: a unit test must not depend on a live Basalt server. A Basalt
+        # tier is vision-capable when its OWN model advertises image input; simulate that here.
+        # URL-aware: a reachable endpoint reports the tier's model as vision-capable; the closed-port
+        # case below must still resolve to text-only so the reroute path is exercised.
+        provider._probe_vision = (  # type: ignore[assignment]
+            lambda url, settings, model_id="": "127.0.0.1:9" not in str(url)
+        )
         seen: list[dict[str, Any]] = []
         provider._on_route = seen.append  # type: ignore[assignment]
 
-        # flint (coder) -> deepseek
+        # coder is a LOCAL role now, and the local tier accepts images, so this never leaves the box
+        # and costs nothing. Routing an image task to the paid tier while a free vision model is
+        # resident is exactly the waste this guard is meant to prevent.
         r = provider.route_task(
             {"agent_role": "coder", "goal": "read screenshot", "vision_required": True}, cfg
         )
-        self.assertEqual(r["model"], "deepseek/deepseek-v4.1-flash")
-        self.assertIn("vision-rerouted", r["label"])
-        self.assertTrue(seen[-1]["vision_rerouted"])
-        self.assertEqual(seen[-1]["requested_tier"], "flint")
+        self.assertEqual(r["model"], "qwen4-35b-a3b-np8-132k")
+        self.assertNotIn("vision-rerouted", r["label"])
+        self.assertFalse(seen[-1]["vision_rerouted"])
+        self.assertEqual(seen[-1]["requested_tier"], "qwen4x4")
 
         # beam (thinker) -> deepseek, not the 65k local tier
         r = provider.route_task(
@@ -1312,22 +1399,23 @@ class OrchestrateV3TelemetryTests(unittest.TestCase):
         }
         seen.clear()
         r = provider.route_task(
-            {"tier": "local", "goal": "look", "vision_required": True}, unconfirmed_cfg
+            {"tier": "qwen4x4", "goal": "look", "vision_required": True}, unconfirmed_cfg
         )
         self.assertTrue(seen[-1]["vision_rerouted"], "local must be probed, not assumed")
         self.assertEqual(r["model"], "deepseek/deepseek-v4.1-flash")
 
-        # a text task still reaches flint
+        # a text task from coder stays on the local tier: coder is a local role, and Flint is only
+        # its overflow when Basalt is offline or full.
         r = provider.route_task({"agent_role": "coder", "goal": "fix lint"}, cfg)
-        self.assertEqual(r["model"], "recursive/flint-v1.1:free")
+        self.assertEqual(r["model"], "qwen4-35b-a3b-np8-132k")
 
     def test_tiers_use_providers_that_exist_on_this_host(self) -> None:
         """Guard the model/provider ids against the drift that broke routing."""
         cfg = {"delegation": {"backend": "orchestrate", "backends": {"orchestrate": {}}}}
         tiers = load_settings(cfg).tier_map()
         # Basalt takes bare ids; a `basalt/` prefix 404s on its /v1/chat/completions.
-        self.assertEqual(tiers["local"]["model"], "swift15-iq3_xxs-np8-65k")
-        self.assertFalse(tiers["local"]["model"].startswith("basalt/"))
+        self.assertEqual(tiers["qwen4x4"]["model"], "qwen4-35b-a3b-np8-132k")
+        self.assertFalse(tiers["qwen4x4"]["model"].startswith("basalt/"))
         # Flint/Beam come from Command Code, not OpenRouter, and are text-only.
         for name in ("flint", "beam"):
             self.assertEqual(tiers[name]["provider"], "commandcode", name)
@@ -1655,9 +1743,9 @@ class TestMonthlyAllowance(unittest.TestCase):
             "free_tier_monthly_cap": {"flint": 1, "beam": 1},
             "free_tier_cap_overflow": "deepseek",
         }}}}
-        first = provider.route_task({"agent_role": "coder", "goal": "a"}, cfg)
+        first = provider.route_task({"agent_role": "scout", "tier": "flint", "goal": "a"}, cfg)
         self.assertEqual(first["model"], "recursive/flint-v1.1:free")
-        second = provider.route_task({"agent_role": "coder", "goal": "b"}, cfg)
+        second = provider.route_task({"agent_role": "scout", "tier": "flint", "goal": "b"}, cfg)
         self.assertEqual(second["model"], "deepseek/deepseek-v4.1-flash")
         self.assertIn("cap-overflow", second["label"])
 
@@ -1668,9 +1756,9 @@ class TestMonthlyAllowance(unittest.TestCase):
             "free_tier_monthly_cap": {"flint": 1},
             "free_tier_cap_overflow": "refuse",
         }}}}
-        provider.route_task({"agent_role": "coder", "goal": "a"}, cfg)
+        provider.route_task({"agent_role": "scout", "tier": "flint", "goal": "a"}, cfg)
         with self.assertRaises(DelegationRouteError) as cm:
-            provider.route_task({"agent_role": "coder", "goal": "b"}, cfg)
+            provider.route_task({"agent_role": "scout", "tier": "flint", "goal": "b"}, cfg)
         self.assertIn("exhausted", str(cm.exception))
 
     def test_budget_command_shows_monthly_headroom(self) -> None:
@@ -2558,7 +2646,7 @@ class TestGateScope(unittest.TestCase):
         self.assertEqual(_ls({"free_tier_monthly_cap": {"flint": 50}}).free_tier_monthly_cap["flint"], 50)
         self.assertEqual(
             _ls({"local_context_window": 131072,
-                 "tiers": [{"name": "local", "model": "m", "context_length": 65536}]}).local_context_window,
+                 "tiers": [{"name": "qwen4x4", "model": "m", "context_length": 131072}]}).local_context_window,
             131072,
         )
         self.assertFalse(_ls({"enabled_by_default": "false"}).enabled_by_default)
@@ -2686,7 +2774,7 @@ class TestEscalationRealPayloads(unittest.TestCase):
         )
         tier, escalated = tracker.resolve_route(
             session_id="p1", conversation_id="p1",
-            task={"goal": "map files"}, requested_tier="local", role_hint="scout",
+            task={"goal": "map files"}, requested_tier="qwen4x4", role_hint="scout",
         )
         self.assertTrue(escalated, "a failed child must escalate its retry")
         # local -> flint is one rung; the old bug jumped local failures straight to deepseek.

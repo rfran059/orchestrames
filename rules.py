@@ -298,8 +298,10 @@ def build_turn_context(
 
     basalt_online = True if basalt_probe is None else basalt_probe.online
     if basalt_online:
+        slots = settings.qwen4_channels
         local_line = (
-            f"Local Basalt: ONLINE ({cap} parallel x {settings.local_context_window} ctx, free) — "
+            f"Local Basalt: ONLINE ({slots} engine slots x {settings.local_context_window} ctx, free; "
+            f"up to {cap} subagents may be assigned to it — more than {slots} simply queue behind the slots) — "
             "reserve `scout`/`worker` strictly for read-only research & explicitly mapped edits (no heavy thinking)."
         )
     else:
@@ -321,7 +323,7 @@ def build_turn_context(
         local_line,
         (
             f"Ladder (<= {cap} parallel subagents), low intelligence first: "
-            "local (scout/worker: research & mapped edits, Qwen-class, 65k) -> "
+            f"local (scout/worker: research & mapped edits, Qwen-class, {settings.local_context_window // 1024}k) -> "
             "flint (coder, and scout/worker when Basalt is down: coding/tests/lint/simple bugs, "
             "262k, free) -> "
             "beam (thinker ONLY: long-context synthesis, multi-file refactors, cross-module "

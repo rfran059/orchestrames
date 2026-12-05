@@ -508,6 +508,22 @@ function ago(iso) {
   return `${Math.round(s / 86400)}d ago`
 }
 
+// Absolute local timestamp. Preferred over `ago()` for event rows: "0s ago" is indistinguishable
+// between "just happened" and "clock skew made this future-dated", and a wall-clock reading is
+// directly comparable to logs and git output.
+function stamp(iso) {
+  if (!iso) return '—'
+  const t = Date.parse(iso)
+  if (Number.isNaN(t)) return String(iso)
+  const d = new Date(t)
+  const p = (n) => String(n).padStart(2, '0')
+  const ymd = `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`
+  const hms = `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`
+  // A timestamp ahead of local now is clock skew, not a future event. Say so instead of implying it
+  // has just happened.
+  return t > Date.now() + 60000 ? `${ymd} ${hms} (ahead of clock)` : `${ymd} ${hms}`
+}
+
 const statusColor = (s) => (s === 'ok' ? C.ok : s === 'warn' ? C.warn : s === 'fail' ? C.bad : C.muted)
 
 // ------------------------------------------------------------------------------------- primitives
@@ -637,7 +653,7 @@ function OverviewView({ data, probe }) {
   const health = data?.health || {}
   const total = o.dispatches_total || 0
   const byTier = o.dispatches_by_tier || {}
-  const tierOrder = ['local', 'flint', 'beam', 'deepseek', 'sol']
+  const tierOrder = ['qwen4x4', 'swiftx1', 'flint', 'beam', 'deepseek', 'local', 'deep', 'sol']
 
   return jsxs('div', {
     children: [
@@ -784,7 +800,7 @@ function RoutesView({ data }) {
                     jsx('td', { style: { ...S.tdNum, color: r.reroutes ? C.warn : C.muted }, children: r.reroutes || '—' }),
                     jsx('td', { style: { ...S.tdNum, color: r.overflows ? C.bad : C.muted }, children: r.overflows || '—' }),
                     jsx('td', { style: { ...S.tdNum, color: r.escalations ? C.warn : C.muted }, children: r.escalations || '—' }),
-                    jsx('td', { style: { ...S.tdNum, color: C.muted }, children: ago(r.last_used) }),
+                    jsx('td', { style: { ...S.tdNum, color: C.muted }, children: stamp(r.last_used) }),
                   ],
                 }, `${r.tier}:${r.model}`)
               ),
@@ -835,7 +851,7 @@ function TimelineView({ data }) {
               children: shown.slice(0, 300).map((e, i) =>
                 jsxs('tr', {
                   children: [
-                    jsx('td', { style: { ...S.td, ...S.mono, color: C.muted, whiteSpace: 'nowrap' }, children: ago(e.ts) }),
+                    jsx('td', { style: { ...S.td, ...S.mono, color: C.muted, whiteSpace: 'nowrap' }, children: stamp(e.ts) }),
                     jsx('td', { style: S.td, children: jsx('span', { style: S.pill(kindColor(e.kind)), children: e.kind }) }),
                     jsxs('td', { style: { ...S.td, maxWidth: '460px' }, children: [
                       jsx('div', { children: e.reason || e.detail || e.verdict || e.gate || (e.sha ? `sha ${e.sha}` : '') || '—' }),
@@ -944,7 +960,7 @@ function GatesView({ data }) {
               ] }) }),
               jsx('tbody', { children: releases.map((r, i) =>
                 jsxs('tr', { children: [
-                  jsx('td', { style: { ...S.td, ...S.mono, color: C.muted }, children: ago(r.ts) }),
+                  jsx('td', { style: { ...S.td, ...S.mono, color: C.muted }, children: stamp(r.ts) }),
                   jsx('td', { style: S.td, children: r.gate }),
                   jsx('td', { style: S.td, children: jsx('span', {
                     style: S.pill(r.verdict === 'release' ? C.ok : r.verdict === 'stop' ? C.bad : C.warn),
@@ -966,7 +982,7 @@ function GatesView({ data }) {
           : jsx('div', { style: { display: 'flex', flexWrap: 'wrap', gap: '6px' },
               children: commits.map((c, i) => jsxs('span', {
                 style: { ...S.pill(C.muted), ...S.mono, padding: '3px 9px' },
-                children: [c.sha || '?', ' · ', ago(c.ts)],
+                children: [c.sha || '?', ' · ', stamp(c.ts)],
               }, i)) }),
       }),
 

@@ -8,7 +8,7 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
-from ..settings import ROLE_DEFAULT_TIERS
+from ..settings import BASALT_SIBLING_TIERS, ROLE_DEFAULT_TIERS
 from .config import TelemetryConfig
 from .ledger import TelemetryLedger
 
@@ -37,7 +37,7 @@ class TaskEscalationTracker:
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
     @staticmethod
-    def _tier_from_label(label: str | None, fallback: str = "local") -> str:
+    def _tier_from_label(label: str | None, fallback: str = "qwen4x4") -> str:
         if not label:
             return fallback
         head = str(label).split("(", 1)[0].split(":", 1)[0].strip().lower()
@@ -70,7 +70,7 @@ class TaskEscalationTracker:
         label = str(self._pick(kwargs, "label", "route_label", "child_role", "agent_role") or role or "subagent")
         tier = str(
             self._pick(kwargs, "tier")
-            or self._tier_from_label(label, fallback="local")
+            or self._tier_from_label(label, fallback="qwen4x4")
         )
         goal = str(self._pick(kwargs, "child_goal", "goal") or "")
         if not child_id:
@@ -137,7 +137,7 @@ class TaskEscalationTracker:
                     self._pick(kwargs, "tier")
                     or self._tier_from_label(route_label, fallback="")
                     or role
-                    or "local"
+                    or "qwen4x4"
                 )
                 fp = self.fingerprint(
                     self._pick(kwargs, "child_goal", "goal"),
@@ -170,6 +170,11 @@ class TaskEscalationTracker:
         An unrecognised name (a bare role like ``scout`` that leaked in as a tier) is resolved to
         that role's default tier first. It must never fall through to the END of the ladder, which
         would silently jump a local failure straight to the most expensive tier.
+
+        SIBLING tiers are skipped. ``qwen4x4`` (128k, 4 channels) and ``swiftx1`` (256k, 1 channel)
+        are the same local box; one escalates to the other for a bigger WINDOW, never because the
+        first failed. Retrying a crashed local model on the other local model would burn a slot on the
+        same hardware that just failed, so a failure climbs to ``flint``.
         """
         ladder = self._config.escalation_ladder
         tier = str(current_tier or "").strip().lower()
@@ -184,8 +189,11 @@ class TaskEscalationTracker:
             # CHEAPEST rung — so a failing beam task was retried on the weakest model. Refuse to
             # guess: None means "cannot escalate", and the caller keeps the requested tier.
             return None
-        if idx + 1 < len(ladder):
-            return ladder[idx + 1]
+        siblings = BASALT_SIBLING_TIERS.get(tier, frozenset())
+        for nxt in ladder[idx + 1:]:
+            if nxt in siblings:
+                continue
+            return nxt
         return None
 
     def resolve_route(

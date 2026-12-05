@@ -16,16 +16,31 @@ from typing import Any
 #    (not OpenRouter) and are text-only — see `VISION_CAPABLE_TIERS`.
 DEFAULT_TIERS: list[dict[str, Any]] = [
     {
-        "name": "local",
+        "name": "qwen4x4",
         "description": (
-            "Local Basalt (8 parallel x 65k slots, free). Read-only codebase research, explicitly "
-            "mapped mechanical edits, and the ONLY local route that accepts images."
+            "Local Basalt — Qwen4-35B-A3B: 4 parallel channels x 128k ctx, vision, free. Default "
+            "home for research, mapped edits, and ordinary coding."
         ),
         "provider": "custom:basalt",
-        "model": "swift15-iq3_xxs-np8-65k",
+        "model": "qwen4-35b-a3b-np8-132k",
         "base_url": "http://127.0.0.1:8081/v1",
         "api_key": "no-key-required",
-        "context_length": 65536,
+        "context_length": 131072,
+        "health_url": "http://127.0.0.1:8081/v1/models",
+        "supports_vision": True,
+        "fallback_providers": [],
+    },
+    {
+        "name": "swiftx1",
+        "description": (
+            "Local Basalt — Swift 1.5 NVFP4: 1 channel x 256k ctx, vision, free. For a single task "
+            "that genuinely needs more than 128k in one window."
+        ),
+        "provider": "custom:basalt",
+        "model": "swift15-nvfp4-lamina",
+        "base_url": "http://127.0.0.1:8081/v1",
+        "api_key": "no-key-required",
+        "context_length": 262144,
         "health_url": "http://127.0.0.1:8081/v1/models",
         "supports_vision": True,
         "fallback_providers": [],
@@ -33,10 +48,9 @@ DEFAULT_TIERS: list[dict[str, Any]] = [
     {
         "name": "flint",
         "description": (
-            "Flint 1.1 free (262k ctx) on Command Code. The LOCAL-MODEL REPLACEMENT: takes Basalt's "
-            "work (read-only research, mapped mechanical edits) whenever Basalt is down, plus "
-            "multi-turn coding loops, test writing, lint/build fixes and straightforward bugs. "
-            "TEXT ONLY: it cannot accept images."
+            "Flint 1.1 free (262k ctx) on Command Code. The local model's OVERFLOW, not a "
+            "specialist: same intelligence class as Qwen4, taken whenever Basalt is offline or "
+            "full. TEXT ONLY: it cannot accept images."
         ),
         "provider": "commandcode",
         "model": "recursive/flint-v1.1:free",
@@ -49,8 +63,7 @@ DEFAULT_TIERS: list[dict[str, Any]] = [
         "description": (
             "Beam 1.0 Contributor free (1M ctx) on Command Code. Reserved for tasks the small models "
             "cannot hold: long-context synthesis, multi-file refactors, cross-module reasoning, and "
-            "debugging that spans modules. Routine debugging stays on Flint. Not a bigger box for "
-            "cheap work. TEXT ONLY: it cannot accept images."
+            "debugging that spans modules. Not a bigger box for cheap work. TEXT ONLY."
         ),
         "provider": "commandcode",
         "model": "reflection/beam-contributor:free",
@@ -71,48 +84,61 @@ DEFAULT_TIERS: list[dict[str, Any]] = [
     },
 ]
 
-# Tiers that accept image inputs through the API. Flint and Beam are text-only, so any task
-# carrying images must be routed to a vision-capable tier instead.
-VISION_CAPABLE_TIERS: tuple[str, ...] = ("local", "deepseek")
+# Provider prefix marking a tier as served by the local Basalt rig. Every Basalt tier shares ONE
+# endpoint and ONE availability state: when it is down, all of them are unreachable together. That
+# is why routing keys off this capability rather than a hardcoded tier name — a config rename used
+# to silently disable both the offline reroute and vision promotion.
+BASALT_PROVIDER = "custom:basalt"
 
-# Vision-capable tier each tier falls back to when a task carries images. DeepSeek is preferred
-# (1M ctx, so a Beam-sized task keeps its window); local Basalt is the free 65k alternative when
-# DeepSeek is unavailable.
+# Basalt tiers that are SIBLINGS: the same physical box, same model family, differing only in window
+# and channel count. Escalation never moves between them — a failure on one is a failure on the
+# hardware, so the retry climbs to a different provider instead of the other local model.
+BASALT_SIBLING_TIERS: dict[str, frozenset[str]] = {
+    "qwen4x4": frozenset({"swiftx1"}),
+    "swiftx1": frozenset({"qwen4x4"}),
+}
+
+# Tiers that accept image inputs. Flint and Beam are text-only APIs: an image sent to either is
+# dropped. Membership here is a CLAIM only; `delegation._tier_supports_vision` re-checks the tier's
+# own `supports_vision` flag and, for Basalt, what the endpoint reports as actually resident.
+VISION_CAPABLE_TIERS: tuple[str, ...] = ("qwen4x4", "swiftx1", "deepseek")
+
+# Vision-capable tier a text-only tier falls back to when a task carries images. DeepSeek is
+# preferred (1M ctx, so a Beam-sized task keeps its window). Basalt tiers may map to each other so a
+# 256k image task is not down-scoped to 128k when Swift is online.
 VISION_FALLBACK_TIER: dict[str, str] = {
     "flint": "deepseek",
     "beam": "deepseek",
-    "local": "deepseek",
+    "qwen4x4": "swiftx1",
+    "swiftx1": "qwen4x4",
 }
 
 # Default tier for each team role when Basalt is ONLINE.
-# Ladder, cheapest/lowest-intelligence first: local (Qwen-class) -> flint (small, 262k) -> beam
-# (larger, 1M) -> deepseek. Flint is the SAME intelligence class as the local Basalt model, so the
-# work Basalt would have taken belongs on flint whenever Basalt is unavailable. Beam is deliberately
-# kept a rung higher and given a DIFFERENT task class: long-context synthesis and multi-file
-# reasoning that the small models cannot hold, not just "the same work on a bigger box".
+# Ladder, cheapest/lowest-intelligence first: qwen4x4/swiftx1 (Qwen-class) -> flint (small, 262k)
+# -> beam (larger, 1M) -> deepseek. Flint is the SAME intelligence class as Qwen4 and carries no
+# specialty of its own: it is where local work goes when Basalt is unavailable or full. `coder` is
+# therefore a LOCAL role like scout and worker — not a Flint role.
 ROLE_DEFAULT_TIERS: dict[str, str] = {
-    "scout": "local",         # read-only codebase research & file:line mapping (flint when offline)
-    "worker": "local",        # explicitly mapped, disjoint-file mechanical edits (flint when offline)
-    "coder": "flint",         # multi-turn coding, tests, lint/build fixes, simple bugs (262k)
+    "scout": "qwen4x4",       # read-only codebase research & file:line mapping (flint when offline)
+    "worker": "qwen4x4",      # explicitly mapped, disjoint-file mechanical edits (flint when offline)
+    "coder": "qwen4x4",       # multi-turn coding, tests, lint/build fixes, simple bugs
     "thinker": "beam",        # long-context synthesis, multi-file refactors, reasoning small models cannot hold
     "specialist": "deepseek", # hardest thinking before Sol, vision, escalations (1M)
     "reviewer": "deepseek",   # independent adversarial review in fresh context (1M)
 }
 
-# Automatic reroute map used when local Basalt is OFFLINE.
-# FLINT, not Beam: scout and worker are Basalt-class work (research and mapped edits), and flint is
-# the same intelligence class with 4x the context. Sending them to Beam was one rung too high — it
-# spent the bigger model on work that never needed it and blurred the line between "cheap worker"
-# and "long-context thinker". Beam now takes only the thinker-class tasks.
-# Free-tier monthly caps. Kept as a module constant so a partial override can MERGE against the
-# defaults instead of replacing the whole map (a tier missing from the map is UNMETERED).
+# Automatic reroute map used when Basalt is OFFLINE.
+# FLINT, not Beam: every Basalt-class role (research, mapped edits, ordinary coding) is the same
+# intelligence class, and flint gives it 4x the context. Beam stays for thinker-class work.
 DEFAULT_FREE_TIER_MONTHLY_CAP: dict[str, int] = {"flint": 1000, "beam": 1000}
 
 OFFLINE_ROLE_TIERS: dict[str, str] = {
     "scout": "flint",         # 262k is ample for research; same class as the model it replaces
     "worker": "flint",        # mapped mechanical edits: never needed 1M or Beam's extra reasoning
-    "coder": "flint",
+    "coder": "flint",         # Flint is the local model's overflow, so coding follows Basalt down
     "thinker": "beam",        # stays on Beam: this is the tier that actually benefits from it
+    # specialist/reviewer deliberately absent: they are already on the paid tier and Basalt going
+    # offline does not change their target.
 }
 
 DEFAULT_EDIT_TOOLS: list[str] = [
@@ -191,9 +217,13 @@ DEFAULT_CODE_TOOLS: list[str] = ["execute_code", "python_repl", "run_code", "cod
 
 @dataclass
 class OrchestrateSettings:
-    default_tier: str = "local"
+    default_tier: str = "qwen4x4"
     max_parallel_subagents: int = 8
-    local_context_window: int = 65536
+    qwen4_channels: int = 4
+    qwen4_context: int = 131072
+    swift1_channels: int = 1
+    swift1_context: int = 262144
+    local_context_window: int = 131072
     basalt_health_url: str = "http://127.0.0.1:8081/v1/models"
     basalt_probe_timeout_s: float = 0.75
     basalt_probe_ttl_s: float = 15.0
@@ -236,6 +266,24 @@ class OrchestrateSettings:
 
     def tier_map(self) -> dict[str, dict[str, Any]]:
         return {str(t["name"]): dict(t) for t in self.tiers if isinstance(t, dict) and t.get("name")}
+
+    def basalt_tier_names(self) -> list[str]:
+        """Every configured tier served by the local Basalt endpoint.
+
+        Capability, not a hardcoded name: all Basalt tiers share one endpoint and one availability
+        state, so routing asks this instead of comparing against the string "local". Renaming a Basalt
+        tier in config used to silently disable the offline reroute and vision promotion.
+        """
+        return [
+            str(t["name"])
+            for t in self.tiers
+            if isinstance(t, dict)
+            and t.get("name")
+            and str(t.get("provider") or "") == BASALT_PROVIDER
+        ]
+
+    def is_basalt_tier(self, name: str) -> bool:
+        return name in self.basalt_tier_names()
 
 
 def _as_bool(value: Any, default: bool = False) -> bool:
@@ -286,9 +334,11 @@ def load_settings(raw_config: Any = None) -> OrchestrateSettings:
     if block.get("default_tier"):
         s.default_tier = str(block["default_tier"])
     if "max_parallel_subagents" in block:
-        s.max_parallel_subagents = max(1, min(8, int(block["max_parallel_subagents"])))
+        s.max_parallel_subagents = max(1, min(16, int(block["max_parallel_subagents"])))
     elif "local_max_parallel" in block:
-        s.max_parallel_subagents = max(1, min(8, int(block["local_max_parallel"])))
+        s.max_parallel_subagents = max(1, min(16, int(block["local_max_parallel"])))
+    if "qwen4_channels" in block:
+        s.qwen4_channels = max(1, int(block["qwen4_channels"]))
     if "local_context_window" in block:
         s.local_context_window = max(4096, int(block["local_context_window"]))
     if block.get("basalt_health_url"):
@@ -322,22 +372,23 @@ def load_settings(raw_config: Any = None) -> OrchestrateSettings:
 
     if isinstance(block.get("tiers"), list) and block["tiers"]:
         s.tiers = [dict(t) for t in block["tiers"] if isinstance(t, dict) and t.get("name")]
-        if "basalt_health_url" not in block:
-            for t in s.tiers:
-                if t.get("name") == "local":
-                    if t.get("health_url"):
-                        s.basalt_health_url = str(t["health_url"])
-                    elif t.get("base_url"):
-                        s.basalt_health_url = str(t["base_url"]).rstrip("/") + "/models"
-                    # Respect an explicit top-level `local_context_window`. This ran
-                    # unconditionally and silently overwrote it, so the documented key was dead
-                    # for any config that also listed `tiers` — and the wrong window was then
-                    # reported to the user, the dashboard, and the turn context.
-                    if t.get("context_length") and "local_context_window" not in block:
-                        s.local_context_window = int(t["context_length"])
+        # Derive the Basalt probe URL and window from whichever tiers are Basalt-served, not from a
+        # tier literally named "local". The old name check meant a renamed tier lost both.
+        basalt = [t for t in s.tiers if str(t.get("provider") or "") == BASALT_PROVIDER]
+        primary = basalt[0] if basalt else None
+        if primary and "basalt_health_url" not in block:
+            if primary.get("health_url"):
+                s.basalt_health_url = str(primary["health_url"])
+            elif primary.get("base_url"):
+                s.basalt_health_url = str(primary["base_url"]).rstrip("/") + "/models"
+        # Respect an explicit top-level `local_context_window`. This used to run unconditionally
+        # and silently overwrite it, so the documented key was dead for any config that also
+        # listed `tiers` — and the wrong window was reported to the user and the turn context.
+        if primary and primary.get("context_length") and "local_context_window" not in block:
+            s.local_context_window = int(primary["context_length"])
     elif block.get("basalt_health_url"):
         for t in s.tiers:
-            if t.get("name") == "local":
+            if str(t.get("provider") or "") == BASALT_PROVIDER:
                 t["health_url"] = s.basalt_health_url
 
     if isinstance(block.get("role_default_tiers"), dict):

@@ -58,7 +58,10 @@ class TelemetryConfig:
 
     # Ordered delegation tiers from cheapest -> strongest for task-level escalation.
     # Never includes Sol (Sol stays strictly single-shot via sol_plan / sol_check).
-    escalation_ladder: tuple[str, ...] = ("local", "flint", "beam", "deepseek")
+        # swiftx1 IS on the ladder so a task routed there can still escalate, but it is a SIBLING of
+    # qwen4x4 (same box, bigger window) and `next_tier` steps over it: a failure climbs provider,
+    # not window.
+    escalation_ladder: tuple[str, ...] = ("qwen4x4", "swiftx1", "flint", "beam", "deepseek")
 
     # Cache-aware compaction timing guard (ContextEngine).
     context_engine_name: str = "orchestrate_cache_aware"

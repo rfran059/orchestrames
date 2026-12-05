@@ -136,7 +136,19 @@ def _fmt_iso(ts: Any) -> str | None:
 
 # ------------------------------------------------------------------------------------- settings
 
-DEFAULT_LADDER = ["local", "flint", "beam", "deepseek"]
+DEFAULT_LADDER = ["qwen4x4", "swiftx1", "flint", "beam", "deepseek"]
+
+# Tier names that no longer exist, mapped to what they mean now. The ladder once had a single
+# `local` tier (the 65k Swift slot) plus a `deep` tier that was a mislabelled duplicate of the same
+# hardware. Historical ledger rows still carry those names, and showing a retired name — or worse,
+# counting it as an unknown-tier defect — misreports what happened.
+LEGACY_TIER_NAMES: dict[str, str] = {
+    "local": "qwen4x4",
+    "deep": "qwen4x4",
+}
+
+# Display order including retired names, so old rows sort sensibly next to current ones.
+LADDER_ORDER = ["qwen4x4", "swiftx1", "flint", "beam", "deepseek", "local", "deep", "sol"]
 DEFAULT_OFFLINE = {"scout": "flint", "worker": "flint", "coder": "flint", "thinker": "beam"}
 DEFAULT_CAPS = {"flint": 1000, "beam": 1000}
 
@@ -437,13 +449,22 @@ def _health(settings: Mapping[str, Any], budget: Mapping[str, Any],
 
     # 1. Every routed tier is a CONFIGURED tier. Checking against the escalation ladder was too
     #    strict: an operator may add a tier that is not on the ladder (a vision-capable local
-    #    "deep", a specialist route), and flagging those as defects produced a false failure.
+    #    tier, a specialist route), and flagging those as defects produced a false failure.
+    #
+    #    LEGACY names are mapped first. The ladder renamed `local` (the 65k Swift slot) into
+    #    `qwen4x4`, and `deep` was a mislabelled duplicate of it; those names persist in historical
+    #    ledger rows and are a vocabulary change, not an invariant failure.
     known = {str(t.get("name")).lower() for t in (settings.get("tiers") or []) if t.get("name")}
     known |= set(ladder)
     known |= {"", "sol"}
+
+    def _canonical_tier(raw: Any) -> str:
+        name = str(raw or "").lower()
+        return LEGACY_TIER_NAMES.get(name, name)
+
     unknown = sorted({
         str(ev.get("tier")) for ev in ledger
-        if ev.get("event") == "route" and str(ev.get("tier") or "").lower() not in known
+        if ev.get("event") == "route" and _canonical_tier(ev.get("tier")) not in known
     })
     add("tier_in_ladder", "Every routed tier is a configured tier",
         not unknown, ("unexpected: " + ", ".join(unknown)) if unknown else "all dispatches on known tiers")
@@ -637,7 +658,9 @@ def overview() -> dict[str, Any]:
     for r in routes:
         tier_totals[r["tier"]] += r["dispatches"]
 
-    free_dispatches = sum(tier_totals.get(t, 0) for t in ("local", "flint", "beam"))
+    free_dispatches = sum(
+        tier_totals.get(t, 0) for t in ("qwen4x4", "swiftx1", "flint", "beam", "local", "deep")
+    )
     paid_dispatches = tier_totals.get("deepseek", 0) + tier_totals.get("sol", 0)
 
     basalt = {

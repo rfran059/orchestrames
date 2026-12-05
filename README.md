@@ -14,15 +14,25 @@ local (Qwen-class, free)  ->  flint (small, 262k, free)  ->  beam (large, 1M, fr
 
 | Tier | Roles | Model | Context | What it is for |
 |---|---|---|---|---|
-| **0** Local | `scout`, `worker` | Basalt-hosted GGUF | 65k × 8 lanes | Read-only research, explicitly mapped edits |
-| **1** Free | `coder` (+ Basalt's work when Basalt is down) | `recursive/flint-v1.1:free` | 262,144 | Coding loops, tests, lint/build fixes, simple bugs |
+| **0** Local | `scout`, `worker`, `coder` | `qwen4-35b-a3b-np8-132k` (Qwen4) | 128k × 4 channels | Research, mapped edits, ordinary coding. Vision. |
+| **0b** Local | — (explicit `tier: swiftx1`) | `swift15-nvfp4-lamina` (Swift 1.5) | 256k × 1 channel | One task that genuinely needs >128k in a single window |
+| **1** Free | `scout`/`worker`/`coder` when Basalt is offline or full | `recursive/flint-v1.1:free` | 262,144 | The local model's **overflow**, not a specialty |
 | **2** Free | `thinker` | `reflection/beam-contributor:free` | 1,000,000 | **Reserved.** Long-context synthesis, multi-file refactors, cross-module reasoning |
 | **3** Paid | main session, `specialist`, `reviewer` | `deepseek/deepseek-v4.1-flash` | 1,000,000 | Hard thinking, vision, adversarial review |
 | **4** Judge | `sol_plan`, `sol_check` | `gpt-6.2-sol` | 1,050,000 | Single-shot plan and release verdicts |
 
 **The ladder runs low intelligence first.** The whole point is that cheap work stays cheap. Beam is
 not a bigger box for research — it is reserved for work the small models structurally cannot hold.
-Flint and Beam are **text-only**; any task carrying images is rerouted to a vision-capable tier.
+
+**Flint is the local model's overflow, not a specialist tier.** It is the same intelligence class as
+Qwen4 and carries the *same work* — research, mapped edits, ordinary coding — whenever Basalt is
+offline or full. `qwen4x4` and `swiftx1` are the same physical box, so escalation steps over
+`swiftx1` rather than retrying a failed local task on the other local model.
+
+Flint and Beam are **text-only**; any task carrying images is routed to a vision-capable tier
+(`qwen4x4`, `swiftx1`, or `deepseek`). Vision is read from each tier's **own** model on the live
+endpoint — not from whichever quant happens to be resident — and Basalt tiers are skipped when the
+endpoint is down, so an image task lands on `deepseek` instead of failing.
 
 ### Basalt goes offline — what happens
 

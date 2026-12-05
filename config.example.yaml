@@ -29,9 +29,9 @@ delegation:
   max_concurrent_children: 8       # Hard cap of 8 parallel subagents (matches Basalt's 8 lanes)
   backends:
     orchestrate:
-      default_tier: local
+      default_tier: qwen4x4
       max_parallel_subagents: 8
-      local_context_window: 65536
+      local_context_window: 131072
       # Live Basalt health probe (checked before local dispatch and once per turn, cached 15s)
       basalt_health_url: http://127.0.0.1:8081/v1/models
       basalt_probe_timeout_s: 0.75
@@ -66,7 +66,9 @@ delegation:
         # upstage/solar-mini4:free.
         primary_model_patterns: [gpt-6.2-sol]
         paid_model_patterns: [gpt-6.2-sol, deepseek]
-        escalation_ladder: [local, flint, beam, deepseek]
+        # swiftx1 is absent on purpose: same local box as qwen4x4 with a bigger window, so it is
+        # chosen by context need, not by failing. Escalation climbs intelligence instead.
+        escalation_ladder: [qwen4x4, flint, beam, deepseek]
         cache_ttl_seconds: 300
         soft_compact_ratio: 0.72
         hard_compact_ratio: 0.88
@@ -87,13 +89,13 @@ delegation:
       shell_tools:
         - terminal
       tiers:
-        - name: local
-          description: Local Basalt (65k x 8 lanes, free). Research, mapped edits, and image work.
+        - name: qwen4x4
+          description: Local Basalt — Qwen4-35B-A3B, 4 channels x 128k, vision, free. Default local route.
           provider: custom:basalt
-          model: swift15-iq3_xxs-np8-65k
+          model: qwen4-35b-a3b-np8-132k
           base_url: http://127.0.0.1:8081/v1
           api_key: no-key-required
-          context_length: 65536
+          context_length: 131072
           health_url: http://127.0.0.1:8081/v1/models
           supports_vision: true
           fallback_providers: []   # Never fall back to paid providers silently
