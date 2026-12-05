@@ -16,6 +16,7 @@ import json
 import os
 import time
 from collections import Counter, defaultdict
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
@@ -384,8 +385,19 @@ def _timeline(ledger: Iterable[Mapping[str, Any]], limit: int = 200) -> list[dic
 
 def _gates(ledger: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
     releases, pushes, blocks = [], [], Counter()
+    # Clock skew guard. Rows stamped in the FUTURE come from a host clock that moved backwards (or a
+    # writer that labelled local time as UTC). Rendering them is actively misleading: an elapsed-time
+    # formatter clamps to "0s ago" so they look frozen, and an absolute stamp reads as an event that
+    # has not happened yet. They cannot be trusted, so they are dropped rather than shown — a gate
+    # verdict that precedes its own commit is worse than no row at all.
+    _skew_cutoff = datetime.now(timezone.utc) + timedelta(seconds=60)
     for ev in ledger:
         kind = str(ev.get("event") or "")
+        # Drop anything stamped in the future (see _skew_cutoff). Checked for every gate/commit row,
+        # not just the ones with a verdict, so a skewed commit cannot contradict a clean verdict list.
+        _epoch = _to_epoch(ev.get("ts"))
+        if _epoch is not None and _epoch > _skew_cutoff.timestamp():
+            continue
         if kind == "gate" and ev.get("verdict"):
             releases.append({
                 "ts": _fmt_iso(ev.get("ts")),
