@@ -33,10 +33,21 @@ _TELEMETRY_TAIL = 20000
 # --------------------------------------------------------------------------------------- locate
 
 def data_dir() -> Path:
-    """`plugin-data/orchestrate`, resolved from HERMES_HOME the same way the store does."""
+    """`plugin-data/orchestrate`, resolved EXACTLY as the plugin's store resolves it.
+
+    The previous version guessed from HERMES_HOME and fell back to `~/.hermes`, which on this host
+    is a different, nearly-empty directory: the tab read 1 stale row while the live plugin had ~106
+    events. Delegating to the host's own resolver is the only way the two halves agree.
+    """
     override = os.environ.get("ORCHESTRATE_DATA_DIR")
     if override:
         return Path(override)
+    try:
+        from plugins.plugin_storage import plugin_data_dir  # type: ignore
+
+        return Path(plugin_data_dir("orchestrate"))
+    except Exception:
+        pass
     home = os.environ.get("HERMES_HOME")
     if home:
         return Path(home) / "plugin-data" / "orchestrate"
@@ -131,8 +142,43 @@ DEFAULT_CAPS = {"flint": 1000, "beam": 1000}
 
 
 def _config_path() -> Path:
+    """The active profile's config.yaml, resolved the way the agent resolves it."""
     home = os.environ.get("HERMES_HOME")
-    return (Path(home) if home else Path.home() / ".hermes") / "config.yaml"
+    if home:
+        return Path(home) / "config.yaml"
+    try:
+        from hermes_cli.config import resolve_config_path  # type: ignore
+
+        return Path(resolve_config_path())
+    except Exception:
+        return Path.home() / ".hermes" / "config.yaml"
+
+
+def _load_raw_config() -> dict[str, Any]:
+    """config.yaml as the agent sees it — the same call the plugin itself makes.
+
+    `hermes_cli.config.load_config_readonly` is what `__init__._read_ctx_config` uses, so the
+    dashboard and the router read one source. Guessing `HERMES_HOME`/`~/.hermes` gave an empty
+    config (that directory holds no config.yaml), which made every configured tier look unknown.
+    """
+    try:
+        from hermes_cli.config import load_config_readonly  # type: ignore
+
+        loaded = load_config_readonly()
+        if isinstance(loaded, Mapping):
+            return dict(loaded)
+    except Exception:
+        pass
+    try:
+        import yaml  # type: ignore
+
+        with _config_path().open("r", encoding="utf-8") as fh:
+            loaded = yaml.safe_load(fh)
+        if isinstance(loaded, Mapping):
+            return dict(loaded)
+    except Exception:
+        pass
+    return {}
 
 
 def read_settings() -> dict[str, Any]:
@@ -141,16 +187,7 @@ def read_settings() -> dict[str, Any]:
     Deliberately duplicate-free of the plugin: importing `orchestrate` here would fail whenever the
     dashboard runs in a process that did not load it. The YAML is the same source the plugin reads.
     """
-    raw: dict[str, Any] = {}
-    try:
-        import yaml  # type: ignore
-
-        with _config_path().open("r", encoding="utf-8") as fh:
-            loaded = yaml.safe_load(fh)
-        if isinstance(loaded, Mapping):
-            raw = dict(loaded)
-    except Exception:
-        raw = {}
+    raw: dict[str, Any] = _load_raw_config()
 
     backend: dict[str, Any] = {}
     deleg = raw.get("delegation") if isinstance(raw.get("delegation"), Mapping) else {}

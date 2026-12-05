@@ -287,6 +287,48 @@ class TestDashboardAggregate(unittest.TestCase):
         check = next(c for c in agg.overview()["health"]["checks"] if c["id"] == "tier_in_ladder")
         self.assertTrue(check["ok"], check["detail"])
 
+    def test_data_dir_matches_the_plugin_store_resolution(self) -> None:
+        """The tab must read the SAME directory the plugin writes.
+
+        It used to guess from HERMES_HOME and fall back to `~/.hermes`, which on this host is a
+        different, nearly-empty directory. The tab showed 0 dispatches while the live ledger held
+        109 events — a silent read of the wrong path, which no test caught because both paths
+        "worked".
+        """
+        os.environ.pop("ORCHESTRATE_DATA_DIR", None)
+        agg = self._agg()
+        resolved = agg.data_dir()
+
+        sys.path.insert(0, str(PLUGIN_ROOT))
+        from orchestrate.store import resolve_data_dir as plugin_resolve
+
+        self.assertEqual(
+            Path(resolved).resolve(), Path(plugin_resolve("orchestrate")).resolve(),
+            "the dashboard and the plugin must agree on plugin-data/orchestrate",
+        )
+
+    def test_settings_come_from_the_same_config_the_plugin_reads(self) -> None:
+        """Configured tiers must be visible, or every real tier looks 'unexpected'.
+
+        With config resolution broken, `tiers` was empty and the `tier_in_ladder` check flagged the
+        agent's real `deep` tier as an unknown defect. This asserts the settings loader really
+        parses a tiers array — the fixture's config declares one tier, so a non-empty result with
+        that tier proves the path works.
+        """
+        cfg = self.tmp / "config.yaml"
+        cfg.write_text(
+            "delegation:\n  backend: orchestrate\n  backends:\n    orchestrate:\n"
+            "      tiers:\n"
+            "        - name: deep\n          model: qwen4-35b-a3b\n          supports_vision: true\n",
+            encoding="utf-8",
+        )
+        agg = self._agg()
+        settings = agg.read_settings()
+        self.assertTrue(settings.get("config_found"), f"config not resolved from {agg._config_path()}")
+        names = {t["name"] for t in settings["tiers"]}
+        self.assertEqual(names, {"deep"}, f"tier parsing produced {names}")
+        self.assertTrue(settings["tiers"][0]["supports_vision"])
+
     def test_desktop_plugin_uses_only_allowed_imports(self) -> None:
         """A runtime desktop plugin may import ONLY '@hermes/plugin-sdk' and 'react'.
 

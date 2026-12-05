@@ -448,17 +448,18 @@ const S = {
   cardTitle: { fontSize: '12px', fontWeight: 600, marginBottom: '2px' },
   cardDesc: { fontSize: '11px', color: C.muted, marginBottom: '10px', lineHeight: 1.45 },
   grid: (min = 150) => ({
-    display: 'grid', gap: '10px',
+    display: 'grid', gap: '12px',
     gridTemplateColumns: `repeat(auto-fit, minmax(${min}px, 1fr))`,
   }),
   stat: {
-    border: `1px solid ${C.border}`, borderRadius: '7px', padding: '10px 12px',
-    background: C.card,
+    border: `1px solid ${C.border}`, borderRadius: '7px', padding: '12px 14px',
+    background: C.card, display: 'flex', flexDirection: 'column', gap: '3px',
   },
   statLabel: { fontSize: '10px', color: C.muted, textTransform: 'uppercase',
-    letterSpacing: '0.05em', marginBottom: '4px' },
-  statValue: { fontSize: '19px', fontWeight: 600, fontVariantNumeric: 'tabular-nums' },
-  statNote: { fontSize: '10px', color: C.muted, marginTop: '2px' },
+    letterSpacing: '0.05em' },
+  statValue: { fontSize: '19px', fontWeight: 600, fontVariantNumeric: 'tabular-nums',
+    lineHeight: 1.2 },
+  statNote: { fontSize: '10px', color: C.muted, lineHeight: 1.35 },
   table: { width: '100%', borderCollapse: 'collapse', fontSize: '12px' },
   th: {
     textAlign: 'left', fontWeight: 500, fontSize: '10px', color: C.muted,
@@ -611,7 +612,7 @@ function RoleStrip({ roles }) {
                 jsx('span', { style: { fontSize: '11px', color: C.muted }, children: `→ ${r.intended_tier}` }),
             ] }),
             jsxs('div', { style: { ...S.statNote, color: tone(r.matches_intended) }, children: [
-              `${r.tasks} task${r.tasks === 1 ? '' : 's'}`,
+              `${r.tasks} ${r.tasks === 1 ? "task" : "tasks"}`,
               r.reroutes ? ` · ${r.reroutes} rerouted` : '',
               r.escalations ? ` · ${r.escalations} escalated` : '',
             ] }),
@@ -641,7 +642,7 @@ function OverviewView({ data, probe }) {
   return jsxs('div', {
     children: [
       jsxs('div', {
-        style: S.grid(165),
+        style: S.grid(172),
         children: [
           jsx(Stat, {
             label: 'Routed tasks', value: num(total),
@@ -741,7 +742,7 @@ function RoutesView({ data }) {
 
   return jsx(Card, {
     title: 'Routes',
-    desc: `${routes.length} tier/model pair(s), ${totalDispatches} dispatch(es). Sorted by ${sort}. "Reroutes" counts Basalt-offline fallbacks; "overflows" counts quota exhaustion spilling to the paid tier.`,
+    desc: `${routes.length} ${routes.length === 1 ? "route" : "routes"}, ${totalDispatches} ${totalDispatches === 1 ? "dispatch" : "dispatches"}. Sorted by ${sort}. "Reroutes" counts Basalt-offline fallbacks; "overflows" counts quota exhaustion spilling to the paid tier.`,
     right: jsx('div', {
       style: { display: 'flex', gap: '4px' },
       children: ['dispatches', 'reroutes', 'overflows', 'escalations'].map((k) =>
@@ -856,7 +857,7 @@ function BudgetView({ data }) {
   return jsxs('div', {
     children: [
       jsxs('div', {
-        style: S.grid(155),
+        style: S.grid(168),
         children: [
           jsx(Stat, { label: 'Sol today', value: num(b.sol_today), note: b.sol_budget_per_day ? `cap ${b.sol_budget_per_day}` : 'no plugin cap' }),
           jsx(Stat, { label: 'Sol this week', value: num(b.sol_week), note: b.sol_budget_per_week ? `cap ${b.sol_budget_per_week}` : 'no plugin cap' }),
@@ -875,24 +876,37 @@ function BudgetView({ data }) {
         children: tiers.length === 0
           ? jsx(Empty, { children: 'No free-tier caps configured — free tiers are UNMETERED.' })
           : jsx('div', {
-              style: { display: 'flex', flexDirection: 'column', gap: '14px' },
+              style: { display: 'flex', flexDirection: 'column', gap: '18px' },
               children: tiers.map((t) =>
                 jsxs('div', {
+                  style: { display: 'flex', flexDirection: 'column', gap: '7px' },
                   children: [
                     jsxs('div', {
-                      style: { display: 'flex', justifyContent: 'space-between', alignItems: 'baseline' },
+                      style: {
+                        display: 'flex', justifyContent: 'space-between',
+                        alignItems: 'baseline', gap: '16px', flexWrap: 'wrap',
+                      },
                       children: [
-                        jsxs('div', { children: [
-                          jsx('span', { style: { ...S.mono, fontWeight: 600 }, children: t.tier }),
-                          t.exhausted && jsx('span', { style: { ...S.pill(C.bad), marginLeft: '8px' }, children: 'EXHAUSTED' }),
-                        ] }),
                         jsxs('div', {
-                          style: { fontSize: '11px', color: C.muted, fontVariantNumeric: 'tabular-nums' },
+                          style: { display: 'flex', alignItems: 'center', gap: '8px' },
                           children: [
-                            `${t.reserved}/${t.cap} reserved (${pct(t.pct)}) · ${t.dispatched_lifetime} dispatched`,
-                            t.unmetered_dispatches > 0
-                              ? ` · ${t.unmetered_dispatches} before cap`
-                              : '',
+                            jsx('span', { style: { ...S.mono, fontSize: '12px', fontWeight: 600 }, children: t.tier }),
+                            t.exhausted && jsx('span', { style: S.pill(C.bad), children: 'EXHAUSTED' }),
+                          ],
+                        }),
+                        jsxs('div', {
+                          style: {
+                            display: 'flex', alignItems: 'baseline', gap: '10px',
+                            fontSize: '12px', fontVariantNumeric: 'tabular-nums',
+                          },
+                          children: [
+                            jsx('span', { style: { fontWeight: 600, fontSize: '13px' },
+                              children: `${t.reserved}/${t.cap}` }),
+                            jsx('span', { style: { color: C.muted }, children: `${pct(t.pct)} of cap` }),
+                            jsxs('span', { style: { color: C.muted, fontSize: '11px' }, children: [
+                              '· ', `${t.dispatched_lifetime} dispatched`,
+                              t.unmetered_dispatches > 0 ? ` (${t.unmetered_dispatches} pre-cap)` : '',
+                            ] }),
                           ],
                         }),
                       ],
@@ -1017,7 +1031,7 @@ function ConfigView({ data }) {
         desc: c.config_found
           ? `Read from ${c.config_path}. These are the values the router is actually using.`
           : 'config.yaml not found — showing built-in defaults.',
-        children: jsxs('div', { style: S.grid(170), children: [
+        children: jsxs('div', { style: S.grid(180), children: [
           jsx(Stat, { label: 'Main model', value: c.main_model || '—', note: c.main_provider || '' }),
           jsx(Stat, { label: 'Backend', value: c.backend || '—', note: `default tier ${c.default_tier || '—'}` }),
           jsx(Stat, { label: 'Max parallel', value: num(c.max_parallel_subagents), note: 'subagents' }),
@@ -1060,7 +1074,7 @@ function ConfigView({ data }) {
         desc: `Live state is probed separately; this is the map the router applies when Basalt does not answer.`,
         children: Object.keys(offline).length === 0
           ? jsx(Empty, { children: 'No offline reroute map configured.' })
-          : jsx('div', { style: S.grid(140), children: Object.entries(offline).sort().map(([role, tier]) =>
+          : jsx('div', { style: S.grid(150), children: Object.entries(offline).sort().map(([role, tier]) =>
               jsx(Stat, { label: role, value: tier, note: 'offline route' }, role)
             ) }),
       }),
