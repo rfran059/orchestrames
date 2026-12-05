@@ -37,6 +37,13 @@ Before every turn and before every `local` dispatch, the plugin probes `http://1
 - **When Basalt is ONLINE:** Use `scout` and `worker` (up to 8 in parallel) exclusively for read-only research and explicitly mapped edits. Never ask the local `IQ3_XXS` quant to do open-ended architecture or tricky debugging—hand thinking tasks to `coder` (Flint) or `thinker` (Beam).
 - **When Basalt is OFFLINE:** Basalt's work does not escalate — by default it lands on **Flint** (`scout`/`worker`/`coder`, 262k ctx), the same intelligence class as the local model with 4x the context. Keep **Beam** (`thinker`, 1M) for what genuinely needs it: long-context synthesis, multi-file refactors, cross-module reasoning. Never route cheap research or mapped edits to Beam. `offline_role_tiers` can override this map; run `/orchestrate probe` to see the routes actually in force.
 
+## What this plugin cannot do (read before trusting the gate)
+
+- **The release gate is a workflow control, not a security boundary.** It reads the `terminal` tool's command string, so a commit launched from a script, Makefile, `subprocess`, or an editor's git integration never reaches it. Reliable against a cooperative agent making honest mistakes; not sandboxing. A `pre_tool_call` hook cannot bind approval to the tree git actually commits — do not try to close that with more preflight checks.
+- **Two gates were removed rather than shipped as theatre:** the per-edit plan gate and the read-only shell allowlist. Neither is sound from a `pre_tool_call` hook, and a prefix match cannot tell `git branch` from `git branch -D`. A test fails if the docs re-advertise them.
+- **`git diff HEAD` compares HEAD to the working tree**, so the worktree fingerprint alone cannot see a staged version differing from the reviewed copy. `gitstate.staged_index_problem()` closes that case; keep both checks.
+- **Flint and Beam are text-only.** Any delegated task carrying images must set `vision_required: true`.
+
 ## v3 Automatic Guardrails & Telemetry
 
 - **Loop Guard:** If you or a subagent repeats the exact same failing tool call 3 times (or oscillates `A -> B -> A -> B` with failures), the plugin blocks the next identical call so you stop burning tokens and change strategy. It never downgrades your model.
