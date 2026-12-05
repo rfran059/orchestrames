@@ -323,9 +323,11 @@ def build_turn_context(
         local_line,
         (
             f"Ladder (<= {cap} parallel subagents), low intelligence first: "
-            f"local (scout/worker: research & mapped edits, Qwen-class, {settings.local_context_window // 1024}k) -> "
-            "flint (coder, and scout/worker when Basalt is down: coding/tests/lint/simple bugs, "
-            "262k, free) -> "
+            f"local ({', '.join(settings.basalt_tier_names()) or 'qwen4x4'}: scout/worker/coder — "
+            f"research, mapped edits, ordinary coding, Qwen-class, "
+            f"{settings.local_context_window // 1024}k, vision) -> "
+            "flint (the local model's OVERFLOW, same intelligence class: taken when Basalt is "
+            "offline or full; coding/tests/lint/simple bugs, 262k, free) -> "
             "beam (thinker ONLY: long-context synthesis, multi-file refactors, cross-module "
             "reasoning, 1M, free) -> "
             "deepseek (you + specialist/reviewer: hard thinking/vision/escalation, 1M) -> "
@@ -334,8 +336,9 @@ def build_turn_context(
         (
             "IMAGES: flint and beam are text-only and cannot accept images. Any delegated task "
             "that carries images (screenshots, diagrams, photos) must set vision_required=true; "
-            "it then runs on deepseek (or local Basalt when DeepSeek is unavailable). Inspect an "
-            "image yourself with vision_analyze and pass the findings as text when that is cheaper."
+            "it then runs on a vision-capable tier — local Basalt (qwen4x4/swiftx1) when it is "
+            "up, otherwise deepseek. Inspect an image yourself with vision_analyze and pass the "
+            "findings as text when that is cheaper."
         ),
         (
             "Lanes: quick (do directly) | standard (scout/worker -> coder/thinker -> proof -> DeepSeek reviewer) | "

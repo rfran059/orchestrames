@@ -407,6 +407,90 @@ class TestDashboardAggregate(unittest.TestCase):
         tier_check = next(c for c in health["checks"] if c["id"] == "tier_in_ladder")
         self.assertTrue(tier_check["ok"], tier_check["detail"])
 
+    def test_probe_reports_engine_channels_not_the_subagent_cap(self) -> None:
+        """/orchestrate probe must not print the subagent cap as the engine's lane count.
+
+        It reported "8 x 131072" against a 4-slot Basalt because it printed
+        `max_parallel_subagents` (how many CHILDREN the agent may run) where the engine's channel
+        count belongs. Two different numbers, and the wrong one implies four times the local
+        throughput that actually exists.
+        """
+        from orchestrate.commands import OrchestrateCommand
+        from orchestrate.store import OrchestrateStore
+
+        cfg = {"delegation": {"backends": {"orchestrate": {
+            "max_parallel_subagents": 12,
+            "qwen4_channels": 4,
+            "local_context_window": 131072,
+            "tiers": [
+                {"name": "qwen4x4", "provider": "custom:basalt",
+                 "model": "qwen4-35b-a3b-np8-132k", "context_length": 131072,
+                 "supports_vision": True},
+                {"name": "flint", "provider": "commandcode",
+                 "model": "recursive/flint-v1.1:free", "context_length": 262144,
+                 "supports_vision": False},
+            ],
+        }}}}
+        settings = load_settings(cfg)
+
+        class _Online:
+            def check(self, *a, **k):
+                class R:
+                    online = True
+                    url = "http://127.0.0.1:8081/v1/models"
+                    status_code = 200
+                    latency_ms = 13
+                    error = ""
+                return R()
+
+        cmd = OrchestrateCommand(
+            store=OrchestrateStore(data_dir=self.tmp / "probe_out"),
+            get_settings=lambda: settings,
+            health=_Online(),
+        )
+        out = cmd.handle("probe")
+        self.assertIn("4 channel(s)", out, out)
+        self.assertIn("131072 ctx", out)
+        # The cap is still reported, but as the subagent limit it is.
+        self.assertIn("12 subagents", out)
+        self.assertNotIn("12 x 131072", out, "cap must not be printed as the lane count")
+        self.assertNotIn("8 x 131072", out)
+
+    def test_probe_offline_says_only_the_url_and_routes(self) -> None:
+        """An offline probe names the endpoint and the consequence, with no timeout embellishment."""
+        from orchestrate.commands import OrchestrateCommand
+        from orchestrate.store import OrchestrateStore
+
+        cfg = {"delegation": {"backends": {"orchestrate": {"tiers": [
+            {"name": "qwen4x4", "provider": "custom:basalt", "model": "m", "context_length": 131072},
+            {"name": "flint", "provider": "commandcode", "model": "recursive/flint-v1.1:free",
+             "context_length": 262144},
+        ]}}}}
+        settings = load_settings(cfg)
+
+        class _Down:
+            def check(self, *a, **k):
+                class R:
+                    online = False
+                    url = "http://127.0.0.1:8081/v1/models"
+                    status_code = None
+                    latency_ms = 764
+                    error = "timed out"
+                return R()
+
+        cmd = OrchestrateCommand(
+            store=OrchestrateStore(data_dir=self.tmp / "probe_down"),
+            get_settings=lambda: settings,
+            health=_Down(),
+        )
+        out = cmd.handle("probe")
+        self.assertIn("Basalt OFFLINE", out)
+        self.assertIn("http://127.0.0.1:8081/v1/models", out)
+        # The URL is already named; a timeout/latency clause adds nothing actionable.
+        self.assertNotIn("764", out)
+        self.assertNotIn("timed out", out)
+        self.assertIn("Effective offline routes:", out)
+
     def test_desktop_plugin_uses_only_allowed_imports(self) -> None:
         """A runtime desktop plugin may import ONLY '@hermes/plugin-sdk' and 'react'.
 

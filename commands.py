@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any, Callable
 
 from .health import BasaltHealthMonitor
@@ -74,9 +75,31 @@ class OrchestrateCommand:
                 for role, tier in sorted((settings.offline_role_tiers or {}).items())
             ) or "(none configured)"
             if p.online:
+                # Name the local tier and its REAL shape. This line used to print
+                # `max_parallel_subagents` (the subagent cap) as the engine's slot count, so a
+                # 4-slot Basalt read as "8 x 131072" — wrong in a way that matters, because the
+                # cap and the engine's concurrency are different numbers.
+                tiers = settings.tier_map()
+                local = (
+                    settings.role_default_tiers.get("scout")
+                    if settings.role_default_tiers
+                    else settings.default_tier
+                )
+                if not local or local not in tiers or not settings.is_basalt_tier(local):
+                    local = (settings.basalt_tier_names() or [settings.default_tier])[0]
+                cfg_local = tiers.get(local, {})
+                ctx = int(cfg_local.get("context_length") or settings.local_context_window)
+                slots = self._local_slots(local, settings)
+                rch = ", ".join(
+                    f"{role}->{tier}"
+                    for role, tier in sorted(settings.role_default_tiers.items())
+                    if settings.is_basalt_tier(tier)
+                ) or "(none)"
                 return (
                     f"Basalt ONLINE at {p.url} (HTTP {p.status_code}, {p.latency_ms}ms). "
-                    f"Scouts & mapped workers will use local ({settings.max_parallel_subagents} x {settings.local_context_window} ctx)."
+                    f"Local tier `{local}`: {slots} channel(s) x {ctx} ctx. "
+                    f"Local roles: {rch}. "
+                    f"Up to {settings.max_parallel_subagents} subagents in parallel."
                 )
             # OFF is OFF. The URL is already named, so a timeout/latency descriptor adds nothing the
             # operator needs — the routing consequence is the only actionable part.
@@ -170,6 +193,32 @@ class OrchestrateCommand:
         self.store.update_conv(conv_id, **updates)
         self.store.append_ledger("lane_change", conv_id=conv_id, from_lane=current.get("lane"), to_lane=target, reason="user_command")
         return f"Lane set to '{target}' for session {conv_id}."
+
+    def _local_slots(self, tier: str, settings: OrchestrateSettings) -> int:
+        """How many channels the local engine serves for this tier.
+
+        Not `max_parallel_subagents`: that is how many children the AGENT may run, not how many
+        slots the engine has. Conflating them reported a 4-slot Basalt as 8 lanes.
+
+        A single-channel tier reports 1. Otherwise the tier's own `channels`/`slots` key wins, then
+        the tier-name convention (``qwen4x4`` -> 4), then the configured `qwen4_channels`.
+        """
+        cfg = settings.tier_map().get(tier, {})
+        for key in ("channels", "slots", "parallel"):
+            try:
+                value = int(cfg.get(key))  # type: ignore[arg-type]
+                if value > 0:
+                    return value
+            except (TypeError, ValueError):
+                continue
+        # `swiftx1` / `qwen4x4` name their channel count; trust the name before the flat default.
+        m = re.search(r"x(\d+)$", str(tier))
+        if m:
+            try:
+                return int(m.group(1))
+            except ValueError:
+                pass
+        return max(1, int(settings.qwen4_channels))
 
     def _format_budget(self, settings: OrchestrateSettings) -> str:
         """Sol spend plus the monthly free-tier allowances and where overflow goes."""
