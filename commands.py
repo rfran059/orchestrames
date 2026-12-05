@@ -196,6 +196,19 @@ class OrchestrateCommand:
             )
         return f"{budget_block}\n{self._format_monthly_caps(settings)}"
 
+    def _format_offline_routes(self, settings: OrchestrateSettings) -> str:
+        """The role -> tier map actually in force while Basalt is down.
+
+        Status printed only `OFFLINE` plus a hardcoded 'Beam/Flint' label, which went stale the
+        moment the ladder was re-tiered and never reflected an `offline_role_tiers` override. The
+        map below is read from settings, so it is always what the router will really do.
+        """
+        routes = settings.offline_role_tiers or {}
+        if not routes:
+            return ""
+        pairs = ", ".join(f"{role} -> {tier}" for role, tier in sorted(routes.items()))
+        return f"  Basalt offline reroutes: {pairs}"
+
     def _format_monthly_caps(self, settings: OrchestrateSettings) -> str:
         """`flint 137/1000 this month (13.7%), resets 2026-01-01` per metered tier."""
         caps = settings.free_tier_monthly_cap or {}
@@ -208,7 +221,11 @@ class OrchestrateCommand:
             st = self.store.quota_status(tier, cap)
             pct = (st["used"] / cap * 100.0) if cap else 0.0
             flag = "  EXHAUSTED" if st["exhausted"] else ""
-            lines.append(f"  {tier}: {st['used']}/{cap} this month ({pct:.1f}%){flag}")
+            lines.append(f"  {tier}: {st['used']}/{cap} reserved this month ({pct:.1f}%){flag}")
+        lines.append(
+            "  (reserved = counted against the provider's monthly quota; dispatches above are a "
+            "separate lifetime counter and may be higher)"
+        )
         if overflow and overflow != "refuse":
             lines.append(f"  on exhaustion: overflow to `{overflow}` (paid)")
         else:
@@ -237,7 +254,7 @@ class OrchestrateCommand:
             tc = self.store.tier_request_counts()
             fp = (conv.get("release_fingerprint") or "")[:12] or "none"
             basalt_str = (
-                f"ONLINE ({p.latency_ms}ms)" if p.online else f"OFFLINE -> Beam/Flint ({p.error})"
+                f"ONLINE ({p.latency_ms}ms)" if p.online else f"OFFLINE -> rerouted ({p.error})"
             )
             lines = [
                 f"Orchestrate: {'ON' if self.store.is_enabled() else 'OFF'} | "
@@ -248,8 +265,12 @@ class OrchestrateCommand:
                 f"push_approved={conv.get('push_approved_sha') or 'none'}",
                 f"  consecutive_failures={conv['consecutive_failures']} | stop_count={conv['stop_count']}",
                 f"Sol: {b.get('summary') or 'uncapped'} | "
-                f"Dispatches: local={tc.get('local', 0)}, flint={tc.get('flint', 0)}, beam={tc.get('beam', 0)}, deepseek={tc.get('deepseek', 0)}",
+                f"Dispatches (lifetime): local={tc.get('local', 0)}, flint={tc.get('flint', 0)}, beam={tc.get('beam', 0)}, deepseek={tc.get('deepseek', 0)}",
             ]
+            offline_map = self._format_offline_routes(settings) if not p.online else ""
+            if offline_map:
+                lines.append(offline_map)
+            lines.append(self._format_monthly_caps(settings))
             if self.telemetry is not None:
                 snap = self.telemetry.ledger.snapshot(
                     session_id=session_id, conversation_id=conv_id, window="session"
@@ -286,7 +307,7 @@ class OrchestrateCommand:
         tc = self.store.tier_request_counts()
         fp = (conv.get("release_fingerprint") or "")[:12] or "none"
         basalt_str = (
-            f"ONLINE ({p.latency_ms}ms)" if p.online else f"OFFLINE -> Beam/Flint ({p.error})"
+            f"ONLINE ({p.latency_ms}ms)" if p.online else f"OFFLINE -> rerouted ({p.error})"
         )
         gates = (
             "UNLOCKED (this conversation)" if self.store.is_conv_unlocked(conv_id) else "ENFORCED"
@@ -299,10 +320,13 @@ class OrchestrateCommand:
             f"push_approved={conv.get('push_approved_sha') or 'none'}",
             f"  consecutive_failures={conv['consecutive_failures']} | stop_count={conv['stop_count']}",
             f"Sol: {b.get('summary') or 'uncapped'} | "
-            f"Dispatches: local={tc.get('local', 0)}, flint={tc.get('flint', 0)}, "
+            f"Dispatches (lifetime): local={tc.get('local', 0)}, flint={tc.get('flint', 0)}, "
             f"beam={tc.get('beam', 0)}, deepseek={tc.get('deepseek', 0)}",
-            self._format_monthly_caps(settings),
         ]
+        offline_map = self._format_offline_routes(settings) if not p.online else ""
+        if offline_map:
+            lines.append(offline_map)
+        lines.append(self._format_monthly_caps(settings))
         if self.telemetry is not None:
             snap = self.telemetry.ledger.snapshot(
                 session_id=session_id, conversation_id=conv_id, window="session"

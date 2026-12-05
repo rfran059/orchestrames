@@ -1857,6 +1857,44 @@ class TestGateScope(unittest.TestCase):
         r = provider.route_task({"agent_role": "coder", "goal": "do work"}, cfg)
         self.assertEqual(r["model"], "recursive/flint-v1.1:free")
 
+    def test_status_shows_the_effective_offline_routes_not_a_stale_label(self) -> None:
+        """Status must name the real reroute map while Basalt is down.
+
+        It used to print a hardcoded 'OFFLINE -> Beam/Flint' string, which went stale as soon as
+        the ladder was re-tiered (scout moved from Beam to Flint) and never reflected an
+        `offline_role_tiers` override. The user saw 'Beam/Flint' and could not tell what would
+        actually be used.
+        """
+        from orchestrate.commands import OrchestrateCommand
+        from orchestrate.health import ProbeResult
+        from orchestrate.settings import load_settings as _ls
+
+        settings = _ls(None)
+        health = BasaltHealthMonitor()
+        health.check = lambda url, **kw: ProbeResult(
+            url=url, online=False, status_code=None, latency_ms=1, checked_at=0.0, error="forced off"
+        )
+        out = OrchestrateCommand(
+            store=self.store, get_settings=lambda: settings, health=health
+        ).handle("status", conversation_id="c-status")
+
+        # The stale label is gone.
+        self.assertNotIn("Beam/Flint", out)
+        self.assertNotIn("OFFLINE -> Beam", out)
+
+        # Every role->tier the router will really use is named.
+        self.assertIn("Basalt offline reroutes:", out)
+        for role, tier in (settings.offline_role_tiers or {}).items():
+            self.assertIn(f"{role} -> {tier}", out)
+
+        # scout must be shown on flint, not beam — the exact drift the user hit.
+        self.assertIn("scout -> flint", out)
+        self.assertIn("thinker -> beam", out)
+
+        # And the two counters are labelled so they cannot be read as contradicting.
+        self.assertIn("Dispatches (lifetime):", out)
+        self.assertIn("reserved this month", out)
+
     def test_probe_offline_reports_the_effective_route_map(self) -> None:
         """The probe must name the routes actually in force, including operator overrides.
 
