@@ -162,6 +162,82 @@ function Meter({ used, cap }) {
   }) })
 }
 
+// ------------------------------------------------------------------------------ alert banner
+function AlertBanner({ alerts, onJump }) {
+  if (!alerts || !alerts.length) return null
+  const tone = (l) => (l === 'error' ? C.bad : l === 'warn' ? C.warn : C.muted)
+  const worst = alerts.some((a) => a.level === 'error') ? C.bad
+    : alerts.some((a) => a.level === 'warn') ? C.warn : C.muted
+  return jsx('div', {
+    style: {
+      border: `1px solid ${worst}`, borderRadius: '7px',
+      padding: '9px 12px', marginBottom: '12px',
+      background: 'transparent',
+    },
+    children: jsxs('div', { style: { display: 'flex', flexDirection: 'column', gap: '5px' },
+      children: alerts.map((a, i) =>
+        jsxs('div', {
+          style: { display: 'flex', gap: '8px', alignItems: 'baseline', fontSize: '11.5px' },
+          children: [
+            jsx('span', {
+              style: { ...S.pill(tone(a.level)), flexShrink: 0, textTransform: 'uppercase' },
+              children: a.level,
+            }),
+            jsx('span', { style: { fontWeight: 500 }, children: a.title }),
+            jsx('span', { style: { color: C.muted, flex: 1 }, children: a.detail }),
+            a.view && jsx('button', {
+              onClick: () => onJump(a.view),
+              style: { ...S.tab(false), padding: '1px 7px', fontSize: '11px', textDecoration: 'underline' },
+              children: 'view',
+            }),
+          ],
+        }, `${a.level}:${i}`)
+      ) }),
+  })
+}
+
+// ------------------------------------------------------------------------- role → tier strip
+// The one-glance answer to "is cheap work actually going to the cheap tier?" — modelled on
+// Session Lens's "best current evidence by task type".
+function RoleStrip({ roles }) {
+  if (!roles || !roles.length) return null
+  const tone = (m) => (m === true ? C.ok : m === false ? C.warn : C.muted)
+  const verdict = (m) => (m === true ? 'as configured' : m === false ? 'not the configured tier' : 'no configured intent')
+  return jsx(Card, {
+    title: 'Which tier is serving each role',
+    desc: 'Most-used tier per agent role, against the tier the configuration intends. A mismatch is not automatically wrong — the local tier being online, or a task escalating, both legitimately change it — but it should be deliberate.',
+    children: jsx('div', {
+      style: { display: 'grid', gap: '10px', gridTemplateColumns: 'repeat(auto-fit, minmax(190px, 1fr))' },
+      children: roles.map((r) =>
+        jsxs('div', {
+          style: { ...S.stat, borderColor: tone(r.matches_intended) },
+          children: [
+            jsx('div', { style: S.statLabel, children: r.role }),
+            jsxs('div', { style: { display: 'flex', alignItems: 'baseline', gap: '6px' }, children: [
+              jsx('div', { style: { ...S.statValue, fontSize: '16px' }, children: r.tier }),
+              r.intended_tier && r.intended_tier !== r.tier &&
+                jsx('span', { style: { fontSize: '11px', color: C.muted }, children: `→ ${r.intended_tier}` }),
+            ] }),
+            jsxs('div', { style: { ...S.statNote, color: tone(r.matches_intended) }, children: [
+              `${r.tasks} task${r.tasks === 1 ? '' : 's'}`,
+              r.reroutes ? ` · ${r.reroutes} rerouted` : '',
+              r.escalations ? ` · ${r.escalations} escalated` : '',
+            ] }),
+            jsx('div', { style: { ...S.statNote, marginTop: '1px' }, children: verdict(r.matches_intended) }),
+            Object.keys(r.tier_counts || {}).length > 1 &&
+              jsx('div', {
+                style: { ...S.mono, fontSize: '9.5px', color: C.muted, marginTop: '3px' },
+                children: Object.entries(r.tier_counts)
+                  .sort((a, b) => b[1] - a[1])
+                  .map(([t, n]) => `${t}:${n}`).join('  '),
+              }),
+          ],
+        }, r.role)
+      ),
+    }),
+  })
+}
+
 // ----------------------------------------------------------------------------------------- views
 function OverviewView({ data, probe }) {
   const o = data?.overview || {}
@@ -711,7 +787,16 @@ export function OrchestratePage({ ctx }) {
         children: `Backend: ${error}`,
       }),
 
-      view === 'overview' && jsx(OverviewView, { data, probe }),
+      // Persistent across every view: a failing invariant must not live behind a tab you have to
+      // remember to open.
+      jsx(AlertBanner, { alerts: data?.alerts, onJump: setView }),
+
+      view === 'overview' && jsxs('div', {
+        children: [
+          jsx(RoleStrip, { roles: data?.roles }),
+          jsx(OverviewView, { data, probe }),
+        ],
+      }),
       view === 'routes' && jsx(RoutesView, { data }),
       view === 'timeline' && jsx(TimelineView, { data }),
       view === 'budget' && jsx(BudgetView, { data }),

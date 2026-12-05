@@ -205,6 +205,87 @@ class TestDashboardAggregate(unittest.TestCase):
         ledger_check = next(c for c in data["health"]["checks"] if c["id"] == "ledger_present")
         self.assertFalse(ledger_check["ok"], "ledger_present must fail when empty")
 
+    def test_role_matrix_maps_roles_to_tiers(self) -> None:
+        """The strip must show which tier actually served each role, and the intended one."""
+        agg = self._agg()
+        roles = {r["role"]: r for r in agg.overview()["roles"]}
+        self.assertIn("scout", roles)
+        # The fixture has two scout route events: one on flint (with the offline reroute flag) and
+        # one on local. Both are scout work, so tasks is 2 — this asserts the aggregation counts
+        # every dispatch for the role, not just the top tier's.
+        self.assertEqual(roles["scout"]["tasks"], 2)
+        self.assertEqual(roles["scout"]["reroutes"], 1)
+        # flint and local tie at 1 each; most_common returns the first seen (flint).
+        self.assertIn(roles["scout"]["tier"], {"flint", "local"})
+        # No config.yaml in the fixture, so the built-in intent applies (scout -> flint).
+        self.assertEqual(roles["scout"]["intended_tier"], "flint")
+
+    def test_role_matrix_derives_role_from_label(self) -> None:
+        """A route event with no agent_role must still be attributed, via its label."""
+        import json
+
+        with (self.data / "ledger.jsonl").open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({
+                "event": "route", "ts": 1796381600.0, "tier": "beam",
+                "model": "reflection/beam-contributor:free",
+                "label": "beam:thinker",  # no agent_role field
+            }) + "\n")
+        agg = self._agg()
+        roles = {r["role"]: r for r in agg.overview()["roles"]}
+        self.assertIn("thinker", roles)
+        self.assertEqual(roles["thinker"]["tier"], "beam")
+
+    def test_alerts_fire_on_a_failing_invariant(self) -> None:
+        """A failed check must surface as a banner, not only inside the Health tab."""
+        import json
+
+        # An image task on a tier the config declares text-only.
+        cfg = self.tmp / "config.yaml"
+        cfg.write_text(
+            "delegation:\n  backend: orchestrate\n  backends:\n    orchestrate:\n"
+            "      tiers:\n        - name: flint\n          model: recursive/flint-v1.1:free\n"
+            "          supports_vision: false\n",
+            encoding="utf-8",
+        )
+        with (self.data / "ledger.jsonl").open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({
+                "event": "route", "ts": 1796381700.0, "tier": "flint",
+                "model": "recursive/flint-v1.1:free", "vision_required": True,
+            }) + "\n")
+        agg = self._agg()
+        alerts = agg.overview()["alerts"]
+        self.assertTrue(any(a["level"] == "error" for a in alerts), alerts)
+
+    def test_alerts_stay_quiet_when_everything_holds(self) -> None:
+        agg = self._agg()
+        alerts = agg.overview()["alerts"]
+        self.assertFalse([a for a in alerts if a["level"] == "error"],
+                         "no failing check should produce an error banner")
+
+    def test_a_configured_non_ladder_tier_is_not_flagged(self) -> None:
+        """A tier added to `tiers` but absent from the escalation ladder is legitimate.
+
+        `deep` (a local Basalt Qwen4 route) exists in the real config and is NOT on the ladder.
+        Checking against the ladder alone produced a false 'unexpected tier' failure.
+        """
+        import json
+
+        cfg = self.tmp / "config.yaml"
+        cfg.write_text(
+            "delegation:\n  backend: orchestrate\n  backends:\n    orchestrate:\n"
+            "      tiers:\n"
+            "        - name: deep\n          model: qwen4-35b-a3b\n          supports_vision: true\n",
+            encoding="utf-8",
+        )
+        with (self.data / "ledger.jsonl").open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({
+                "event": "route", "ts": 1796381800.0, "tier": "deep",
+                "model": "qwen4-35b-a3b", "agent_role": "scout",
+            }) + "\n")
+        agg = self._agg()
+        check = next(c for c in agg.overview()["health"]["checks"] if c["id"] == "tier_in_ladder")
+        self.assertTrue(check["ok"], check["detail"])
+
     def test_api_routes_are_registered_and_read_only(self) -> None:
         """The tab needs /overview and friends; nothing here may mutate state."""
         import importlib.util as ilu

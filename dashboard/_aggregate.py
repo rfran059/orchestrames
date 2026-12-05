@@ -398,13 +398,17 @@ def _health(settings: Mapping[str, Any], budget: Mapping[str, Any],
     def add(check_id: str, label: str, ok: bool, detail: str) -> None:
         checks.append({"id": check_id, "label": label, "ok": bool(ok), "detail": detail})
 
-    # 1. Every routed tier is a configured tier.
+    # 1. Every routed tier is a CONFIGURED tier. Checking against the escalation ladder was too
+    #    strict: an operator may add a tier that is not on the ladder (a vision-capable local
+    #    "deep", a specialist route), and flagging those as defects produced a false failure.
+    known = {str(t.get("name")).lower() for t in (settings.get("tiers") or []) if t.get("name")}
+    known |= set(ladder)
+    known |= {"", "sol"}
     unknown = sorted({
         str(ev.get("tier")) for ev in ledger
-        if ev.get("event") == "route" and str(ev.get("tier") or "").lower() not in ladder
-        and str(ev.get("tier") or "").lower() not in {"", "sol"}
+        if ev.get("event") == "route" and str(ev.get("tier") or "").lower() not in known
     })
-    add("tier_in_ladder", "Every routed tier is in the configured ladder",
+    add("tier_in_ladder", "Every routed tier is a configured tier",
         not unknown, ("unexpected: " + ", ".join(unknown)) if unknown else "all dispatches on known tiers")
 
     # 2. No image task on a text-only tier.
@@ -480,6 +484,109 @@ def _health(settings: Mapping[str, Any], budget: Mapping[str, Any],
     }
 
 
+def _role_matrix(ledger: Iterable[Mapping[str, Any]],
+                 settings: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Which tier actually served each agent role, and the intended one.
+
+    The one-glance question for this plugin: is `scout` really on the cheap tier, or has something
+    quietly promoted it? Modelled on Session Lens's "best evidence by task type" strip.
+    """
+    intended = settings.get("offline_role_tiers") or DEFAULT_OFFLINE
+    roles: dict[str, dict[str, Any]] = {}
+
+    for ev in ledger:
+        if ev.get("event") != "route":
+            continue
+        role = str(ev.get("agent_role") or "").strip().lower()
+        label = str(ev.get("label") or "")
+        if not role and label:
+            # Labels look like "flint:scout", "beam:thinker", "flint:scout(basalt-offline)".
+            tail = label.split(":", 1)[1] if ":" in label else label
+            role = tail.split("(", 1)[0].strip().lower()
+        if not role:
+            continue
+        tier = str(ev.get("tier") or "?").lower()
+        row = roles.setdefault(role, {
+            "role": role, "tiers": Counter(), "tasks": 0, "reroutes": 0, "escalations": 0,
+        })
+        row["tiers"][tier] += 1
+        row["tasks"] += 1
+        if ev.get("basalt_offline_reroute"):
+            row["reroutes"] += 1
+        if ev.get("task_escalated"):
+            row["escalations"] += 1
+
+    out = []
+    for role, row in roles.items():
+        top_tier, top_n = row["tiers"].most_common(1)[0]
+        want = str(intended.get(role) or "").lower()
+        out.append({
+            "role": role,
+            "tier": top_tier,
+            "tier_counts": dict(row["tiers"]),
+            "tasks": row["tasks"],
+            "reroutes": row["reroutes"],
+            "escalations": row["escalations"],
+            "intended_tier": want or None,
+            # None when the role has no configured intent, so the UI shows no verdict rather than
+            # a false "mismatch" for a role nobody wrote a rule for.
+            "matches_intended": (top_tier == want) if want else None,
+        })
+    out.sort(key=lambda r: (-r["tasks"], r["role"]))
+    return out
+
+
+def _alerts(health: Mapping[str, Any], budget: Mapping[str, Any],
+            settings: Mapping[str, Any], routes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Conditions an operator should see without opening a specific tab."""
+    alerts: list[dict[str, Any]] = []
+
+    failed = [c for c in (health.get("checks") or []) if not c.get("ok")]
+    if failed:
+        alerts.append({
+            "level": "error",
+            "title": f"{len(failed)} invariant(s) failing",
+            "detail": "; ".join(f"{c['label']} — {c['detail']}" for c in failed[:3]),
+            "view": "health",
+        })
+
+    for tier in budget.get("tiers") or []:
+        if tier.get("exhausted"):
+            alerts.append({
+                "level": "warn",
+                "title": f"{tier['tier']} monthly allowance exhausted",
+                "detail": f"{tier['reserved']}/{tier['cap']} reserved; new work overflows to "
+                          f"{budget.get('overflow_tier') or 'refusal'}",
+                "view": "budget",
+            })
+        elif tier.get("pct", 0) >= 80:
+            alerts.append({
+                "level": "warn",
+                "title": f"{tier['tier']} at {tier['pct']}% of its monthly allowance",
+                "detail": f"{tier['reserved']}/{tier['cap']} reserved, resets {budget.get('resets')}",
+                "view": "budget",
+            })
+
+    if budget.get("overflow_events"):
+        alerts.append({
+            "level": "info",
+            "title": f"{budget['overflow_events']} dispatch(es) overflowed to a paid tier",
+            "detail": f"free-tier cap reached; overflow target {budget.get('overflow_tier') or 'none'}",
+            "view": "budget",
+        })
+
+    misrouted = [r for r in routes if r.get("vision_reroutes")]
+    if misrouted:
+        alerts.append({
+            "level": "info",
+            "title": f"{sum(r['vision_reroutes'] for r in misrouted)} image task(s) rerouted for vision",
+            "detail": "the requested tier was text-only and the image was moved to a capable tier",
+            "view": "routes",
+        })
+
+    return alerts
+
+
 def overview() -> dict[str, Any]:
     """Everything the tab needs, in one payload. Each panel degrades independently."""
     settings = read_settings()
@@ -502,6 +609,9 @@ def overview() -> dict[str, Any]:
         "note": "live state comes from /api/plugins/orchestrate/probe",
     }
 
+    budget_view = _budget_view(budget, settings, ledger)
+    health_view = _health(settings, budget, ledger, state)
+
     return {
         "generated_at": _fmt_iso(time.time()),
         "data_dir": str(data_dir()),
@@ -519,10 +629,12 @@ def overview() -> dict[str, Any]:
             if total_dispatches else None,
             "basalt": basalt,
         },
+        "roles": _role_matrix(ledger, settings),
+        "alerts": _alerts(health_view, budget_view, settings, routes),
         "routes": routes,
         "timeline": _timeline(ledger),
-        "budget": _budget_view(budget, settings, ledger),
+        "budget": budget_view,
         "gates": _gates(ledger),
-        "health": _health(settings, budget, ledger, state),
+        "health": health_view,
         "config": settings,
     }
