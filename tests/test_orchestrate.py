@@ -6,6 +6,7 @@ import hashlib
 import http.server
 import json
 import os
+import re
 import shutil
 import socketserver
 import subprocess
@@ -285,6 +286,35 @@ class TestDashboardAggregate(unittest.TestCase):
         agg = self._agg()
         check = next(c for c in agg.overview()["health"]["checks"] if c["id"] == "tier_in_ladder")
         self.assertTrue(check["ok"], check["detail"])
+
+    def test_desktop_plugin_uses_only_allowed_imports(self) -> None:
+        """A runtime desktop plugin may import ONLY '@hermes/plugin-sdk' and 'react'.
+
+        Shipping a local `./orchestrate_tab.js` import failed to load with
+        "unsupported import: ./orchestrate_tab.js" — the whole plugin went missing from the
+        sidebar because of it. This test is the guard against repeating that.
+        """
+        allowed = {"@hermes/plugin-sdk", "react", "react/jsx-runtime"}
+        desktop = PLUGIN_ROOT / "desktop"
+        self.assertTrue(desktop.exists(), "desktop half missing")
+
+        for js in sorted(desktop.glob("*.js")):
+            text = js.read_text(encoding="utf-8", errors="replace")
+            found = re.findall(r"""from\s+['"]([^'"]+)['"]""", text)
+            bad = [s for s in found if s not in allowed]
+            self.assertFalse(bad, f"{js.name} imports {bad}; only {sorted(allowed)} are allowed")
+
+        # And there must be exactly ONE desktop module — a second file cannot be imported.
+        modules = sorted(p.name for p in desktop.glob("*.js"))
+        self.assertEqual(modules, ["plugin.js"],
+                         f"a runtime plugin is a single module; found {modules}")
+
+    def test_desktop_plugin_registers_the_tab_and_the_chip(self) -> None:
+        """The tab and the status chip must both be registered, from the same entry point."""
+        text = (PLUGIN_ROOT / "desktop" / "plugin.js").read_text(encoding="utf-8", errors="replace")
+        for needle in ("ROUTES_AREA", "SIDEBAR_NAV_AREA", "PALETTE_AREA", "STATUSBAR_AREAS",
+                       "registerMany", "OrchestratePage", "OrchestrateStatusChip"):
+            self.assertIn(needle, text, f"desktop plugin is missing {needle}")
 
     def test_api_routes_are_registered_and_read_only(self) -> None:
         """The tab needs /overview and friends; nothing here may mutate state."""
