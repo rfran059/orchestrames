@@ -150,6 +150,14 @@ LEGACY_TIER_NAMES: dict[str, str] = {
 # Display order including retired names, so old rows sort sensibly next to current ones.
 LADDER_ORDER = ["qwen4x4", "swiftx1", "flint", "beam", "deepseek", "local", "deep", "sol"]
 DEFAULT_OFFLINE = {"scout": "flint", "worker": "flint", "coder": "flint", "thinker": "beam"}
+
+# Online role intent, mirroring `settings.ROLE_DEFAULT_TIERS`. Duplicated rather than imported: the
+# dashboard runs in a process that may not have loaded the plugin package, and this module states
+# explicitly that it duplicates the plugin rather than importing it.
+DEFAULT_ROLE_TIERS = {
+    "scout": "qwen4x4", "worker": "qwen4x4", "coder": "qwen4x4",
+    "thinker": "beam", "specialist": "deepseek", "reviewer": "deepseek",
+}
 DEFAULT_CAPS = {"flint": 1000, "beam": 1000}
 
 
@@ -234,6 +242,13 @@ def read_settings() -> dict[str, Any]:
         for k, v in backend["offline_role_tiers"].items():
             offline[str(k)] = str(v)
 
+    # The ONLINE intent. Omitting it made the role strip compare every role against the offline
+    # fallback, so a coder correctly served by local Basalt was labelled "not the configured tier".
+    online = dict(DEFAULT_ROLE_TIERS)
+    if isinstance(backend.get("role_default_tiers"), Mapping):
+        for k, v in backend["role_default_tiers"].items():
+            online[str(k)] = str(v)
+
     models = raw.get("model") if isinstance(raw.get("model"), Mapping) else {}
     return {
         "config_path": str(_config_path()),
@@ -249,6 +264,7 @@ def read_settings() -> dict[str, Any]:
         "free_tier_monthly_cap": caps,
         "free_tier_cap_overflow": str(backend.get("free_tier_cap_overflow") or ""),
         "offline_role_tiers": offline,
+        "role_default_tiers": online,
         "escalation_ladder": (backend.get("telemetry") or {}).get("escalation_ladder")
         or DEFAULT_LADDER,
         "tiers": tier_rows,
@@ -543,13 +559,27 @@ def _health(settings: Mapping[str, Any], budget: Mapping[str, Any],
 
 
 def _role_matrix(ledger: Iterable[Mapping[str, Any]],
-                 settings: Mapping[str, Any]) -> list[dict[str, Any]]:
+                 settings: Mapping[str, Any],
+                 basalt_online: bool | None = None) -> list[dict[str, Any]]:
     """Which tier actually served each agent role, and the intended one.
 
     The one-glance question for this plugin: is `scout` really on the cheap tier, or has something
     quietly promoted it? Modelled on Session Lens's "best evidence by task type" strip.
+
+    The intent depends on whether Basalt is UP. Comparing every role against
+    `offline_role_tiers` unconditionally marked `coder` as "not the configured tier" while Basalt was
+    serving it — the online intent is `role_default_tiers` (qwen4x4), not the offline fallback (flint).
+    `basalt_online=None` means the caller does not know, so one intent is picked and stated.
     """
-    intended = settings.get("offline_role_tiers") or DEFAULT_OFFLINE
+    online_intent = settings.get("role_default_tiers") or {}
+    offline_intent = settings.get("offline_role_tiers") or DEFAULT_OFFLINE
+    if basalt_online is True:
+        intended, intent_state = online_intent, "online"
+    elif basalt_online is False:
+        intended, intent_state = offline_intent, "offline"
+    else:
+        intended, intent_state = online_intent, "unknown"
+
     roles: dict[str, dict[str, Any]] = {}
 
     for ev in ledger:
@@ -563,7 +593,8 @@ def _role_matrix(ledger: Iterable[Mapping[str, Any]],
             role = tail.split("(", 1)[0].strip().lower()
         if not role:
             continue
-        tier = str(ev.get("tier") or "?").lower()
+        tier = LEGACY_TIER_NAMES.get(str(ev.get("tier") or "?").lower(),
+                                     str(ev.get("tier") or "?").lower())
         row = roles.setdefault(role, {
             "role": role, "tiers": Counter(), "tasks": 0, "reroutes": 0, "escalations": 0,
         })
@@ -586,6 +617,7 @@ def _role_matrix(ledger: Iterable[Mapping[str, Any]],
             "reroutes": row["reroutes"],
             "escalations": row["escalations"],
             "intended_tier": want or None,
+            "intent_state": intent_state,
             # None when the role has no configured intent, so the UI shows no verdict rather than
             # a false "mismatch" for a role nobody wrote a rule for.
             "matches_intended": (top_tier == want) if want else None,
@@ -645,8 +677,14 @@ def _alerts(health: Mapping[str, Any], budget: Mapping[str, Any],
     return alerts
 
 
-def overview() -> dict[str, Any]:
-    """Everything the tab needs, in one payload. Each panel degrades independently."""
+def overview(basalt_online: bool | None = None) -> dict[str, Any]:
+    """Everything the tab needs, in one payload. Each panel degrades independently.
+
+    ``basalt_online`` is passed in rather than probed here: this function must not make a network
+    call (the payload is generated while the tab polls, and a stalled Basalt would stall the page).
+    The caller that already has a fresh probe result supplies it, so the role-intent comparison uses
+    the state that is actually in force instead of always assuming Basalt is down.
+    """
     settings = read_settings()
     budget = read_budget()
     state = read_state()
@@ -665,8 +703,10 @@ def overview() -> dict[str, Any]:
 
     basalt = {
         "url": settings.get("basalt_health_url"),
-        "online": None,  # set by the /probe route; this payload never makes a network call
-        "note": "live state comes from /api/plugins/orchestrate/probe",
+        # Supplied by the caller that already probed; never fetched here.
+        "online": basalt_online,
+        "note": ("state passed in from the probe" if basalt_online is not None
+                 else "live state comes from /api/plugins/orchestrate/probe"),
     }
 
     budget_view = _budget_view(budget, settings, ledger)
@@ -689,7 +729,9 @@ def overview() -> dict[str, Any]:
             if total_dispatches else None,
             "basalt": basalt,
         },
-        "roles": _role_matrix(ledger, settings),
+        "roles": _role_matrix(ledger, settings, basalt_online),
+        "role_intent_state": ("online" if basalt_online is True else
+                              "offline" if basalt_online is False else "unknown"),
         "alerts": _alerts(health_view, budget_view, settings, routes),
         "routes": routes,
         "timeline": _timeline(ledger),

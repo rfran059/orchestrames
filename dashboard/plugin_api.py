@@ -121,9 +121,28 @@ def _aggregate():  # imported lazily so a dashboard that never opens the tab pay
 
 @router.get("/overview")
 def overview() -> dict[str, Any]:
-    """Everything the Orchestration tab renders, in one payload."""
+    """Everything the Orchestration tab renders, in one payload.
+
+    The Basalt probe is done HERE, through the plugin's cached health monitor, so the role-intent
+    comparison knows whether Basalt is up. The aggregate itself never makes a network call, and the
+    monitor's TTL means this does not probe once per poll.
+    """
+    online: bool | None = None
     try:
-        return _aggregate().overview()
+        from ..health import BasaltHealthMonitor
+
+        agg = _aggregate()
+        settings = agg.read_settings()
+        url = settings.get("basalt_health_url") or ""
+        if url:
+            probe = BasaltHealthMonitor().check(str(url), timeout_s=0.75, ttl_s=15.0)
+            online = bool(probe.online)
+    except Exception:
+        # An unreachable or unparseable probe must not fail the whole page; `None` makes the
+        # role cards state that intent is unknown rather than assert a wrong one.
+        online = None
+    try:
+        return _aggregate().overview(basalt_online=online)
     except Exception as exc:
         return {
             "error": f"{type(exc).__name__}: {exc}",

@@ -446,20 +446,28 @@ const S = {
     padding: '14px 16px', marginBottom: '12px', background: C.card,
   },
   cardTitle: { fontSize: '12px', fontWeight: 600, marginBottom: '2px' },
-  cardDesc: { fontSize: '11px', color: C.muted, marginBottom: '10px', lineHeight: 1.45 },
+  cardDesc: {
+    fontSize: '11px', color: C.muted, marginBottom: '10px', lineHeight: 1.45,
+    // Long descriptions must WRAP inside the card. Without a break opportunity a single long
+    // sentence ran past the right border and was clipped.
+    overflowWrap: 'anywhere', minWidth: 0,
+  },
   grid: (min = 150) => ({
     display: 'grid', gap: '12px',
     gridTemplateColumns: `repeat(auto-fit, minmax(${min}px, 1fr))`,
   }),
   stat: {
     border: `1px solid ${C.border}`, borderRadius: '7px', padding: '12px 14px',
-    background: C.card, display: 'flex', flexDirection: 'column', gap: '3px',
+    background: C.card, display: 'flex', flexDirection: 'column', gap: '4px',
+    // Grid items default to min-width:auto, so one wide child (a long tier-counts line) forced the
+    // card wider than its track and the row overflowed its panel. minWidth:0 lets it shrink.
+    minWidth: 0,
   },
   statLabel: { fontSize: '10px', color: C.muted, textTransform: 'uppercase',
     letterSpacing: '0.05em' },
   statValue: { fontSize: '19px', fontWeight: 600, fontVariantNumeric: 'tabular-nums',
     lineHeight: 1.2 },
-  statNote: { fontSize: '10px', color: C.muted, lineHeight: 1.35 },
+  statNote: { fontSize: '10px', color: C.muted, lineHeight: 1.35, overflowWrap: 'anywhere' },
   table: { width: '100%', borderCollapse: 'collapse', fontSize: '12px' },
   th: {
     textAlign: 'left', fontWeight: 500, fontSize: '10px', color: C.muted,
@@ -583,7 +591,7 @@ function AlertBanner({ alerts, onJump }) {
       padding: '9px 12px', marginBottom: '12px',
       background: 'transparent',
     },
-    children: jsxs('div', { style: { display: 'flex', flexDirection: 'column', gap: '5px' },
+    children: jsxs('div', { style: { display: 'flex', flexDirection: 'column', gap: '9px' },
       children: alerts.map((a, i) =>
         jsxs('div', {
           style: { display: 'flex', gap: '8px', alignItems: 'baseline', fontSize: '11.5px' },
@@ -592,7 +600,7 @@ function AlertBanner({ alerts, onJump }) {
               style: { ...S.pill(tone(a.level)), flexShrink: 0, textTransform: 'uppercase' },
               children: a.level,
             }),
-            jsx('span', { style: { fontWeight: 500 }, children: a.title }),
+            jsx('span', { style: { fontWeight: 500, flexShrink: 0 }, children: a.title }),
             jsx('span', { style: { color: C.muted, flex: 1 }, children: a.detail }),
             a.view && jsx('button', {
               onClick: () => onJump(a.view),
@@ -608,13 +616,16 @@ function AlertBanner({ alerts, onJump }) {
 // ------------------------------------------------------------------------- role → tier strip
 // The one-glance answer to "is cheap work actually going to the cheap tier?" — modelled on
 // Session Lens's "best current evidence by task type".
-function RoleStrip({ roles }) {
+function RoleStrip({ roles, intentState }) {
   if (!roles || !roles.length) return null
   const tone = (m) => (m === true ? C.ok : m === false ? C.warn : C.muted)
-  const verdict = (m) => (m === true ? 'as configured' : m === false ? 'not the configured tier' : 'no configured intent')
+  const basis = intentState === 'offline' ? 'Basalt offline'
+    : intentState === 'online' ? 'Basalt online' : 'Basalt state unknown'
+  const verdict = (m) => (m === true ? 'as configured'
+    : m === false ? `not the ${basis.toLowerCase()} tier` : 'no configured intent')
   return jsx(Card, {
     title: 'Which tier is serving each role',
-    desc: 'Most-used tier per agent role, against the tier the configuration intends. A mismatch is not automatically wrong — the local tier being online, or a task escalating, both legitimately change it — but it should be deliberate.',
+    desc: `Most-used tier per agent role, against the tier the configuration intends with ${basis.toLowerCase()}. A mismatch is not automatically wrong — a task escalating, or Basalt going offline mid-run, both legitimately change it — but it should be deliberate.`,
     children: jsx('div', {
       style: { display: 'grid', gap: '10px', gridTemplateColumns: 'repeat(auto-fit, minmax(190px, 1fr))' },
       children: roles.map((r) =>
@@ -1215,7 +1226,7 @@ function OrchestratePage({ ctx }) {
 
       view === 'overview' && jsxs('div', {
         children: [
-          jsx(RoleStrip, { roles: data?.roles }),
+          jsx(RoleStrip, { roles: data?.roles, intentState: data?.role_intent_state }),
           jsx(OverviewView, { data, probe }),
         ],
       }),

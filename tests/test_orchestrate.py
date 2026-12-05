@@ -207,9 +207,16 @@ class TestDashboardAggregate(unittest.TestCase):
         self.assertFalse(ledger_check["ok"], "ledger_present must fail when empty")
 
     def test_role_matrix_maps_roles_to_tiers(self) -> None:
-        """The strip must show which tier actually served each role, and the intended one."""
+        """The strip must show which tier actually served each role, and the intended one.
+
+        The intent depends on Basalt's state: online uses `role_default_tiers`, offline uses
+        `offline_role_tiers`. Comparing always against the offline map marked a coder correctly
+        served by local Basalt as "not the configured tier".
+        """
         agg = self._agg()
-        roles = {r["role"]: r for r in agg.overview()["roles"]}
+
+        # Basalt OFFLINE: the intent is the offline fallback map (scout -> flint).
+        roles = {r["role"]: r for r in agg.overview(basalt_online=False)["roles"]}
         self.assertIn("scout", roles)
         # The fixture has two scout route events: one on flint (with the offline reroute flag) and
         # one on local. Both are scout work, so tasks is 2 — this asserts the aggregation counts
@@ -218,8 +225,15 @@ class TestDashboardAggregate(unittest.TestCase):
         self.assertEqual(roles["scout"]["reroutes"], 1)
         # flint and local tie at 1 each; most_common returns the first seen (flint).
         self.assertIn(roles["scout"]["tier"], {"flint", "qwen4x4", "swiftx1"})
-        # No config.yaml in the fixture, so the built-in intent applies (scout -> flint).
         self.assertEqual(roles["scout"]["intended_tier"], "flint")
+        self.assertEqual(roles["scout"]["intent_state"], "offline")
+
+        # Basalt ONLINE: the intent is the online default map, not the offline fallback. A scout
+        # served locally IS as configured, so it must not be flagged.
+        online = {r["role"]: r for r in agg.overview(basalt_online=True)["roles"]}
+        self.assertEqual(online["scout"]["intent_state"], "online")
+        self.assertEqual(online["scout"]["intended_tier"], "qwen4x4")
+        self.assertIs(online["scout"]["matches_intended"], online["scout"]["tier"] == "qwen4x4")
 
     def test_role_matrix_derives_role_from_label(self) -> None:
         """A route event with no agent_role must still be attributed, via its label."""
