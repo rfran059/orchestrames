@@ -18,18 +18,48 @@ from typing import Any
 from unittest import mock
 
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
+
+# Import the plugin from THIS directory, whatever the directory is called and whatever
+# `orchestrate` happens to be on sys.path. The suite used to do sys.path.insert(parent) and
+# `import orchestrate`, which silently resolved to an INSTALLED copy whenever the repo directory
+# was not named `orchestrate` — so a run could exercise code other than the one being edited
+# (measured: 25 spurious failures from a clone named `_final_check`).
+import importlib.util as _ilu  # noqa: E402
+
+_INIT = PLUGIN_ROOT / "__init__.py"
+assert _INIT.exists(), f"not a plugin package: {_INIT}"
+
 if str(PLUGIN_ROOT.parent) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT.parent))
 
-import orchestrate
-from orchestrate import gitstate, rules
-from orchestrate.commands import OrchestrateCommand
-from orchestrate.delegation import DelegationRouteError, OrchestrateDelegationProvider
-from orchestrate.gates import GateHandlers
-from orchestrate.health import BasaltHealthMonitor
-from orchestrate.runtime import OrchestrateRuntime
-from orchestrate.settings import load_settings
-from orchestrate.store import OrchestrateStore
+if PLUGIN_ROOT.name != "orchestrate":
+    _spec = _ilu.spec_from_file_location(
+        "orchestrate", _INIT, submodule_search_locations=[str(PLUGIN_ROOT)]
+    )
+    _mod = _ilu.module_from_spec(_spec)
+    sys.modules["orchestrate"] = _mod
+    _spec.loader.exec_module(_mod)  # type: ignore[union-attr]
+
+import orchestrate  # noqa: E402
+
+# Hard guard: the imported package MUST be this one. A silent mismatch is what let the suite
+# report green against the wrong code.
+_resolved = Path(getattr(orchestrate, "__file__", "") or "").resolve()
+if _resolved != _INIT.resolve():  # pragma: no cover
+    raise RuntimeError(
+        f"tests imported the WRONG copy of the plugin.\n"
+        f"  expected: {_INIT.resolve()}\n"
+        f"  got     : {_resolved}"
+    )
+
+from orchestrate import gitstate, rules  # noqa: E402
+from orchestrate.commands import OrchestrateCommand  # noqa: E402
+from orchestrate.delegation import DelegationRouteError, OrchestrateDelegationProvider  # noqa: E402
+from orchestrate.gates import GateHandlers  # noqa: E402
+from orchestrate.health import BasaltHealthMonitor  # noqa: E402
+from orchestrate.runtime import OrchestrateRuntime  # noqa: E402
+from orchestrate.settings import load_settings  # noqa: E402
+from orchestrate.store import OrchestrateStore  # noqa: E402
 
 
 class FakeState:
