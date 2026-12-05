@@ -176,11 +176,21 @@ def push_authorization_problem(command: str, repo_hint: str | None, approved_sha
             head = gitstate.rev_parse_ref(branch, repo_hint)
             if not head:
                 return f"`{branch}` does not resolve to a commit in the released repository"
-            if not (head.startswith(approved_sha) or approved_sha.startswith(head)):
-                return (
-                    f"the released commit is {approved_sha[:12]}, but `{branch}` points at "
-                    f"{head[:12]}. Push the released commit, or release the new one with sol_check."
-                )
+        else:
+            # `git push` and `git push <remote>` name no branch, so they push whatever the current
+            # HEAD is. Skipping verification here let an unreleased commit ride an old approval —
+            # bind the bare form to HEAD instead of approving it on a guess.
+            head = gitstate.rev_parse_head(repo_hint)
+            if not head:
+                return "the released repository has no HEAD commit to verify against the release"
+        # approved_sha is a full SHA recorded after commit; accept a prefix of it (short SHAs are
+        # legitimate) but never accept a value that merely shares a prefix going the other way.
+        if not (head == approved_sha or head.startswith(approved_sha)):
+            return (
+                f"the released commit is {approved_sha[:12]}, but "
+                f"{'`' + branch + '` points at ' if branch else 'HEAD is '}{head[:12]}. "
+                "Push the released commit, or release the new one with sol_check."
+            )
         return None
     return None
 

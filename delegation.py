@@ -395,7 +395,16 @@ class OrchestrateDelegationProvider(DelegationProvider):
         if store is None:
             return tier, False, {}
 
-        res = store.reserve_tier_slot(tier, cap)
+        try:
+            res = store.reserve_tier_slot(tier, cap)
+        except OSError as exc:
+            # The budget file could not be written (locked, read-only, full disk). Refusing here
+            # would turn a bookkeeping failure into a total dispatch outage, so the free tier is
+            # allowed through and the failure is surfaced in the route metadata instead.
+            return tier, False, {
+                "cap_unenforced": True,
+                "reason": f"could not record the monthly reservation ({type(exc).__name__}: {exc})",
+            }
         if res.get("granted"):
             return tier, False, res
 

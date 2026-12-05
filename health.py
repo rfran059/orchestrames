@@ -64,25 +64,35 @@ class BasaltHealthMonitor:
                 code = getattr(resp, "status", None) or resp.getcode()
                 resp.read(256)
                 elapsed = int((time.monotonic() - start) * 1000)
-                online = 200 <= int(code) < 500
+                # ONLY 2xx counts as ready. A 4xx previously counted as online, so a wrong path
+                # (404), a bad/missing key (401/403), or a busy server (429) all caused "basalt is
+                # up" to be reported and 8 subagents to be dispatched at an endpoint that could not
+                # serve them. A 5xx is equally unusable. Anything else degrades to the offline
+                # reroute (Flint), which is cheap and correct.
+                try:
+                    code_int = int(code) if code is not None else 0
+                except (TypeError, ValueError):
+                    code_int = 0
+                online = 200 <= code_int < 300
                 return ProbeResult(
                     url=url,
                     online=online,
-                    status_code=int(code),
+                    status_code=code_int or None,
                     latency_ms=elapsed,
                     checked_at=time.monotonic(),
                     error="" if online else f"HTTP {code}",
                 )
         except urllib.error.HTTPError as exc:
             elapsed = int((time.monotonic() - start) * 1000)
-            online = 400 <= int(exc.code) < 500
+            # An HTTPError means the server answered with a non-2xx status: reachable, but not
+            # ready to accept tasks. Treat it as offline so routing fails over instead of failing.
             return ProbeResult(
                 url=url,
-                online=online,
+                online=False,
                 status_code=int(exc.code),
                 latency_ms=elapsed,
                 checked_at=time.monotonic(),
-                error="" if online else f"HTTP {exc.code}",
+                error=f"HTTP {exc.code}",
             )
         except Exception as exc:
             elapsed = int((time.monotonic() - start) * 1000)

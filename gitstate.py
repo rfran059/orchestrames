@@ -37,18 +37,31 @@ def resolve_cwd(fallback: str | None = None) -> str:
 
 
 def _run_git(args: list[str], cwd: str, timeout: int = 15) -> subprocess.CompletedProcess[str]:
+    """Run git, converting timeout/OS errors into a failed result instead of raising.
+
+    These helpers run inside pre_tool_call hooks. An escaping TimeoutExpired or FileNotFoundError
+    would surface as a hook exception rather than a decision, so a failure is returned as a
+    non-zero CompletedProcess: callers that compare output treat it as 'cannot verify', which
+    makes the release gate BLOCK (fail closed) rather than crash or quietly allow.
+    """
     env = dict(os.environ)
     env.setdefault("GIT_OPTIONAL_LOCKS", "0")
-    return subprocess.run(
-        ["git", *args],
-        cwd=cwd,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=timeout,
-        env=env,
-    )
+    try:
+        return subprocess.run(
+            ["git", *args],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            env=env,
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        # subprocess.CompletedProcess still carries the fields callers read (returncode/stdout).
+        return subprocess.CompletedProcess(
+            args=["git", *args], returncode=1, stdout="", stderr=f"git invocation failed: {exc}"
+        )
 
 
 def rev_parse_head(repo_path: str | None = None) -> str | None:
@@ -119,8 +132,17 @@ def _hash_worktree(repo_root: str, hasher: "hashlib._Hash") -> None:
     not — that is what makes the fingerprint independent of `git add`. Untracked files are hashed
     separately because no git command reports them.
     """
-    proc = _run_git(["diff", "HEAD", "--no-color", "--binary"], cwd=repo_root)
+    proc = _run_git(
+        ["-c", "diff.ignoreSubmodules=none", "diff", "HEAD", "--no-color", "--binary"],
+        cwd=repo_root,
+    )
     hasher.update(b"\0WORKTREE-VS-HEAD\0")
+    # A FAILED git invocation also produces empty stdout. Hashing empty output would make a broken
+    # repo look like a clean one and could match a release taken while git was still working, so a
+    # non-zero exit is folded into the hash instead of silently contributing nothing.
+    if proc.returncode != 0:
+        hasher.update(b"<GIT-DIFF-FAILED>")
+        hasher.update(str(proc.returncode).encode("ascii"))
     hasher.update(proc.stdout.encode("utf-8", errors="replace"))
     _hash_untracked_files(repo_root, hasher)
 
@@ -137,11 +159,17 @@ def staged_index_problem(repo_root: str) -> str | None:
     ``git diff --quiet`` (no ``--cached``) is exactly that comparison: "" (empty) means every
     staged path matches its worktree copy.
     """
-    proc = _run_git(["diff", "--quiet", "--no-ext-diff"], cwd=repo_root)
+    # Submodule ignoring would let a staged gitlink differ from the worktree while `git diff`
+    # still exits 0, so the equality this helper claims would not hold. Diff explicitly always.
+    proc = _run_git(
+        ["-c", "diff.ignoreSubmodules=none", "diff", "--quiet", "--no-ext-diff"], cwd=repo_root
+    )
     if proc.returncode == 0:
         return None
     if proc.returncode == 1:
-        changed = _run_git(["diff", "--name-only"], cwd=repo_root).stdout.split()
+        changed = _run_git(
+            ["-c", "diff.ignoreSubmodules=none", "diff", "--name-only"], cwd=repo_root
+        ).stdout.split()
         listed = ", ".join(changed[:5]) or "unknown paths"
         return (
             "the staged content differs from the working tree "

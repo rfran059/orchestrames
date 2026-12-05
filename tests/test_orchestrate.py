@@ -22,7 +22,7 @@ if str(PLUGIN_ROOT.parent) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT.parent))
 
 import orchestrate
-from orchestrate import gitstate
+from orchestrate import gitstate, rules
 from orchestrate.commands import OrchestrateCommand
 from orchestrate.delegation import DelegationRouteError, OrchestrateDelegationProvider
 from orchestrate.gates import GateHandlers
@@ -899,14 +899,27 @@ class OrchestrateV3TelemetryTests(unittest.TestCase):
         )
         self.assertNotIn(r["model"], {"recursive/flint-v1.1:free", "reflection/beam-contributor:free"})
 
-        # already-vision-capable tiers: deepseek is trusted statically; local is probed, and with
-        # no reachable Basalt it must NOT be assumed capable (that assumption sent an image to a
-        # text-only quant and the child had to decode the PNG by hand).
+        # already-vision-capable tiers: deepseek is trusted statically; local is probed, and when
+        # the probe cannot CONFIRM image support it must not be assumed capable (that assumption
+        # sent an image to a text-only quant and the child had to decode the PNG by hand).
+        # The probe reads basalt_health_url directly, so point it at a closed port: this asserts
+        # the unconfirmed case deterministically instead of depending on a live dev server.
         seen.clear()
         r = provider.route_task({"tier": "deepseek", "goal": "look", "vision_required": True}, cfg)
         self.assertFalse(seen[-1]["vision_rerouted"], "deepseek")
+
+        unconfirmed_cfg = {
+            "delegation": {
+                "backend": "orchestrate",
+                "backends": {
+                    "orchestrate": {"basalt_health_url": "http://127.0.0.1:9/v1/models"}
+                },
+            }
+        }
         seen.clear()
-        r = provider.route_task({"tier": "local", "goal": "look", "vision_required": True}, cfg)
+        r = provider.route_task(
+            {"tier": "local", "goal": "look", "vision_required": True}, unconfirmed_cfg
+        )
         self.assertTrue(seen[-1]["vision_rerouted"], "local must be probed, not assumed")
         self.assertEqual(r["model"], "deepseek/deepseek-v4.1-flash")
 
@@ -1641,16 +1654,228 @@ class TestGateScope(unittest.TestCase):
         self.assertIsNotNone(blocked2, "a newly staged file after release must void it")
         self.assertEqual(blocked2["action"], "block")
 
+    def test_git_failure_blocks_the_commit_instead_of_allowing_it(self) -> None:
+        """A FAILED git diff must not hash identically to a SUCCESSFUL empty diff.
+
+        ``_hash_worktree`` hashed ``git diff HEAD`` stdout unconditionally. A failed git
+        invocation also yields empty stdout, so "git could not tell us what changed" collapsed
+        into "nothing changed" — the classic fail-open. The failure is now folded into the hash.
+        """
+        from orchestrate import gitstate as gs
+
+        repo = self.tmp / "failopen_repo"
+        repo.mkdir()
+
+        def git(*args: str) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True, text=True)
+
+        git("init", "-q", "-b", "main")
+        git("config", "user.email", "t@t.t")
+        git("config", "user.name", "t")
+        (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+        git("add", "-A")
+        git("commit", "-qm", "init")
+
+        # Clean tree: a SUCCESSFUL diff that legitimately reports nothing.
+        h_clean = hashlib.sha256()
+        gs._hash_worktree(str(repo), h_clean)
+
+        # Same repo, but git fails and emits empty stdout — indistinguishable from "clean".
+        real = gs._run_git
+
+        def broken(args, cwd, timeout=15):
+            if "diff" in args:
+                return subprocess.CompletedProcess(
+                    args=args, returncode=128, stdout="", stderr="fatal: simulated failure"
+                )
+            return real(args, cwd, timeout)
+
+        h_broken = hashlib.sha256()
+        gs._run_git = broken
+        try:
+            gs._hash_worktree(str(repo), h_broken)
+        finally:
+            gs._run_git = real
+
+        self.assertNotEqual(
+            h_clean.hexdigest(), h_broken.hexdigest(),
+            "a failed git diff must not hash the same as a genuine empty diff (fail open)",
+        )
+
+    def test_git_run_never_raises_on_timeout_or_missing_binary(self) -> None:
+        """_run_git runs inside a hook; it must return a failure, never propagate an exception."""
+        from orchestrate import gitstate as gs
+
+        # A non-existent cwd makes subprocess raise, which _run_git must absorb.
+        result = gs._run_git(["status"], cwd=str(self.tmp / "does_not_exist_at_all"))
+        self.assertIsInstance(result, subprocess.CompletedProcess)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "")
+
+    def test_bare_push_without_branch_is_bound_to_head(self) -> None:
+        """`git push` names no branch, so it pushes HEAD.
+
+        The bare form used to skip SHA verification entirely (branch was None), letting an
+        unreleased newer commit ride an old approval.
+        """
+        repo = self.tmp / "barepush_repo"
+        repo.mkdir()
+
+        def git(*args: str) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True, text=True)
+
+        git("init", "-q", "-b", "main")
+        git("config", "user.email", "t@t.t")
+        git("config", "user.name", "t")
+        (repo / "a.py").write_text("x = 1\n", encoding="utf-8")
+        git("add", "-A")
+        git("commit", "-qm", "one")
+        approved = git("rev-parse", "HEAD").stdout.strip()
+
+        # A newer, UNRELEASED commit on top.
+        (repo / "a.py").write_text("x = 2\n", encoding="utf-8")
+        git("add", "-A")
+        git("commit", "-qm", "two")
+
+        # `git push` and `git push origin` must both be refused now.
+        for cmd in ("git push", "git push origin"):
+            problem = rules.push_authorization_problem(cmd, str(repo), approved)
+            self.assertIsNotNone(problem, f"`{cmd}` pushed unreleased HEAD without authorization")
+
+        # And the exact released SHA is still allowed when it IS head.
+        head_now = git("rev-parse", "HEAD").stdout.strip()
+        self.assertIsNone(rules.push_authorization_problem("git push", str(repo), head_now))
+
+    def test_push_does_not_accept_a_longer_or_unrelated_sha(self) -> None:
+        """Approval must not be satisfied by a SHA that isn't the pushed commit.
+
+        A SHORT sha that genuinely prefixes the head is legitimate and must be allowed; what must
+        NOT be allowed is a value longer than the head, or an unrelated commit. The old check used
+        ``approved.startswith(head)`` too, which let a fabricated longer string authorize a push.
+        """
+        repo = self.tmp / "prefix_repo"
+        repo.mkdir()
+
+        def git(*args: str) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True, text=True)
+
+        git("init", "-q", "-b", "main")
+        git("config", "user.email", "t@t.t")
+        git("config", "user.name", "t")
+        (repo / "a.py").write_text("x = 1\n", encoding="utf-8")
+        git("add", "-A")
+        git("commit", "-qm", "one")
+        real_head = git("rev-parse", "HEAD").stdout.strip()
+
+        # A genuine short prefix of this commit IS that commit — allowed, by design.
+        self.assertIsNone(
+            rules.push_authorization_problem("git push origin main", str(repo), real_head[:7])
+        )
+        # Longer than the head: cannot be a prefix of it, so it must be refused.
+        self.assertIsNotNone(
+            rules.push_authorization_problem("git push origin main", str(repo), real_head + "ffff")
+        )
+        # An unrelated commit id must be refused.
+        self.assertIsNotNone(
+            rules.push_authorization_problem("git push origin main", str(repo), "0" * 40)
+        )
+
+    def test_health_treats_non_2xx_as_offline(self) -> None:
+        """A reachable-but-not-ready endpoint must route AWAY from Basalt, not toward it.
+
+        4xx used to count as online (both in the urllib-error path and the success path), so a
+        wrong path, an auth failure, or a rate limit reported Basalt as up and dispatched local
+        work at an endpoint that could not serve it.
+        """
+        import http.server as hs
+        import socketserver
+        import threading
+
+        class Handler(hs.BaseHTTPRequestHandler):
+            code = 404
+
+            def do_GET(self):  # noqa: N802
+                self.send_response(Handler.code)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"error":"nope"}')
+
+            def log_message(self, *a):  # silence
+                return
+
+        srv = socketserver.TCPServer(("127.0.0.1", 0), Handler)
+        port = srv.server_address[1]
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        try:
+            monitor = BasaltHealthMonitor()
+            for code in (404, 401, 403, 429):
+                Handler.code = code
+                monitor.invalidate()
+                res = monitor.check(f"http://127.0.0.1:{port}/v1/models", force=True, timeout_s=2.0)
+                self.assertFalse(res.online, f"HTTP {code} must not count as online")
+                self.assertEqual(res.status_code, code)
+
+            # And a genuine 200 is still online.
+            Handler.code = 200
+            monitor.invalidate()
+            res = monitor.check(f"http://127.0.0.1:{port}/v1/models", force=True, timeout_s=2.0)
+            self.assertTrue(res.online, "HTTP 200 must count as online")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            thread.join(timeout=2)
+
+    def test_monthly_cap_disk_failure_does_not_break_dispatch(self) -> None:
+        """A locked/unwritable budget file must not become a total dispatch outage.
+
+        ``reserve_tier_slot`` raises PermissionError after retrying; that used to escape
+        ``_apply_monthly_cap`` and fail the whole route, so a bookkeeping problem stopped all work.
+        """
+        from orchestrate.health import ProbeResult
+
+        cfg = {
+            "delegation": {
+                "backend": "orchestrate",
+                "backends": {
+                    "orchestrate": {
+                        "free_tier_monthly_cap": {"flint": 5},
+                        "free_tier_cap_overflow": "deepseek",
+                    }
+                },
+            }
+        }
+        health = BasaltHealthMonitor()
+        health.check = lambda *a, **k: ProbeResult(
+            url="x", online=False, status_code=None, latency_ms=1, checked_at=0.0, error="off"
+        )
+        store = mock.MagicMock()
+        store.reserve_tier_slot.side_effect = PermissionError("budget.json is locked")
+        provider = OrchestrateDelegationProvider(health=health, quota=store)
+
+        # Must NOT raise: the free tier is still usable, the cap is simply unenforced for now.
+        r = provider.route_task({"agent_role": "coder", "goal": "do work"}, cfg)
+        self.assertEqual(r["model"], "recursive/flint-v1.1:free")
+
     def test_probe_offline_reports_the_effective_route_map(self) -> None:
-        """The probe must name the routes actually in force, including operator overrides."""
+        """The probe must name the routes actually in force, including operator overrides.
+
+        Basalt is force-marked OFFLINE here: this asserts the message content, so it must not
+        depend on whether a real server happens to be listening on the dev machine.
+        """
         from orchestrate.commands import OrchestrateCommand
+        from orchestrate.health import ProbeResult
         from orchestrate.settings import load_settings as _ls
 
         settings = _ls(None)
+        health = BasaltHealthMonitor()
+        health.check = lambda url, **kw: ProbeResult(
+            url=url, online=False, status_code=None, latency_ms=1, checked_at=0.0, error="forced offline"
+        )
         cmd = OrchestrateCommand(
             store=self.store,
             get_settings=lambda: settings,
-            health=BasaltHealthMonitor(),
+            health=health,
         )
         out = cmd.handle("probe", conversation_id="c-probe")
         self.assertIn("Basalt OFFLINE", out)
