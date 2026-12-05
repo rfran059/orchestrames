@@ -12,9 +12,14 @@ TWO THINGS MAKE THE ARITHMETIC NON-OBVIOUS, and getting either wrong misstates s
    weekend are off-peak. Every advertised rate is the OFF-PEAK rate. So each call must be priced by
    its own timestamp, not at one flat rate.
 
-2. THE MOAT / GOAT MEMBER DISCOUNT. A GOAT member pays 40% of list (60% off). This applies to the
-   list rate *before* the peak multiplier, i.e. a peak member call costs 2 x 0.4 = 0.8x list
-   off-peak.
+2. THE MEMBER DISCOUNT. This account pays 40% of list (60% off), applied to the list rate *before*
+   the peak multiplier, so a peak member call costs 2 x 0.4 = 0.8x the off-peak list rate.
+
+   SCOPE, and why the provider's Usage page reads higher: this prices only the calls Command Code
+   bills AND that Hermes recorded in its own telemetry. Work done outside a Hermes session (the
+   `cmd` CLI directly, other tools) is invisible here, and the free tiers (flint, beam) bill at $0
+   so they are not priced. The number is a floor on spend, not a reconciliation against the
+   provider.
 
 Rates are per 1M tokens and are off-peak list, straight off commandcode.ai's pricing page.
 """
@@ -88,6 +93,15 @@ def _ts_to_dt(value: Any) -> datetime | None:
         return datetime.fromtimestamp(float(value), tz=timezone.utc)
     except (TypeError, ValueError, OSError):
         return None
+
+
+def _api_call_count(rows: Iterable[Mapping[str, Any]]) -> int:
+    """Total api_call rows, so the priced and unpriced buckets sum to it by construction."""
+    return sum(
+        1 for r in rows
+        if str(r.get("type") or "api_call") == "api_call"
+        and _ts_to_dt(r.get("ts")) is not None
+    )
 
 
 def _list_only(rows: Iterable[Mapping[str, Any]], start: datetime, now: datetime,
@@ -193,5 +207,9 @@ def summarise(
         "usd_last_24h": round(buckets["last_24h"], 4),
         "tokens_month": tokens,
         "unknown_models": sorted(unknown_models),
+        # Calls on models this module has no rate card for. Not a cost and not a defect: the free
+        # tiers bill at zero and the local Basalt / Codex plan models are not Command Code spend at
+        # all. Counted so the priced figure is not mistaken for the whole traffic.
+        "calls_unpriced": max(0, _api_call_count(rows) - calls),
         "now": now.isoformat(),
     }

@@ -1082,7 +1082,7 @@ function PaidAllowancesCard({ cc, codex, caps }) {
         jsx('span', { style: { ...S.mono, fontWeight: 600, fontSize: '12px' }, children: ccCap.tier || 'deepseek' }),
         jsx('span', { style: S.pill(billingTone('metered')), children: 'metered' }),
         jsx('span', { style: { fontSize: '11px', color: C.muted, flex: 1 },
-          children: `Hermes' own orchestrator traffic, priced from our token ledger (GOAT rate, peak-aware). It cannot see Command Code CLI use, so the provider's Usage page will read higher.` }),
+          children: `Hermes' own orchestrator traffic, priced from our token ledger at member rates, peak-aware. A floor, not a reconciliation: work done outside a Hermes session is invisible here, so the provider's Usage page will read higher.` }),
       ] }),
       jsxs('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'baseline' }, children: [
         jsxs('span', { style: { fontSize: '11px', color: C.muted }, children: [
@@ -1097,7 +1097,10 @@ function PaidAllowancesCard({ cc, codex, caps }) {
         jsx('span', { children: `last 5 hours ${usd(cc.usd_window_5h)}` }),
         jsx('span', { children: `last 24h ${usd(cc.usd_last_24h)}` }),
         cc.usd_month_list != null && jsx('span', { children: `at list rates ${usd(cc.usd_month_list)}` }),
-        jsx('span', { children: `${num(cc.calls_month)} calls${cc.peak_calls_month ? ` · ${num(cc.peak_calls_month)} at peak` : ' · none at peak'}` }),
+        jsx('span', {
+          children: `${num(cc.calls_month)} billed calls${cc.peak_calls_month ? ` · ${num(cc.peak_calls_month)} at peak` : ' · none at peak'}`
+            + (cc.calls_unpriced ? ` · ${num(cc.calls_unpriced)} more on free/local models (not billed)` : ''),
+        }),
       ] }),
     ] }, 'cc'))
   } else {

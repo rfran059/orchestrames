@@ -983,6 +983,36 @@ class TestDashboardAggregate(unittest.TestCase):
         self.assertEqual(names, {"qwen4x4", "swiftx1"})
         self.assertIn("deepseek", cap["overflow_targets"])
 
+    def test_pricing_reports_what_it_did_not_price(self) -> None:
+        """The cost figure must be self-describing about its scope.
+
+        Only Command Code models are priced. Local Basalt and the Codex plan are not Command Code
+        spend, and flint/beam bill at zero, so they are legitimately excluded — but a bare price
+        invites the reader to assume it covers everything. `calls_unpriced` makes the exclusion
+        visible, and `unknown_models` names anything that looked billable but had no rate card.
+        """
+        from datetime import datetime, timezone
+        p = self._pricing()
+        now = datetime(2026, 12, 10, 12, tzinfo=timezone.utc)
+        ts = now.timestamp()
+        rows = [
+            {"type": "api_call", "ts": ts, "model": "deepseek/deepseek-v4.1-flash",
+             "in_new": 1_000_000, "cache_read": 0, "out": 0},
+            {"type": "api_call", "ts": ts, "model": "qwen4-35b-a3b-np4-512k",
+             "in_new": 5000, "cache_read": 0, "out": 100},
+            {"type": "api_call", "ts": ts, "model": "gpt-6.2-sol",
+             "in_new": 5000, "cache_read": 0, "out": 100},
+            {"type": "api_call", "ts": ts, "model": "deepseek/never-heard-of-it",
+             "in_new": 5000, "cache_read": 0, "out": 100},
+        ]
+        out = p.summarise(rows, now=now)
+        self.assertEqual(out["calls_month"], 1, "only the priced Command Code model counts")
+        self.assertEqual(out["calls_unpriced"], 3, "the rest must be counted as unpriced")
+        self.assertIn("deepseek/never-heard-of-it", out["unknown_models"])
+        self.assertGreater(out["usd_month"], 0)
+        # list must exceed member by exactly the inverse of the discount
+        self.assertAlmostEqual(out["usd_month_list"] / out["usd_month"], 1 / 0.40, places=2)
+
     def test_desktop_plugin_uses_only_allowed_imports(self) -> None:
         """A runtime desktop plugin may import ONLY '@hermes/plugin-sdk' and 'react'.
 
