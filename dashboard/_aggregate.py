@@ -313,15 +313,19 @@ def read_state() -> dict[str, Any]:
 
 # ---------------------------------------------------------------------------------------- views
 
-def _route_rows(ledger: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    """One row per (tier, model) seen in `route` events, with counts and timing."""
+def _route_rows(ledger: Iterable[Mapping[str, Any]],
+                settings: Mapping[str, Any] | None = None) -> list[dict[str, Any]]:
+    """One row per (tier, model) with recorded dispatches, restricted to tiers that EXIST.
+
+    Only current configuration is shown. A historical row for a tier or model the config no longer
+    declares is dropped: the Routes table answers "what is dispatching now", and a retired tier
+    sitting in it reads as if that route were still live. `settings=None` keeps every row (used by
+    tests and by callers that want the raw history).
+    """
     agg: dict[tuple[str, str], dict[str, Any]] = {}
     for ev in ledger:
         if ev.get("event") != "route":
             continue
-        # Retired tier names are mapped to their current equivalent BEFORE grouping, so historical
-        # rows join the current tier instead of sitting in a row that no longer exists. Without this
-        # the table shows `local` and `qwen4x4` as two separate tiers for the same hardware.
         tier = LEGACY_TIER_NAMES.get(
             str(ev.get("tier") or "?").lower(), str(ev.get("tier") or "?")
         )
@@ -348,8 +352,27 @@ def _route_rows(ledger: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
         if ts is not None and (row["last_ts"] is None or ts > row["last_ts"]):
             row["last_ts"] = ts
 
+    # Which (tier, model) pairs the CURRENT config declares. A tier that exists but whose recorded
+    # model predates a model swap is still shown — that traffic really went somewhere — but a tier
+    # the config no longer declares is not.
+    live_tiers: set[str] | None = None
+    if settings is not None:
+        declared = {
+            str(t.get("name")) for t in (settings.get("tiers") or []) if t.get("name")
+        }
+        # An empty set means "unknown", not "nothing is valid" — filtering against it would hide
+        # every route on a config-less install.
+        live_tiers = declared or None
+
     out = []
     for row in agg.values():
+        if live_tiers is not None:
+            if row["tier"] not in live_tiers:
+                continue
+            # A tier that exists but whose recorded model predates a model swap is history, not a
+            # current route. Showing it implies the tier still serves that model.
+            if _tier_model(settings, row["tier"]) != row["model"]:
+                continue
         out.append({
             "tier": row["tier"],
             "model": row["model"],
@@ -360,9 +383,96 @@ def _route_rows(ledger: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
             "escalations": row["escalations"],
             "last_used": _fmt_iso(row["last_ts"]),
             "top_label": row["labels"].most_common(1)[0][0] if row["labels"] else "",
+            # True when this row's model is not what the tier currently points at, so the table can
+            # say "superseded" instead of implying the tier still serves this model.
+            "model_current": (
+                None if settings is None else _tier_model(settings, row["tier"]) == row["model"]
+            ),
         })
     out.sort(key=lambda r: (-r["dispatches"], r["tier"]))
     return out
+
+
+def _tier_model(settings: Mapping[str, Any], tier: str) -> str | None:
+    for t in (settings.get("tiers") or []):
+        if str(t.get("name")) == tier:
+            return str(t.get("model") or "") or None
+    return None
+
+
+def _dispatches(ledger: Iterable[Mapping[str, Any]],
+                settings: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """Completed / failed / interrupted counts, plus duration and success rate.
+
+    The hook payload is `child_status` / `child_role` / `child_summary`, NOT the `status` /
+    `agent_role` names this plugin read — so every outcome was recorded as an anonymous row with no
+    status at all, and the tab had nothing to show. Both spellings are accepted here.
+    """
+    total = completed = failed = interrupted = unknown = 0
+    durations: list[int] = []
+    by_role: Counter = Counter()
+    fail_roles: Counter = Counter()
+    recent: list[dict[str, Any]] = []
+
+    for ev in ledger:
+        if ev.get("event") != "subagent_stop":
+            continue
+        total += 1
+        status = str(ev.get("child_status") or ev.get("status") or "").strip().lower()
+        role = str(ev.get("child_role") or ev.get("agent_role") or "").strip().lower()
+        duration = ev.get("duration_ms")
+        try:
+            duration_ms = int(duration) if duration is not None else 0
+        except (TypeError, ValueError):
+            duration_ms = 0
+        if duration_ms > 0:
+            durations.append(duration_ms)
+        if status in ("ok", "success", "completed", "complete", "done"):
+            completed += 1
+        elif not status:
+            # No status recorded: the hook did not receive `child_status`. Counting that as success
+            # reported a 100% completion rate on traffic where nothing was known.
+            unknown += 1
+        elif status in ("interrupted", "cancelled", "canceled", "aborted"):
+            # Interrupted is NOT success: the child stopped before finishing. Counting it as
+            # success hid exactly the failure mode that made "heavy delegation" look fine.
+            interrupted += 1
+        else:
+            failed += 1
+        if role:
+            by_role[role] += 1
+            if status and status not in ("", "ok", "success", "completed", "complete", "done"):
+                fail_roles[role] += 1
+        recent.append({
+            "ts": _fmt_iso(ev.get("ts")),
+            "role": role or None,
+            "status": status or "unknown",
+            "duration_ms": duration_ms or None,
+        })
+
+    # Dispatches routed but with no matching stop event: the child never reported back. This is the
+    # gap that makes "17 routed, 16 stopped" invisible.
+    routed = sum(1 for ev in ledger if ev.get("event") == "route")
+    return {
+        "routed": routed,
+        "stopped": total,
+        "completed": completed,
+        "failed": failed,
+        "interrupted": interrupted,
+        "unknown_status": unknown,
+        "silent": max(0, routed - total),
+        # Rate over KNOWN outcomes only. Dividing by every stop event would treat an unrecorded
+        # status as a failure and vice versa, so the denominator excludes them and says so.
+        "success_pct": (
+            round((completed / (completed + failed + interrupted)) * 100.0, 1)
+            if (completed + failed + interrupted) else None
+        ),
+        "avg_duration_ms": int(sum(durations) / len(durations)) if durations else None,
+        "slowest_ms": max(durations) if durations else None,
+        "by_role": dict(by_role),
+        "fail_by_role": dict(fail_roles),
+        "recent": recent[-40:][::-1],
+    }
 
 
 def _timeline(ledger: Iterable[Mapping[str, Any]], limit: int = 200) -> list[dict[str, Any]]:
@@ -443,17 +553,17 @@ def _budget_view(budget: Mapping[str, Any], settings: Mapping[str, Any],
         # not a cap.
         reserved = int(used_map.get(tier, 0) or 0)
         dispatched = int(lifetime_map.get(tier, 0) or 0)
+        # ONE number: every dispatch this tier ever made, whether or not the monthly counter was
+        # running at the time. Two counters shown side by side (reserved vs dispatched) asked the
+        # reader to reconcile them; the provider bills the requests either way, so the total is the
+        # only figure that matters.
         used = max(reserved, dispatched)
         tiers.append({
             "tier": tier,
-            "reserved": used,
+            "used": used,
             "cap": cap,
             "pct": round((used / cap) * 100.0, 1) if cap else 0.0,
-            "dispatched_lifetime": dispatched,
             "exhausted": bool(cap and used >= cap),
-            # Dispatch count that the reservation counter never recorded. Kept visible so the
-            # difference between the two counters stays explicable rather than looking like a bug.
-            "unmetered_dispatches": max(0, dispatched - reserved),
         })
 
     daily = budget.get("daily") or {}
@@ -483,8 +593,16 @@ def _health(settings: Mapping[str, Any], budget: Mapping[str, Any],
     caps = settings.get("free_tier_monthly_cap") or {}
     checks: list[dict[str, Any]] = []
 
-    def add(check_id: str, label: str, ok: bool, detail: str) -> None:
-        checks.append({"id": check_id, "label": label, "ok": bool(ok), "detail": detail})
+    def add(check_id: str, label: str, ok: bool, detail: str,
+            advisory: bool = False) -> None:
+        """Record one invariant.
+
+        ``advisory`` marks a check that reports a fact without failing health — a small ledger or an
+        unconfigured tier list is not a defect, so it must not raise an error banner that implies
+        something is broken.
+        """
+        checks.append({"id": check_id, "label": label, "ok": bool(ok),
+                       "detail": detail, "advisory": bool(advisory)})
 
     # 1. Every routed tier is a CONFIGURED tier. Checking against the escalation ladder was too
     #    strict: an operator may add a tier that is not on the ladder (a vision-capable local
@@ -571,10 +689,97 @@ def _health(settings: Mapping[str, Any], budget: Mapping[str, Any],
     add("lane_reason_recorded", "High-lane conversations record why they were raised",
         not stuck, ("missing reason: " + ", ".join(stuck[:3])) if stuck else "all recorded")
 
-    failed = [c for c in checks if not c["ok"]]
+    # --- fine-grained plumbing checks ---------------------------------------------------------
+    # These assert the pieces that silently degrade: an accounting counter that stopped moving, a
+    # hook that stopped receiving its payload, a router that stopped recording what it chose.
+
+    # 8. Every configured tier names a model. A tier with no model routes nowhere.
+    modelless = [
+        str(t.get("name")) for t in (settings.get("tiers") or [])
+        if t.get("name") and not t.get("model")
+    ]
+    add("tiers_have_models", "Every configured tier names a model",
+        not modelless, ("missing model: " + ", ".join(modelless)) if modelless else "all named")
+
+    # 9. Every role's intended tier exists in this config. A role pointing at a retired tier would
+    #    fall back silently — correct at dispatch, but the config is wrong and should say so.
+    configured = {str(t.get("name")) for t in (settings.get("tiers") or []) if t.get("name")}
+    dangling = sorted({
+        f"{role}->{tier}"
+        for mapping in (settings.get("role_default_tiers") or {},
+                        settings.get("offline_role_tiers") or {})
+        for role, tier in mapping.items()
+        if tier and str(tier) not in configured
+    })
+    add("roles_resolve", "Every role maps to a configured tier",
+        (not dangling) or not configured,
+        ("dangling: " + ", ".join(dangling)) if dangling
+        else ("all resolve" if configured else "no tiers configured — not checked"))
+
+    # 10. Subagent outcomes are being RECORDED, not just counted. Empty statuses mean the hook is
+    #     not receiving `child_status`, which is how the completed/failed panel went blank.
+    stops = [ev for ev in ledger if ev.get("event") == "subagent_stop"]
+    statueless = [ev for ev in stops
+                  if not (ev.get("child_status") or ev.get("status"))]
+    add("subagent_status_recorded", "Subagent outcomes record a status",
+        not statueless,
+        (f"{len(statueless)}/{len(stops)} stop events have no status")
+        if statueless else (f"{len(stops)} recorded" if stops else "no stops yet"))
+
+    # 11. Routed vs stopped. A dispatch with no stop event means a child never reported back.
+    routed_n = sum(1 for ev in ledger if ev.get("event") == "route")
+    silent = max(0, routed_n - len(stops))
+    add("dispatch_matches_stop", "Every routed dispatch has a completion event",
+        silent == 0,
+        (f"{silent} routed with no stop event") if silent
+        else (f"{routed_n} routed, all accounted for" if routed_n else "nothing routed yet"),
+        advisory=routed_n < 20)
+
+    # 12. Route events name their tier and model. Missing values make every table row '?'.
+    vague = [
+        ev for ev in ledger
+        if ev.get("event") == "route"
+        and (not ev.get("tier") or ev.get("model") in (None, "", "?"))
+    ]
+    add("routes_fully_described", "Route events record their tier and model",
+        not vague, (f"{len(vague)} route event(s) missing tier or model")
+        if vague else "all described")
+
+    # 13. Monthly counters are only meaningful if they can advance. A tier with dispatches and a
+    #     zero counter means reserve_tier_slot is not being reached.
+    lifetime = budget.get("tier_requests") or {}
+    stalled = sorted(
+        t for t in (settings.get("free_tier_monthly_cap") or {})
+        if int(lifetime.get(t, 0) or 0) > 0
+        and int(((budget.get("tier_requests_month") or {}).get(_month_key()) or {})
+                .get(t, 0) or 0) == 0
+    )
+    add("cap_counter_advancing", "Monthly cap counters advance with dispatch",
+        not stalled,
+        ("stalled for: " + ", ".join(stalled)) if stalled
+        else ("counters moving" if settings.get("free_tier_monthly_cap") else "no caps configured"),
+        advisory=routed_n < 20)
+
+    # 14. The ledger is appendable. A read-only data dir silently stops all recording.
+    try:
+        probe = data_dir()
+        writable = os.access(probe, os.W_OK)
+    except Exception:
+        writable = False
+    add("data_dir_writable", "Plugin data directory is writable",
+        writable, "writable" if writable else "NOT writable — nothing will be recorded")
+
+    # 15. Oversight of the oversight: an all-green panel on a ledger this small is weak evidence.
+    add("evidence_sufficient", "Enough dispatches for the checks to mean something",
+        routed_n >= 20,
+        f"{routed_n} dispatch(es) — invariants are weak evidence below ~20" if routed_n < 20
+        else f"{routed_n} dispatches", advisory=True)
+
+    failed = [c for c in checks if not c["ok"] and not c.get("advisory")]
+    advisory = [c for c in checks if not c["ok"] and c.get("advisory")]
     return {
         "checks": checks,
-        "passed": len(checks) - len(failed),
+        "passed": len(checks) - len(failed) - len(advisory),
         "failed": len(failed),
         "ok": not failed,
         "status": "ok" if not failed else ("warn" if len(failed) <= 2 else "fail"),
@@ -654,7 +859,8 @@ def _alerts(health: Mapping[str, Any], budget: Mapping[str, Any],
     """Conditions an operator should see without opening a specific tab."""
     alerts: list[dict[str, Any]] = []
 
-    failed = [c for c in (health.get("checks") or []) if not c.get("ok")]
+    failed = [c for c in (health.get("checks") or [])
+              if not c.get("ok") and not c.get("advisory")]
     if failed:
         alerts.append({
             "level": "error",
@@ -713,7 +919,7 @@ def overview(basalt_online: bool | None = None) -> dict[str, Any]:
     state = read_state()
     ledger = read_ledger()
 
-    routes = _route_rows(ledger)
+    routes = _route_rows(ledger, settings)
     total_dispatches = sum(r["dispatches"] for r in routes)
     tier_totals = Counter()
     for r in routes:
@@ -753,6 +959,7 @@ def overview(basalt_online: bool | None = None) -> dict[str, Any]:
             "basalt": basalt,
         },
         "roles": _role_matrix(ledger, settings, basalt_online),
+        "dispatches": _dispatches(ledger),
         "role_intent_state": ("online" if basalt_online is True else
                               "offline" if basalt_online is False else "unknown"),
         "alerts": _alerts(health_view, budget_view, settings, routes),

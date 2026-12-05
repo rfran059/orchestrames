@@ -443,11 +443,13 @@ const S = {
   }),
   card: {
     border: `1px solid ${C.border}`, borderRadius: '8px',
-    padding: '14px 16px', marginBottom: '12px', background: C.card,
+    padding: '16px 18px', marginBottom: '14px', background: C.card,
+    // Never let a wide child (a long model id, a table) push the card past the panel edge.
+    minWidth: 0, overflow: 'hidden',
   },
   cardTitle: { fontSize: '12px', fontWeight: 600, marginBottom: '2px' },
   cardDesc: {
-    fontSize: '11px', color: C.muted, marginBottom: '10px', lineHeight: 1.45,
+    fontSize: '11px', color: C.muted, marginBottom: '14px', lineHeight: 1.5,
     // Long descriptions must WRAP inside the card. Without a break opportunity a single long
     // sentence ran past the right border and was clipped.
     overflowWrap: 'anywhere', minWidth: 0,
@@ -457,7 +459,7 @@ const S = {
     gridTemplateColumns: `repeat(auto-fit, minmax(${min}px, 1fr))`,
   }),
   stat: {
-    border: `1px solid ${C.border}`, borderRadius: '7px', padding: '12px 14px',
+    border: `1px solid ${C.border}`, borderRadius: '7px', padding: '13px 15px',
     background: C.card, display: 'flex', flexDirection: 'column', gap: '4px',
     // Grid items default to min-width:auto, so one wide child (a long tier-counts line) forced the
     // card wider than its track and the row overflowed its panel. minWidth:0 lets it shrink.
@@ -489,8 +491,8 @@ const S = {
     color, whiteSpace: 'nowrap',
   }),
   empty: { padding: '22px 8px', textAlign: 'center', color: C.muted, fontSize: '12px' },
-  bar: { height: '5px', borderRadius: '9999px', background: C.border,
-    overflow: 'hidden', marginTop: '5px' },
+  bar: { height: '6px', borderRadius: '9999px', background: C.border,
+    overflow: 'hidden', width: '100%' },
 }
 
 function num(n) {
@@ -899,14 +901,14 @@ function BudgetView({ data }) {
 
       jsx(Card, {
         title: `Monthly free-tier allowances — ${b.month || ''}`,
-        desc: `Resets ${b.resets || '—'}. Reserved counts against the provider's monthly quota. Dispatched is a separate lifetime counter and is legitimately higher for dispatches that predate the cap being configured.`,
+        desc: `Resets ${b.resets || '—'}. One number per tier: every dispatch it has made this year of record, including those made before the cap was configured.`,
         children: tiers.length === 0
           ? jsx(Empty, { children: 'No free-tier caps configured — free tiers are UNMETERED.' })
           : jsx('div', {
-              style: { display: 'flex', flexDirection: 'column', gap: '18px' },
+              style: { display: 'flex', flexDirection: 'column', gap: '20px' },
               children: tiers.map((t) =>
                 jsxs('div', {
-                  style: { display: 'flex', flexDirection: 'column', gap: '7px' },
+                  style: { display: 'flex', flexDirection: 'column', gap: '8px' },
                   children: [
                     jsxs('div', {
                       style: {
@@ -928,23 +930,99 @@ function BudgetView({ data }) {
                           },
                           children: [
                             jsx('span', { style: { fontWeight: 600, fontSize: '13px' },
-                              children: `${t.reserved}/${t.cap}` }),
+                              children: `${t.used}/${t.cap}` }),
                             jsx('span', { style: { color: C.muted }, children: `${pct(t.pct)} of cap` }),
-                            jsxs('span', { style: { color: C.muted, fontSize: '11px' }, children: [
-                              '· ', `${t.dispatched_lifetime} dispatched`,
-                              t.unmetered_dispatches > 0
-                                ? ` · ${t.unmetered_dispatches} pre-cap`
-                                : '',
-                            ] }),
                           ],
                         }),
                       ],
                     }),
-                    jsx(Meter, { used: t.reserved, cap: t.cap }),
+                    jsx(Meter, { used: t.used, cap: t.cap }),
                   ],
                 }, t.tier)
               ),
             }),
+      }),
+
+      jsx(DispatchesCard, { d: data?.dispatches }),
+    ],
+  })
+}
+
+// ------------------------------------------------------------------- completed / failed dispatches
+function DispatchesCard({ d }) {
+  if (!d || !d.stopped) {
+    return jsx(Card, {
+      title: 'Dispatch outcomes',
+      children: jsx(Empty, { children: 'No subagent completions recorded yet.' }),
+    })
+  }
+  const fmtMs = (ms) => {
+    if (!ms) return '—'
+    const s = Math.round(ms / 1000)
+    if (s < 60) return `${s}s`
+    const m = Math.floor(s / 60)
+    return `${m}m ${s % 60}s`
+  }
+  const known = (d.completed || 0) + (d.failed || 0) + (d.interrupted || 0)
+  return jsxs('div', {
+    children: [
+      jsxs('div', {
+        style: S.grid(150),
+        children: [
+          jsx(Stat, { label: 'Routed', value: num(d.routed), note: 'dispatches recorded' }),
+          jsx(Stat, { label: 'Completed', value: num(d.completed), note: `of ${num(d.stopped)} stopped`, color: C.ok }),
+          jsx(Stat, { label: 'Failed', value: num(d.failed), note: d.failed ? 'needs attention' : 'none',
+            color: d.failed ? C.bad : C.ok }),
+          jsx(Stat, { label: 'Interrupted', value: num(d.interrupted), note: 'stopped early',
+            color: d.interrupted ? C.warn : C.ok }),
+          jsx(Stat, {
+            label: 'No status',
+            value: num(d.unknown_status),
+            note: d.unknown_status ? 'outcome not recorded' : 'all recorded',
+            color: d.unknown_status ? C.warn : C.ok,
+          }),
+          jsx(Stat, {
+            label: 'No completion',
+            value: num(d.silent),
+            note: d.silent ? 'routed, never reported' : 'all accounted for',
+            color: d.silent ? C.warn : C.ok,
+          }),
+          jsx(Stat, { label: 'Success', value: d.success_pct == null ? '—' : pct(d.success_pct),
+            note: known ? `over ${num(known)} known` : 'no known outcomes' }),
+          jsx(Stat, { label: 'Avg duration', value: fmtMs(d.avg_duration_ms),
+            note: d.slowest_ms ? `slowest ${fmtMs(d.slowest_ms)}` : 'no timings' }),
+        ],
+      }),
+
+      jsx(Card, {
+        title: 'Recent completions',
+        desc: 'Newest first. "unknown" means the hook did not receive a status for that child — the outcome is genuinely not known, not assumed successful.',
+        children: (d.recent || []).length === 0
+          ? jsx(Empty, { children: 'No completions recorded.' })
+          : jsxs('table', { style: S.table, children: [
+              jsx('thead', { children: jsxs('tr', { children: [
+                jsx('th', { style: S.th, children: 'When' }),
+                jsx('th', { style: S.th, children: 'Role' }),
+                jsx('th', { style: S.th, children: 'Status' }),
+                jsx('th', { style: { ...S.th, textAlign: 'right' }, children: 'Duration' }),
+              ] }) }),
+              jsx('tbody', { children: (d.recent || []).map((e, i) =>
+                jsxs('tr', { children: [
+                  jsx('td', { style: { ...S.td, ...S.mono, color: C.muted }, children: stamp(e.ts) }),
+                  jsx('td', { style: S.td, children: e.role || '—' }),
+                  jsx('td', { style: S.td, children: jsx('span', {
+                    style: S.pill(
+                      /^(ok|success|completed?|done)$/.test(e.status) ? C.ok
+                        : /^(interrupted|cancel)/.test(e.status) ? C.warn
+                        : /^unknown$/.test(e.status) ? C.muted : C.bad
+                    ),
+                    children: e.status,
+                  }) }),
+                  jsx('td', { style: { ...S.tdNum, color: C.muted },
+                    children: fmtMs(e.duration_ms) }),
+                ] }, i)
+              ) }),
+            ] }),
       }),
     ],
   })

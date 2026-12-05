@@ -153,9 +153,13 @@ class TestDashboardAggregate(unittest.TestCase):
         """
         agg = self._agg()
         tiers = {t["tier"]: t for t in agg.overview()["budget"]["tiers"]}
-        self.assertEqual(tiers["flint"]["dispatched_lifetime"], 5)
-        self.assertEqual(tiers["flint"]["reserved"], 5, "pre-cap dispatches must count")
-        self.assertEqual(tiers["flint"]["unmetered_dispatches"], 3)
+        # ONE number per tier: all dispatches, pre-cap included. The separate
+        # reserved/dispatched/pre-cap fields were removed as they asked the reader to reconcile
+        # two counters for the same traffic.
+        self.assertEqual(tiers["flint"]["used"], 5, "pre-cap dispatches must count")
+        self.assertEqual(tiers["flint"]["cap"], 1000)
+        for gone in ("reserved", "dispatched_lifetime", "unmetered_dispatches"):
+            self.assertNotIn(gone, tiers["flint"], f"{gone} should be replaced by `used`")
 
     def test_gates_and_block_counts(self) -> None:
         agg = self._agg()

@@ -379,23 +379,30 @@ class OrchestrateRuntime:
         if not self.store.is_enabled():
             return
         record: dict[str, Any] = {}
-        for key in (
-            "conversation_id",
-            "session_id",
-            "parent_session_id",
-            "task_id",
-            "label",
-            "route",
-            "tier",
-            "agent_role",
-            "model",
-            "provider",
-            "fallback_activated",
-            "status",
-            "duration_ms",
-        ):
-            if key in kwargs and kwargs[key] is not None:
-                record[key] = kwargs[key]
+        # The host's `subagent_stop` payload uses `child_*` names (child_status, child_role,
+        # child_session_id, child_summary) — see agent/subagents/results.py. This hook used to read
+        # `status`/`agent_role`/`session_id`, so every outcome was stored with NO status and the tab
+        # had nothing to report. Both spellings are read; the child_* one is what actually arrives.
+        aliases = {
+            "conversation_id": ("conversation_id",),
+            "session_id": ("session_id", "child_session_id"),
+            "parent_session_id": ("parent_session_id",),
+            "task_id": ("task_id",),
+            "label": ("label",),
+            "route": ("route",),
+            "tier": ("tier",),
+            "agent_role": ("child_role", "agent_role"),
+            "model": ("model",),
+            "provider": ("provider",),
+            "fallback_activated": ("fallback_activated",),
+            "status": ("child_status", "status"),
+            "duration_ms": ("duration_ms",),
+        }
+        for out_key, sources in aliases.items():
+            for src in sources:
+                if kwargs.get(src) is not None:
+                    record[out_key] = kwargs[src]
+                    break
         self.store.append_ledger("subagent_stop", **record)
 
     def tool_orchestrate_lane(self, params: dict[str, Any], **kwargs: Any) -> str:
