@@ -508,6 +508,36 @@ class TestDashboardAggregate(unittest.TestCase):
         self.assertNotIn("timed out", out)
         self.assertIn("Effective offline routes:", out)
 
+    def test_status_dispatch_summary_names_configured_tiers(self) -> None:
+        """The status line must name the CONFIGURED tiers, not a fixed list.
+
+        It was hardcoded as `local/flint/beam/deepseek`, so after the local tiers were renamed every
+        local dispatch disappeared from the line and `local` reported 0 forever — the numbers looked
+        like delegation had stopped when it had not.
+        """
+        from orchestrate.commands import OrchestrateCommand
+        from orchestrate.store import OrchestrateStore
+
+        settings = load_settings({"delegation": {"backends": {"orchestrate": {"tiers": [
+            {"name": "qwen4x4", "provider": "custom:basalt", "model": "qwen4-35b-a3b-np8-512k",
+             "context_length": 524288},
+            {"name": "swiftx1", "provider": "custom:basalt", "model": "swift15-nvfp4-lamina",
+             "context_length": 262144},
+            {"name": "flint", "provider": "commandcode", "model": "recursive/flint-v1.1:free"},
+            {"name": "deepseek", "provider": "commandcode", "model": "deepseek/deepseek-v4.1-flash"},
+        ]}}}})
+        cmd = OrchestrateCommand(
+            store=OrchestrateStore(data_dir=self.tmp / "summary"),
+            get_settings=lambda: settings,
+        )
+        # Retired names fold into the current tier rather than being dropped or shown separately.
+        out = cmd._tier_dispatch_summary(settings, {"local": 6, "deep": 1, "deepseek": 7, "flint": 2})
+        self.assertIn("qwen4x4=7", out)
+        self.assertNotIn("local=", out)
+        self.assertNotIn("deep=", out)
+        self.assertIn("deepseek=7", out)
+        self.assertEqual(cmd._tier_dispatch_summary(settings, {}), "none")
+
     def test_desktop_plugin_uses_only_allowed_imports(self) -> None:
         """A runtime desktop plugin may import ONLY '@hermes/plugin-sdk' and 'react'.
 

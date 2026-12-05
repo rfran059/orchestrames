@@ -194,6 +194,38 @@ class OrchestrateCommand:
         self.store.append_ledger("lane_change", conv_id=conv_id, from_lane=current.get("lane"), to_lane=target, reason="user_command")
         return f"Lane set to '{target}' for session {conv_id}."
 
+    def _tier_dispatch_summary(self, settings: OrchestrateSettings, counts: dict[str, Any],
+                               limit: int = 4) -> str:
+        """Per-tier lifetime dispatch counts, named from the CONFIGURED ladder.
+
+        The counter was hardcoded as `local/flint/beam/deepseek`, so once the local tiers were
+        renamed to qwen4x4/swiftx1 every local dispatch vanished from this line and `local` reported
+        0 forever. Retired names are folded into their current tier so historical counts are not
+        lost, and only tiers with traffic are listed to keep the line short.
+        """
+        merged: dict[str, int] = {}
+        legacy = {"local": "qwen4x4", "deep": "qwen4x4"}
+        for name, value in (counts or {}).items():
+            try:
+                n = int(value)
+            except (TypeError, ValueError):
+                continue
+            if not n:
+                continue
+            key = legacy.get(str(name), str(name))
+            merged[key] = merged.get(key, 0) + n
+        if not merged:
+            return "none"
+        order = [t.get("name") for t in settings.tiers] + ["sol"]
+        ranked = sorted(
+            merged.items(),
+            key=lambda kv: (order.index(kv[0]) if kv[0] in order else len(order), -kv[1]),
+        )
+        shown = [f"{tier}={n}" for tier, n in ranked[:limit]]
+        if len(ranked) > limit:
+            shown.append(f"+{len(ranked) - limit} more")
+        return ", ".join(shown)
+
     def _local_slots(self, tier: str, settings: OrchestrateSettings) -> int:
         """How many channels the local engine serves for this tier.
 
@@ -314,7 +346,7 @@ class OrchestrateCommand:
                 f"push_approved={conv.get('push_approved_sha') or 'none'}",
                 f"  consecutive_failures={conv['consecutive_failures']} | stop_count={conv['stop_count']}",
                 f"Sol: {b.get('summary') or 'uncapped'} | "
-                f"Dispatches (lifetime): local={tc.get('local', 0)}, flint={tc.get('flint', 0)}, beam={tc.get('beam', 0)}, deepseek={tc.get('deepseek', 0)}",
+                f"Dispatches (lifetime): {self._tier_dispatch_summary(settings, tc)}",
             ]
             offline_map = self._format_offline_routes(settings) if not p.online else ""
             if offline_map:
@@ -369,8 +401,7 @@ class OrchestrateCommand:
             f"push_approved={conv.get('push_approved_sha') or 'none'}",
             f"  consecutive_failures={conv['consecutive_failures']} | stop_count={conv['stop_count']}",
             f"Sol: {b.get('summary') or 'uncapped'} | "
-            f"Dispatches (lifetime): local={tc.get('local', 0)}, flint={tc.get('flint', 0)}, "
-            f"beam={tc.get('beam', 0)}, deepseek={tc.get('deepseek', 0)}",
+            f"Dispatches (lifetime): {self._tier_dispatch_summary(settings, tc)}",
         ]
         offline_map = self._format_offline_routes(settings) if not p.online else ""
         if offline_map:
