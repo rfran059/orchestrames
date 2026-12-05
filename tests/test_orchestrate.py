@@ -542,6 +542,40 @@ class TestDashboardAggregate(unittest.TestCase):
         self.assertIn("deepseek=7", out)
         self.assertEqual(cmd._tier_dispatch_summary(settings, {}), "none")
 
+    def test_page_header_and_tabs_are_sticky(self) -> None:
+        """The title and tab bar must stay put while a long view scrolls.
+
+        Scrolling a 15-check health list or a 40-row completion table used to take the navigation
+        off screen with it. Both now live in one `position: sticky` wrapper with an OPAQUE
+        background — without a background the content scrolls visibly through the bar.
+        """
+        text = (PLUGIN_ROOT / "desktop" / "plugin.js").read_text(encoding="utf-8", errors="replace")
+        self.assertIn("sticky: {", text)
+        sticky = text.split("sticky: {", 1)[1].split("}", 1)[0]
+        self.assertIn("position: 'sticky'", sticky)
+        self.assertIn("top: 0", sticky)
+        self.assertIn("background:", sticky, "a sticky bar without a background shows content through it")
+        self.assertIn("zIndex:", sticky, "the bar must paint above the content beneath it")
+        # The tab row must be INSIDE the sticky wrapper, not a sibling that scrolls away.
+        wrapper = text.split("style: S.sticky,", 1)[1].split("error && jsx", 1)[0]
+        self.assertIn("S.tabs", wrapper, "tabs must live inside the sticky header")
+        self.assertIn("Orchestration", wrapper)
+
+    def test_stat_grids_do_not_leave_an_orphan_card(self) -> None:
+        """Eight outcome cards on a 150px grid fit 7 + 1 — the lone card is the layout defect.
+
+        At a 1180px panel a 150px minimum yields seven tracks, so the eighth card wrapped alone and
+        read as a broken layout. The outcome and budget rows now use a width that divides into the
+        panel evenly (4 across, then 4).
+        """
+        text = (PLUGIN_ROOT / "desktop" / "plugin.js").read_text(encoding="utf-8", errors="replace")
+        for fn, expect in (("BudgetView", "S.grid(220)"), ("DispatchesCard", "S.grid(230)")):
+            body = text.split(f"function {fn}(", 1)[1].split("\nfunction ", 1)[0]
+            self.assertIn(expect, body, f"{fn} must use an even-column grid")
+            self.assertNotIn("S.grid(150)", body, f"{fn} orphan-card grid regressed")
+            # Cards are separated by the wrapper's gap, not by a per-card margin that would double it.
+            self.assertIn("flexDirection: 'column', gap:", body)
+
     def test_desktop_plugin_uses_only_allowed_imports(self) -> None:
         """A runtime desktop plugin may import ONLY '@hermes/plugin-sdk' and 'react'.
 

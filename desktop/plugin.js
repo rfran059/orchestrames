@@ -423,6 +423,9 @@ const C = {
   border: 'var(--border, #27272a)',
   card: 'var(--card, transparent)',
   accent: 'var(--accent, rgba(255,255,255,0.06))',
+  // The host paints the app background behind the panel. Needed by the sticky header, which has to
+  // occlude the content scrolling underneath it.
+  bg: 'var(--background, #0a0a0a)',
   ok: '#22c55e',
   warn: '#f59e0b',
   bad: '#ef4444',
@@ -430,7 +433,16 @@ const C = {
 }
 
 const S = {
-  page: { padding: '20px 24px', maxWidth: '1180px', color: C.fg, fontSize: '13px' },
+  page: { padding: '0 24px 24px', maxWidth: '1180px', color: C.fg, fontSize: '13px' },
+  // Sticky header + tab bar. The panel scrolls as one document, so pinning the title and tabs to the
+  // top keeps navigation reachable however far down the view you are. Negative side margins let it
+  // span the page padding so content cannot show past its edges while scrolling.
+  sticky: {
+    position: 'sticky', top: 0, zIndex: 20,
+    background: C.bg,
+    margin: '0 -24px', padding: '20px 24px 0',
+    borderBottom: `1px solid ${C.border}`,
+  },
   header: { display: 'flex', alignItems: 'center', gap: '10px', marginBottom: '4px' },
   h1: { fontSize: '17px', fontWeight: 600, margin: 0 },
   sub: { color: C.muted, fontSize: '12px', marginTop: '2px' },
@@ -443,7 +455,7 @@ const S = {
   }),
   card: {
     border: `1px solid ${C.border}`, borderRadius: '8px',
-    padding: '16px 18px', marginBottom: '14px', background: C.card,
+    padding: '16px 18px', background: C.card,
     // Never let a wide child (a long model id, a table) push the card past the panel edge.
     minWidth: 0, overflow: 'hidden',
   },
@@ -884,9 +896,10 @@ function BudgetView({ data }) {
   const b = data?.budget || {}
   const tiers = b.tiers || []
   return jsxs('div', {
+    style: { display: 'flex', flexDirection: 'column', gap: '14px' },
     children: [
       jsxs('div', {
-        style: S.grid(168),
+        style: S.grid(220),
         children: [
           jsx(Stat, { label: 'Sol today', value: num(b.sol_today), note: b.sol_budget_per_day ? `cap ${b.sol_budget_per_day}` : 'no plugin cap' }),
           jsx(Stat, { label: 'Sol this week', value: num(b.sol_week), note: b.sol_budget_per_week ? `cap ${b.sol_budget_per_week}` : 'no plugin cap' }),
@@ -965,9 +978,10 @@ function DispatchesCard({ d }) {
   }
   const known = (d.completed || 0) + (d.failed || 0) + (d.interrupted || 0)
   return jsxs('div', {
+    style: { display: 'flex', flexDirection: 'column', gap: '14px' },
     children: [
       jsxs('div', {
-        style: S.grid(150),
+        style: S.grid(230),
         children: [
           jsx(Stat, { label: 'Routed', value: num(d.routed), note: 'dispatches recorded' }),
           jsx(Stat, { label: 'Completed', value: num(d.completed), note: `of ${num(d.stopped)} stopped`, color: C.ok }),
@@ -1253,43 +1267,49 @@ function OrchestratePage({ ctx }) {
   return jsxs('div', {
     style: S.page,
     children: [
+      // Title and tab bar are pinned: scrolling a long view must not take navigation with it.
       jsxs('div', {
-        style: { display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '16px' },
+        style: S.sticky,
         children: [
           jsxs('div', {
+            style: { display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '16px' },
             children: [
-              jsxs('div', { style: S.header, children: [
-                jsx('span', {
-                  style: {
-                    width: '8px', height: '8px', borderRadius: '9999px',
-                    background: statusColor(status), flexShrink: 0,
-                  },
-                }),
-                jsx('h1', { style: S.h1, children: 'Orchestration' }),
-              ] }),
-              jsx('div', { style: S.sub, children: data?.generated_at
-                ? `Read-only · updated ${ago(data.generated_at)} · ${data.data_dir || ''}`
-                : 'Read-only · waiting for backend' }),
+              jsxs('div', {
+                children: [
+                  jsxs('div', { style: S.header, children: [
+                    jsx('span', {
+                      style: {
+                        width: '8px', height: '8px', borderRadius: '9999px',
+                        background: statusColor(status), flexShrink: 0,
+                      },
+                    }),
+                    jsx('h1', { style: S.h1, children: 'Orchestration' }),
+                  ] }),
+                  jsx('div', { style: S.sub, children: data?.generated_at
+                    ? `Read-only · updated ${ago(data.generated_at)} · ${data.data_dir || ''}`
+                    : 'Read-only · waiting for backend' }),
+                ],
+              }),
+              jsx(Button, {
+                size: 'sm', variant: 'ghost',
+                onClick: () => { setLoading(true); load(); loadProbe() },
+                style: { fontSize: '11px', height: '24px' },
+                children: loading ? 'Loading…' : 'Refresh',
+              }),
             ],
           }),
-          jsx(Button, {
-            size: 'sm', variant: 'ghost',
-            onClick: () => { setLoading(true); load(); loadProbe() },
-            style: { fontSize: '11px', height: '24px' },
-            children: loading ? 'Loading…' : 'Refresh',
+
+          jsx('div', {
+            style: S.tabs,
+            children: VIEWS.map((v) =>
+              jsx('button', {
+                onClick: () => setView(v.id),
+                style: S.tab(view === v.id),
+                children: v.label,
+              }, v.id)
+            ),
           }),
         ],
-      }),
-
-      jsx('div', {
-        style: S.tabs,
-        children: VIEWS.map((v) =>
-          jsx('button', {
-            onClick: () => setView(v.id),
-            style: S.tab(view === v.id),
-            children: v.label,
-          }, v.id)
-        ),
       }),
 
       error && jsx('div', {
@@ -1305,6 +1325,7 @@ function OrchestratePage({ ctx }) {
       jsx(AlertBanner, { alerts: data?.alerts, onJump: setView }),
 
       view === 'overview' && jsxs('div', {
+        style: { display: 'flex', flexDirection: 'column', gap: '14px' },
         children: [
           jsx(RoleStrip, { roles: data?.roles, intentState: data?.role_intent_state }),
           jsx(OverviewView, { data, probe }),
