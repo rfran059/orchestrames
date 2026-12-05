@@ -14,12 +14,12 @@ local (Qwen-class, free)  ->  flint (small, 262k, free)  ->  beam (large, 1M, fr
 
 | Tier | Roles | Model | Context | What it is for |
 |---|---|---|---|---|
-| **0** Local | `scout`, `worker`, `coder` | `qwen4-35b-a3b-np8-132k` (Qwen4) | 128k × 4 channels | Research, mapped edits, ordinary coding. Vision. |
-| **0b** Local | — (explicit `tier: swiftx1`) | `swift15-nvfp4-lamina` (Swift 1.5) | 256k × 1 channel | One task that genuinely needs >128k in a single window |
+| **0** Local | `scout`, `worker`, `coder` | `qwen4-35b-a3b-np4-512k` (Qwen4) | 524,288 × **4 slots** | Research, mapped edits, ordinary coding. Vision. Free. |
+| **0b** Local | — (explicit `tier: swiftx1`) | `swift15-nvfp4-lamina` (Swift 1.5) | 262,144 × 1 slot | One task that genuinely needs a long single window |
 | **1** Free | `scout`/`worker`/`coder` when Basalt is offline or full | `recursive/flint-v1.1:free` | 262,144 | The local model's **overflow**, not a specialty |
 | **2** Free | `thinker` | `reflection/beam-contributor:free` | 1,000,000 | **Reserved.** Long-context synthesis, multi-file refactors, cross-module reasoning |
-| **3** Paid | main session, `specialist`, `reviewer` | `deepseek/deepseek-v4.1-flash` | 1,000,000 | Hard thinking, vision, adversarial review |
-| **4** Judge | `sol_plan`, `sol_check` | `gpt-6.2-sol` | 1,050,000 | Single-shot plan and release verdicts |
+| **3** Metered | main session, `specialist`, `reviewer` | `deepseek/deepseek-v4.1-flash` | 1,000,000 | Hard thinking, vision, adversarial review. **Real money.** |
+| **4** Plan | `sol_plan`, `sol_check` | `gpt-6.2-sol` | 1,050,000 | Single-shot plan and release verdicts. **Plan allowance, no monetary value.** |
 
 **The ladder runs low intelligence first.** The whole point is that cheap work stays cheap. Beam is
 not a bigger box for research — it is reserved for work the small models structurally cannot hold.
@@ -41,6 +41,42 @@ dispatch. When it is down, Basalt's work does **not** escalate: by default `scou
 reroute to **Flint**, the same intelligence class with 4× the context. Beam's task class is
 unaffected. The map is configurable (`offline_role_tiers`) and `/orchestrate probe` always reports
 the routes actually in force.
+
+### Three billing classes, not two
+
+A single "paid" flag was wrong in both directions: it reported plan usage as if it were spend, and it
+under-reported metered usage as if it were free. Every tier declares one of:
+
+| Class | Tiers | What it consumes |
+|---|---|---|
+| **free** | `qwen4x4`, `swiftx1`, `flint`, `beam` | Nothing. No allowance of any kind. |
+| **metered** | `deepseek` (Command Code) | **Money** against a monthly API allowance, plus weekly and 5-hour windows. |
+| **plan** | `sol` (Codex Plus) | A subscription entitlement with weekly and 5-hour caps and **no monetary value**. |
+
+The provider resets its monthly allowance on the **4th** of the month, not the 1st, so usage is
+counted per billing cycle rather than per calendar month.
+
+**Command Code has no usage endpoint.** Spend is COMPUTED from the raw token ledger at the published
+rate card, peak-aware:
+
+- Peak is `01:00–04:00` and `06:00–10:00` UTC, **Monday to Friday only**, at exactly 2x. The other 17
+  hours and the entire weekend are off-peak. Every advertised rate is the off-peak rate.
+- A GOAT/MOAT member pays 40% of list (60% off), applied before the peak multiplier.
+
+Both the member figure and the equivalent list-rate figure are reported, because they answer
+different questions and differ by ~2.5x. The figure covers work routed through Hermes only — CLI use
+elsewhere is invisible to it, so the provider's Usage page will read higher.
+
+**Codex allowance IS readable** and is read live through Hermes' own usage API
+(`agent.account_usage.fetch_account_usage`), so the panel and `/usage` cannot disagree.
+
+### Capacity: assigned is not the same as running
+
+`max_parallel_subagents` is how many children may be **assigned** concurrently; each local tier has
+far fewer engine **slots**. The default is 12 assigned against 4 Basalt slots (+1 on `swiftx1`):
+extra children queue rather than fail, and beyond that the router overflows to `flint`, `beam` or
+`deepseek`. Claiming more slots than the engine has returns `the KV pool has no room` — the Config
+tab states both numbers so the ceiling is never guessed at.
 
 ## The gate — read this before relying on it
 

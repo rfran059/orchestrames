@@ -110,15 +110,38 @@ def _month_key(ts: float | None = None) -> str:
     return time.strftime("%Y-%m", time.gmtime(ts if ts is not None else time.time()))
 
 
-def _next_month_start(month: str | None = None) -> str:
-    key = month or _month_key()
-    try:
-        year, mon = (int(p) for p in key.split("-")[:2])
-    except (TypeError, ValueError):
-        year, mon = (int(p) for p in _month_key().split("-")[:2])
-    if mon == 12:
-        return f"{year + 1:04d}-01-01"
-    return f"{year:04d}-{mon + 1:02d}-01"
+#: Day of the month every provider resets its monthly allowance. Not the 1st: Command Code, Beam and
+#: Flint all roll over on the 4th, which means a "resets 2027-01-01" label was wrong by three days and
+#: — worse — the panel counted a fresh cycle from the 1st, overstating used credit for 3 days a month.
+BILLING_RESET_DAY = 4
+
+
+def _cycle_start(ts: float | None = None, reset_day: int = BILLING_RESET_DAY) -> tuple[str, str]:
+    """(cycle_start_iso_date, cycle_end_iso_date) for the billing cycle containing *ts*.
+
+    A cycle runs from `reset_day` of one month to the day before `reset_day` of the next, so on
+    Dec 5 the current cycle began Nov 4 and ends Dec 3... the day before Jan 4 in this case because
+    the cycle containing Dec 5 started Nov 4 and the NEXT reset is Jan 4. Returned end is exclusive
+    in meaning but reported as the last day of the cycle.
+    """
+    when = time.gmtime(ts if ts is not None else time.time())
+    year, month, day = when.tm_year, when.tm_mon, when.tm_mday
+    reset_day = max(1, min(28, int(reset_day)))
+    if day >= reset_day:
+        start_y, start_m = year, month
+    else:
+        start_m = month - 1
+        start_y = year
+        if start_m == 0:
+            start_m = 12
+            start_y -= 1
+    # The next reset is one month after this cycle's start.
+    if start_m == 12:
+        end_y, end_m = start_y + 1, 1
+    else:
+        end_y, end_m = start_y, start_m + 1
+    return (f"{start_y:04d}-{start_m:02d}-{reset_day:02d}",
+            f"{end_y:04d}-{end_m:02d}-{reset_day:02d}")
 
 
 def _to_epoch(ts: Any) -> float | None:
@@ -335,6 +358,10 @@ def read_settings() -> dict[str, Any]:
             "paid": str(t.get("billing") or "") != "free" or bool(t.get("paid", False)),
             # Paid allowances are configured quotas, not derived: Command Code meters money,
             # Codex Plus meters plan units, and neither resets monthly-only.
+            # Concurrent-request capacity the provider actually serves. Basalt's engine has
+            # max-running=4 in basalt_config.json; claiming more than that is what produced
+            # "the KV pool has no room" 500s. Reported so capacity is visible, not assumed.
+            "channels": t.get("channels"),
             "allowance_unit": t.get("allowance_unit"),
             "monthly_allowance": t.get("monthly_allowance"),
             "weekly_allowance": t.get("weekly_allowance"),
@@ -1006,33 +1033,91 @@ def _gates(ledger: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
     }
 
 
+def _capacity_view(settings: Mapping[str, Any]) -> dict[str, Any]:
+    """How much parallel work can actually run, and where it goes when the local rig is full.
+
+    The distinction that matters and was previously invisible: `max_parallel_subagents` is how many
+    children may be ASSIGNED, while each local tier has a much smaller number of engine slots. The
+    difference is not failure — extra children queue — but claiming more slots than exist is exactly
+    what produced Basalt's "KV pool has no room" 500s, so the two numbers are reported side by side.
+    """
+    tiers = settings.get("tiers") or []
+    max_parallel = int(settings.get("max_parallel_subagents") or 0)
+
+    local_slots = 0
+    local_tiers: list[dict[str, Any]] = []
+    for t in tiers:
+        if settings.get("basalt_online_only") is False:
+            pass
+        provider = str(t.get("provider") or "")
+        name = str(t.get("name") or "")
+        if "basalt" in provider.lower() or name in ("qwen4x4", "swiftx1"):
+            ch = int(t.get("channels") or 0)
+            local_slots += ch
+            local_tiers.append({"tier": name, "channels": ch, "model": t.get("model")})
+
+    overflow = settings.get("free_tier_cap_overflow") or ""
+    offline_tiers = settings.get("offline_role_tiers") or {}
+    overflow_targets = sorted({str(v) for v in offline_tiers.values() if v})
+    if overflow:
+        overflow_targets = sorted(set(overflow_targets) | {overflow})
+
+    return {
+        "max_parallel_subagents": max_parallel,
+        "local_slots": local_slots,
+        "local_tiers": local_tiers,
+        # Work that arrives while every slot is busy is not dropped: it queues on the local rig, and
+        # beyond that the router sends it to a free or paid tier.
+        "queues_beyond_slots": max(0, max_parallel - local_slots),
+        "overflow_targets": overflow_targets,
+        "default_tier": settings.get("default_tier"),
+    }
+
+
 def _budget_view(budget: Mapping[str, Any], settings: Mapping[str, Any],
                  ledger: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
     month = _month_key()
     used_map = (budget.get("tier_requests_month") or {}).get(month) or {}
-    lifetime_map = budget.get("tier_requests") or {}
     caps = settings.get("free_tier_monthly_cap") or {}
+    reset_day = int(settings.get("billing_reset_day") or BILLING_RESET_DAY)
+    cycle_start_iso, _ = _cycle_start(reset_day=reset_day)
+    # Cycle start as epoch, so the ledger can be filtered against it.
+    try:
+        cycle_start_ts = datetime.strptime(cycle_start_iso, "%Y-%m-%d").replace(
+            tzinfo=timezone.utc).timestamp()
+    except ValueError:
+        cycle_start_ts = 0.0
+
+    # Count dispatches this tier made WITHIN the current billing cycle, straight from the ledger.
+    # The previous version used the lifetime dispatch total, which could never fall back to zero —
+    # so a provider reset on the 4th left every tier permanently showing its all-time usage, and the
+    # cap could never recover. Counting the cycle is what the provider actually enforces.
+    cycle_counts: dict[str, int] = {}
+    for ev in ledger:
+        if ev.get("event") != "route":
+            continue
+        ts = _to_epoch(ev.get("ts"))
+        if ts is None or ts < cycle_start_ts:
+            continue
+        tier_name = str(ev.get("tier") or "")
+        cycle_counts[tier_name] = cycle_counts.get(tier_name, 0) + 1
+
     tiers = []
     for tier, cap in sorted(caps.items()):
         cap = int(cap or 0)
-        # USED is the larger of the reservation counter and the lifetime dispatch counter. The
-        # reservation counter only starts at zero when the cap is first configured, so requests made
-        # before that were invisible to the monthly total and the cap over-reported headroom. The
-        # provider counts them regardless, so this does too — a cap that ignores earlier traffic is
-        # not a cap.
+        # Reservation counter catches dispatches the ledger may not carry (older rows, pre-cap
+        # traffic); the ledger catches everything since the cycle began. Take the larger so neither
+        # a late-configured cap nor a pruned ledger can under-report.
         reserved = int(used_map.get(tier, 0) or 0)
-        dispatched = int(lifetime_map.get(tier, 0) or 0)
-        # ONE number: every dispatch this tier ever made, whether or not the monthly counter was
-        # running at the time. Two counters shown side by side (reserved vs dispatched) asked the
-        # reader to reconcile them; the provider bills the requests either way, so the total is the
-        # only figure that matters.
-        used = max(reserved, dispatched)
+        from_ledger = int(cycle_counts.get(tier, 0) or 0)
+        used = max(reserved, from_ledger)
         tiers.append({
             "tier": tier,
             "used": used,
             "cap": cap,
             "pct": round((used / cap) * 100.0, 1) if cap else 0.0,
             "exhausted": bool(cap and used >= cap),
+            "cycle_start": cycle_start_iso,
         })
 
     daily = budget.get("daily") or {}
@@ -1048,7 +1133,9 @@ def _budget_view(budget: Mapping[str, Any], settings: Mapping[str, Any],
         cls = str(tier_cfg.get("billing") or "")
         if cls not in ("metered", "plan"):
             continue
-        used = int(lifetime_map.get(str(tier_cfg.get("name")), 0) or 0)
+        # Paid usage is reported per cycle too — same reason as the free tiers: a lifetime figure
+        # never falls back after a reset and would show a permanently "overspent" allowance.
+        used = int(cycle_counts.get(str(tier_cfg.get("name")), 0) or 0)
         paid_allowances.append({
             "tier": str(tier_cfg.get("name")),
             "billing": cls,
@@ -1077,7 +1164,9 @@ def _budget_view(budget: Mapping[str, Any], settings: Mapping[str, Any],
 
     return {
         "month": month,
-        "resets": _next_month_start(month),
+        "cycle_start": _cycle_start()[0],
+        "resets": _cycle_start()[1],
+        "reset_day": int(settings.get("billing_reset_day") or BILLING_RESET_DAY),
         "tiers": tiers,
         "paid_allowances": paid_allowances,
         "command_code": command_code,
@@ -1357,6 +1446,29 @@ def _health(settings: Mapping[str, Any], budget: Mapping[str, Any],
             "plan = draws a subscription entitlement with no monetary value.",
         action={"kind": "goto", "payload": {"view": "config"}})
 
+    # 13c. A tier's declared model must be one the provider actually serves. This is the failure that
+    #      killed three subagents in 1.4s: config said qwen4-...-np8-512k while Basalt offered
+    #      ...-np4-512k, so every local dispatch 404'd before it could do any work.
+    declared_models = [
+        (str(t.get("name")), str(t.get("model") or ""), str(t.get("provider") or ""))
+        for t in (settings.get("tiers") or [])
+        if t.get("model")
+    ]
+    served = settings.get("served_models") or []
+    missing_models = [
+        f"{name}:{model}" for name, model, prov in declared_models
+        if "basalt" in prov.lower() and served and model not in served
+    ]
+    add("local_models_served", "Declared local models exist on the Basalt server",
+        not missing_models,
+        ("not served: " + ", ".join(missing_models)) if missing_models
+        else (f"{len([m for _, m, p in declared_models if 'basalt' in p.lower()])} local model(s) verified"
+              if served else "Basalt not reachable — not checked"),
+        advisory=not served,
+        why=("A tier pointing at a model id the server does not offer fails every dispatch assigned to "
+             "it, immediately and with a 404, before the child does any work."),
+        fix="Update the tier's model to one the server serves. Check /v1/models on the Basalt host.")
+
     # 14a. Every tier named in the escalation ladder must still exist. The ladder is walked when a
     #      task fails, so a retired name there means the retry targets a tier that cannot route.
     ladder_names = [str(t).lower() for t in (settings.get("escalation_ladder") or [])]
@@ -1557,7 +1669,8 @@ def _alerts(health: Mapping[str, Any], budget: Mapping[str, Any],
     return alerts
 
 
-def overview(basalt_online: bool | None = None) -> dict[str, Any]:
+def overview(basalt_online: bool | None = None,
+             served_models: list[str] | None = None) -> dict[str, Any]:
     """Everything the tab needs, in one payload. Each panel degrades independently.
 
     ``basalt_online`` is passed in rather than probed here: this function must not make a network
@@ -1612,6 +1725,11 @@ def overview(basalt_online: bool | None = None) -> dict[str, Any]:
     }
 
     budget_view = _budget_view(budget, settings, ledger)
+    capacity_view = _capacity_view(settings)
+    # The probe's advertised model list rides on settings so the health check can compare declared
+    # tier models against what the server actually offers.
+    if served_models:
+        settings = {**settings, "served_models": list(served_models)}
     health_view = _health(settings, budget, ledger, state)
 
     return {
@@ -1643,6 +1761,7 @@ def overview(basalt_online: bool | None = None) -> dict[str, Any]:
         "routes": routes,
         "timeline": _timeline(ledger),
         "budget": budget_view,
+        "capacity": capacity_view,
         "gates": _gates(ledger),
         "health": health_view,
         "config": settings,

@@ -657,12 +657,16 @@ function JudgeCard({ judge }) {
   return jsx(Card, {
     title: 'Sol — the release judge',
     desc: `Single-shot review through sol_plan and sol_check. It never receives a dispatch, so its calls are counted apart from the tiers above; each one spends Codex plan allowance.`,
-    right: jsx('span', { style: S.pill(C.warn), children: judge.tier }),
+    right: jsxs('span', { style: { display: 'inline-flex', gap: '5px', alignItems: 'center' }, children: [
+      jsx('span', { style: S.pill(billingTone('plan')), children: 'plan' }),
+      jsx('span', { style: { ...S.mono, fontSize: '10.5px', color: C.muted }, children: judge.tier }),
+    ] }),
     children: jsxs('div', {
       style: { display: 'flex', alignItems: 'baseline', gap: '16px', flexWrap: 'wrap' },
       children: [
         jsxs('div', { children: [
-          jsx('div', { style: { ...S.statValue, color: C.warn, fontSize: '22px' }, children: num(judge.tasks) }),
+          jsx('div', { style: { ...S.statValue, color: billingTone('plan'), fontSize: '22px' },
+            children: num(judge.tasks) }),
           jsx('div', { style: S.statNote, children: judge.tasks === 1 ? 'call this month' : 'calls this month' }),
         ] }),
         total > 0 && jsx('div', {
@@ -998,6 +1002,23 @@ function TimelineView({ data }) {
   })
 }
 
+// ------------------------------------------------------------------------------ billing tone
+// The ONE definition of what each billing class looks like. Every pill, badge and row colour for
+// free/metered/plan resolves through here, so the same class can never be two colours.
+//
+//   free    green  — consumes no allowance at all
+//   plan    amber  — burns a subscription entitlement; there is no invoice to point at
+//   metered red    — real money leaves the account against a monthly API allowance
+function billingTone(billing) {
+  if (billing === 'metered') return C.bad
+  if (billing === 'plan') return C.warn
+  return C.ok
+}
+
+function billingLabel(tier) {
+  return tier?.billing || (tier?.paid ? 'metered' : 'free')
+}
+
 // ----------------------------------------------------------------------- paid allowances (real)
 // Two very different mechanisms behind one panel, and the panel says which is which so the numbers
 // can be trusted: Command Code is COMPUTED from the token ledger (no usage endpoint exists), Codex
@@ -1025,7 +1046,7 @@ function PaidAllowancesCard({ cc, codex, caps }) {
     rows.push(jsxs('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px' }, children: [
       jsxs('div', { style: { display: 'flex', alignItems: 'baseline', gap: '10px', flexWrap: 'wrap' }, children: [
         jsx('span', { style: { ...S.mono, fontWeight: 600, fontSize: '12px' }, children: codexCap.tier || 'sol' }),
-        jsx('span', { style: S.pill(C.warn), children: 'plan' }),
+        jsx('span', { style: S.pill(billingTone('plan')), children: 'plan' }),
         jsx('span', { style: { fontSize: '11px', color: C.muted, flex: 1 },
           children: `${codex.plan ? `${codex.plan} plan · ` : ''}Codex entitlement, no monetary value. Read live from the provider.` }),
       ] }),
@@ -1046,7 +1067,7 @@ function PaidAllowancesCard({ cc, codex, caps }) {
   } else {
     rows.push(jsxs('div', { style: { display: 'flex', alignItems: 'baseline', gap: '10px' }, children: [
       jsx('span', { style: { ...S.mono, fontWeight: 600, fontSize: '12px' }, children: codexCap.tier || 'sol' }),
-      jsx('span', { style: S.pill(C.warn), children: 'plan' }),
+      jsx('span', { style: S.pill(billingTone('plan')), children: 'plan' }),
       jsx('span', { style: { fontSize: '11px', color: C.muted },
         children: `Codex allowance unavailable — ${codex?.reason || 'no data'}` }),
     ] }, 'codex'))
@@ -1059,9 +1080,9 @@ function PaidAllowancesCard({ cc, codex, caps }) {
     rows.push(jsxs('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px' }, children: [
       jsxs('div', { style: { display: 'flex', alignItems: 'baseline', gap: '10px', flexWrap: 'wrap' }, children: [
         jsx('span', { style: { ...S.mono, fontWeight: 600, fontSize: '12px' }, children: ccCap.tier || 'deepseek' }),
-        jsx('span', { style: S.pill(C.warn), children: 'metered' }),
+        jsx('span', { style: S.pill(billingTone('metered')), children: 'metered' }),
         jsx('span', { style: { fontSize: '11px', color: C.muted, flex: 1 },
-          children: `Computed from the token ledger at the published rate card — GOAT member, peak-aware. There is no usage endpoint to read.` }),
+          children: `Hermes' own orchestrator traffic, priced from our token ledger (GOAT rate, peak-aware). It cannot see Command Code CLI use, so the provider's Usage page will read higher.` }),
       ] }),
       jsxs('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'baseline' }, children: [
         jsxs('span', { style: { fontSize: '11px', color: C.muted }, children: [
@@ -1074,14 +1095,15 @@ function PaidAllowancesCard({ cc, codex, caps }) {
       jsxs('div', { style: { display: 'flex', gap: '20px', flexWrap: 'wrap', fontSize: '11px', color: C.muted }, children: [
         jsx('span', { children: `last 7 days ${usd(cc.usd_week)}` }),
         jsx('span', { children: `last 5 hours ${usd(cc.usd_window_5h)}` }),
-        jsx('span', { children: `today ${usd(cc.usd_today)}` }),
+        jsx('span', { children: `last 24h ${usd(cc.usd_last_24h)}` }),
+        cc.usd_month_list != null && jsx('span', { children: `at list rates ${usd(cc.usd_month_list)}` }),
         jsx('span', { children: `${num(cc.calls_month)} calls${cc.peak_calls_month ? ` · ${num(cc.peak_calls_month)} at peak` : ' · none at peak'}` }),
       ] }),
     ] }, 'cc'))
   } else {
     rows.push(jsxs('div', { style: { display: 'flex', alignItems: 'baseline', gap: '10px' }, children: [
       jsx('span', { style: { ...S.mono, fontWeight: 600, fontSize: '12px' }, children: ccCap.tier || 'deepseek' }),
-      jsx('span', { style: S.pill(C.warn), children: 'metered' }),
+      jsx('span', { style: S.pill(billingTone('metered')), children: 'metered' }),
       jsx('span', { style: { fontSize: '11px', color: C.muted },
         children: `Cost unavailable — ${cc?.reason || 'no token telemetry yet'}` }),
     ] }, 'cc'))
@@ -1115,8 +1137,8 @@ function BudgetView({ data }) {
       }),
 
       jsx(Card, {
-        title: `Monthly free-tier allowances — ${b.month || ''}`,
-        desc: `Resets ${b.resets || '—'}. One number per tier: every dispatch it has made this year of record, including those made before the cap was configured.`,
+        title: 'Free-tier allowances',
+        desc: `Billing cycle ${b.cycle_start || '—'} to ${b.resets || '—'} (all these providers reset on the ${b.reset_day || 4}th, not the 1st). One number per tier: every dispatch it has made in the cycle, including those made before the cap was configured.`,
         children: tiers.length === 0
           ? jsx(Empty, { children: 'No free-tier caps configured — free tiers are UNMETERED.' })
           : jsx('div', {
@@ -1457,6 +1479,7 @@ function ConfigView({ data, onSave }) {
   const tiers = c.tiers || []
   const offline = c.offline_role_tiers || {}
   const caps = c.free_tier_monthly_cap || {}
+  const cap = data?.capacity
   const write = data?.write_intent || {}
   const [saving, setSaving] = useState(null)
   const [result, setResult] = useState(null)
@@ -1527,9 +1550,8 @@ function ConfigView({ data, onSave }) {
                   }) }),
                   jsx('td', { style: S.td, children: jsxs('span', { style: { display: 'inline-flex', gap: '5px' },
                     children: [
-                      jsx('span', { style: S.pill(
-                        t.billing === 'metered' ? C.warn : t.billing === 'plan' ? C.bad : C.ok
-                      ), children: t.billing || (t.paid ? 'metered' : 'free') }),
+                      jsx('span', { style: S.pill(billingTone(billingLabel(t))),
+                        children: billingLabel(t) }),
 
                     ],
                   }) }),
@@ -1715,6 +1737,29 @@ function ConfigView({ data, onSave }) {
                   children: saving === 'max_parallel_subagents' ? '…' : 'save',
                 }),
                 jsx('span', { style: { fontSize: '10px', color: C.muted }, children: '1-64' }),
+              ],
+            }),
+
+            // Capacity is two different numbers and conflating them caused a hard failure: children
+            // ASSIGNED vs requests the local engine can actually run at once. Basalt serves 4 (plus
+            // 1 on swiftx1); the rest queue, and claiming more slots than exist returns
+            // "the KV pool has no room" 500s. Stated here so the ceiling is never guessed at.
+            cap && jsxs('div', {
+              style: { display: 'flex', flexDirection: 'column', gap: '4px',
+                paddingTop: '2px', borderTop: `1px solid ${C.border}` },
+              children: [
+                jsxs('div', { style: { fontSize: '11px', color: C.muted, lineHeight: 1.5 }, children: [
+                  jsx('span', { style: { ...S.mono, color: C.fg }, children: String(num(cap.max_parallel_subagents)) }),
+                  ' may be assigned concurrently · ',
+                  jsx('span', { style: { ...S.mono, color: C.fg }, children: String(num(cap.local_slots)) }),
+                  ' run at once locally (',
+                  (cap.local_tiers || []).map((t) => `${t.tier} ${t.channels}`).join(', '),
+                  '). Overflow is not dropped: ',
+                  jsx('span', { style: { ...S.mono, color: C.fg }, children: String(num(cap.queues_beyond_slots)) }),
+                  ' queue on the rig, and beyond that the router overflows to ',
+                  (cap.overflow_targets || []).join(' / ') || 'none configured',
+                  '.',
+                ] }),
               ],
             }),
 

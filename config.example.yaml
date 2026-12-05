@@ -90,12 +90,14 @@ delegation:
         - terminal
       tiers:
         - name: qwen4x4
-          description: Local Basalt — Qwen4-35B-A3B, 4 channels x 128k, vision, free. Default local route.
+          description: Local Basalt — Qwen4-35B-A3B, 4 slots sharing a 512k ctx pool, vision, free. Default local route. `channels` is the engine's max-running; claiming more returns "the KV pool has no room".
           provider: custom:basalt
-          model: qwen4-35b-a3b-np8-132k
+          model: qwen4-35b-a3b-np4-512k
+          billing: free
+          channels: 4
           base_url: http://127.0.0.1:8081/v1
           api_key: no-key-required
-          context_length: 131072
+          context_length: 524288
           health_url: http://127.0.0.1:8081/v1/models
           supports_vision: true
           fallback_providers: []   # Never fall back to paid providers silently
@@ -104,9 +106,11 @@ delegation:
           provider: commandcode
           model: recursive/flint-v1.1:free
           context_length: 262144
+          billing: free
           supports_vision: false
           fallback_providers: []
         - name: beam
+          billing: free
           description: Beam 1.0 Contributor free (1M ctx), Command Code. RESERVED for long-context synthesis, multi-file refactors, cross-module reasoning. Not for cheap research. TEXT ONLY.
           provider: commandcode
           model: reflection/beam-contributor:free
@@ -114,6 +118,9 @@ delegation:
           supports_vision: false
           fallback_providers: []
         - name: deepseek
+          billing: metered
+          allowance_unit: usd
+          monthly_allowance: 100
           description: DeepSeek V4.1 Flash (1M ctx, vision). Hard thinking, architecture, image work, review.
           provider: commandcode
           model: deepseek/deepseek-v4.1-flash

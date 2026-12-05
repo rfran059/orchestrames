@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import threading
 import time
 import urllib.error
@@ -17,6 +18,9 @@ class ProbeResult:
     latency_ms: int
     checked_at: float
     error: str = ""
+    #: Model ids the server advertises. Reachability alone is not enough: a server serving a
+    #: different model id answers 200 and then 404s every dispatch, which is worse than being down.
+    models: tuple[str, ...] = ()
 
 
 class BasaltHealthMonitor:
@@ -75,8 +79,19 @@ class BasaltHealthMonitor:
         try:
             with urllib.request.urlopen(req, timeout=timeout_s) as resp:
                 code = getattr(resp, "status", None) or resp.getcode()
-                resp.read(256)
+                # Read the whole body so the advertised model ids are available. 256 bytes was
+                # enough to prove liveness and not enough to prove the models exist.
+                body = resp.read()
                 elapsed = int((time.monotonic() - start) * 1000)
+                models: tuple[str, ...] = ()
+                try:
+                    payload = json.loads(body.decode("utf-8", "replace"))
+                    models = tuple(
+                        str(m.get("id")) for m in (payload.get("data") or [])
+                        if isinstance(m, dict) and m.get("id")
+                    )
+                except Exception:
+                    models = ()
                 # ONLY 2xx counts as ready. A 4xx previously counted as online, so a wrong path
                 # (404), a bad/missing key (401/403), or a busy server (429) all caused "basalt is
                 # up" to be reported and 8 subagents to be dispatched at an endpoint that could not
@@ -94,6 +109,7 @@ class BasaltHealthMonitor:
                     latency_ms=elapsed,
                     checked_at=time.monotonic(),
                     error="" if online else f"HTTP {code}",
+                    models=models,
                 )
         except urllib.error.HTTPError as exc:
             elapsed = int((time.monotonic() - start) * 1000)

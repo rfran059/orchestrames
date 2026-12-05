@@ -143,23 +143,56 @@ class TestDashboardAggregate(unittest.TestCase):
         beam = routes[("beam", "reflection/beam-contributor:free")]
         self.assertEqual(beam["overflows"], 1, "cap_overflow must be counted")
 
-    def test_budget_counts_pre_cap_dispatches_against_the_cap(self) -> None:
-        """flint dispatched=5 but reserved=2 — all 5 count against the cap.
+    def test_budget_counts_pre_cap_dispatches_within_the_cycle(self) -> None:
+        """A cap must count traffic made before the cap was configured, but only within the cycle.
 
-        The reservation counter only starts when the cap is configured, so dispatches made before
-        that were invisible to the monthly total and the cap over-reported headroom. The provider
-        counts them regardless, so USED is the larger of the two counters. `unmetered_dispatches`
-        keeps the pre-cap count visible without excluding it.
+        Two rules, both load-bearing:
+
+        1. PRE-CAP TRAFFIC COUNTS. The reservation counter only starts when the cap is configured,
+           so dispatches made before that are invisible to it and the cap over-reports headroom.
+           The provider counts them regardless. USED is therefore the larger of the reservation
+           counter and the dispatches the ledger records.
+
+        2. THE COUNT IS PER BILLING CYCLE, NOT LIFETIME. These providers reset on the 4th. A
+           lifetime total can never fall back to zero, so after a reset every tier would sit
+           permanently at its all-time usage and the cap could never recover. This fixture's
+           lifetime counter says flint=5 while the cycle holds 1, and `used` must report the cycle.
         """
         agg = self._agg()
         tiers = {t["tier"]: t for t in agg.overview()["budget"]["tiers"]}
-        # ONE number per tier: all dispatches, pre-cap included. The separate
-        # reserved/dispatched/pre-cap fields were removed as they asked the reader to reconcile
-        # two counters for the same traffic.
-        self.assertEqual(tiers["flint"]["used"], 5, "pre-cap dispatches must count")
+        # max(reserved this cycle = 2, ledger routes this cycle = 1) => 2
+        self.assertEqual(tiers["flint"]["used"], 2,
+                         "usage must be the larger of the reservation counter and the cycle ledger")
         self.assertEqual(tiers["flint"]["cap"], 1000)
         for gone in ("reserved", "dispatched_lifetime", "unmetered_dispatches"):
             self.assertNotIn(gone, tiers["flint"], f"{gone} should be replaced by `used`")
+
+    def test_budget_resets_on_the_billing_day_not_the_first(self) -> None:
+        """The cycle must restart on the provider's reset day, and drain usage to zero.
+
+        Every provider here (Command Code, Beam, Flint) rolls over on the 4th. Counting a calendar
+        month meant the panel disagreed with the invoice by up to three days, and usage could not
+        fall back at the moment the provider actually reset it.
+        """
+        from datetime import datetime, timezone
+        agg = self._agg()
+        budget = agg.overview(basalt_online=False)["budget"]
+        self.assertEqual(budget["reset_day"], 4)
+        self.assertEqual(budget["resets"], "2027-01-04")
+        self.assertEqual(budget["cycle_start"], "2026-12-04")
+
+        # A ledger entry from the PREVIOUS cycle must not count.
+        old_ts = datetime(2026, 12, 3, 23, 0, tzinfo=timezone.utc).timestamp()
+        new_ts = datetime(2026, 12, 4, 1, 0, tzinfo=timezone.utc).timestamp()
+        for ts, tag in ((old_ts, "before"), (new_ts, "after")):
+            with (self.data / "ledger.jsonl").open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"event": "route", "ts": ts, "tier": "flint",
+                                     "model": "recursive/flint-v1.1:free",
+                                     "label": f"cycle-test-{tag}"}) + "\n")
+        tiers = {t["tier"]: t for t in agg.overview(basalt_online=False)["budget"]["tiers"]}
+        # The fixture also holds 1 in-cycle flint route, plus the one just added after the boundary.
+        self.assertEqual(tiers["flint"]["used"], 2,
+                         "only the dispatch inside the cycle may count")
 
     def test_gates_and_block_counts(self) -> None:
         agg = self._agg()
@@ -889,6 +922,66 @@ class TestDashboardAggregate(unittest.TestCase):
         if cc["available"]:
             for key in ("usd_month", "usd_week", "usd_window_5h"):
                 self.assertIsInstance(cc[key], (int, float))
+
+    def test_model_served_check_catches_the_stale_model_id(self) -> None:
+        """A tier pointing at a model the server does not offer must fail the invariant.
+
+        This is the exact defect that killed three subagents in 1.4s: config declared
+        qwen4-35b-a3b-np8-512k while the server advertised np4-512k, so every local dispatch 404'd
+        before the child ran. Reachability alone would have reported the tier as healthy.
+        """
+        agg = self._agg()
+        served = ["qwen4-35b-a3b-np4-512k", "swift15-nvfp4-lamina"]
+        settings = {
+            "tiers": [
+                {"name": "qwen4x4", "model": "qwen4-35b-a3b-np4-512k", "provider": "custom:basalt"},
+                {"name": "swiftx1", "model": "swift15-nvfp4-lamina", "provider": "custom:basalt"},
+            ],
+            "served_models": served,
+        }
+        check = next(c for c in agg._health(settings, {}, [], {})["checks"]
+                     if c["id"] == "local_models_served")
+        self.assertTrue(check["ok"], check["detail"])
+
+        settings["tiers"][0]["model"] = "qwen4-35b-a3b-np8-512k"
+        check = next(c for c in agg._health(settings, {}, [], {})["checks"]
+                     if c["id"] == "local_models_served")
+        self.assertFalse(check["ok"], "a stale model id must fail")
+        self.assertIn("np8-512k", check["detail"])
+
+        # No probe result must not be reported as a pass OR a failure - it is unknown.
+        settings.pop("served_models")
+        check = next(c for c in agg._health(settings, {}, [], {})["checks"]
+                     if c["id"] == "local_models_served")
+        self.assertTrue(check["ok"])
+        self.assertTrue(check.get("advisory"), "unknown must be advisory, not a hard pass")
+
+    def test_capacity_separates_assigned_children_from_real_slots(self) -> None:
+        """12 children may be assigned; only the channel count actually runs at once.
+
+        Conflating the two is what produced "the KV pool has no room" 500s: the router believed
+        Basalt could serve more concurrent requests than its engine has slots for.
+        """
+        agg = self._agg()
+        settings = {
+            "max_parallel_subagents": 12,
+            "tiers": [
+                {"name": "qwen4x4", "channels": 4, "provider": "custom:basalt",
+                 "model": "qwen4-35b-a3b-np4-512k"},
+                {"name": "swiftx1", "channels": 1, "provider": "custom:basalt",
+                 "model": "swift15-nvfp4-lamina"},
+                {"name": "flint", "provider": "commandcode", "model": "flint"},
+            ],
+            "free_tier_cap_overflow": "deepseek",
+            "default_tier": "qwen4x4",
+        }
+        cap = agg._capacity_view(settings)
+        self.assertEqual(cap["max_parallel_subagents"], 12)
+        self.assertEqual(cap["local_slots"], 5, "4 qwen slots + 1 swift slot")
+        self.assertEqual(cap["queues_beyond_slots"], 7)
+        names = {t["tier"] for t in cap["local_tiers"]}
+        self.assertEqual(names, {"qwen4x4", "swiftx1"})
+        self.assertIn("deepseek", cap["overflow_targets"])
 
     def test_desktop_plugin_uses_only_allowed_imports(self) -> None:
         """A runtime desktop plugin may import ONLY '@hermes/plugin-sdk' and 'react'.

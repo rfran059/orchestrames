@@ -9,6 +9,7 @@ reads the SAME live ledger the hooks write to, reached through the loaded agent 
 
 from __future__ import annotations
 
+import json
 import sys
 import time
 from pathlib import Path
@@ -162,22 +163,42 @@ def overview() -> dict[str, Any]:
     comparison knows whether Basalt is up. The aggregate itself never makes a network call, and the
     monitor's TTL means this does not probe once per poll.
     """
+    # ONE probe, read twice. `url` is bound up front so it cannot be referenced before assignment
+    # when the probe path raises -- that UnboundLocalError collapsed the whole payload to an error.
     online: bool | None = None
+    served: list[str] = []
+    url = ""
+    agg = None
     try:
         from ..health import BasaltHealthMonitor
 
         agg = _aggregate()
-        settings = agg.read_settings()
-        url = settings.get("basalt_health_url") or ""
+        url = str(agg.read_settings().get("basalt_health_url") or "")
         if url:
-            probe = BasaltHealthMonitor().check(str(url), timeout_s=0.75, ttl_s=15.0)
+            probe = BasaltHealthMonitor().check(url, timeout_s=0.75, ttl_s=15.0)
             online = bool(probe.online)
+            # Reachability alone is not enough: a server serving different model ids answers 200
+            # and then 404s every dispatch, which is worse than being down.
+            served = list(getattr(probe, "models", None) or ())
     except Exception:
         # An unreachable or unparseable probe must not fail the whole page; `None` makes the
         # role cards state that intent is unknown rather than assert a wrong one.
         online = None
+    if agg is None:
+        try:
+            agg = _aggregate()
+        except Exception as exc:
+            return {
+                "error": f"{type(exc).__name__}: {exc}",
+                "generated_at": None,
+                "overview": {}, "routes": [], "timeline": [],
+                "budget": {}, "gates": {}, "config": {}, "capacity": {},
+                "health": {"checks": [], "passed": 0, "failed": 0, "ok": False,
+                           "status": "fail"},
+                "write_intent": {"supported": False, "reason": "aggregate failed"},
+            }
     try:
-        return _aggregate().overview(basalt_online=online)
+        return agg.overview(basalt_online=online, served_models=served)
     except Exception as exc:
         return {
             "error": f"{type(exc).__name__}: {exc}",
@@ -229,10 +250,22 @@ def probe() -> dict[str, Any]:
             with urllib.request.urlopen(req, timeout=1.5) as resp:
                 raw_code = getattr(resp, "status", None) or resp.getcode() or 0
                 code_int = int(raw_code)
-                resp.read(256)
+                # Read the model LIST, not just 256 bytes of it. A reachable server offering the
+                # wrong model id is worse than an offline one: every dispatch 404s instantly and the
+                # health panel would otherwise report the tier as fine.
+                body = resp.read()
             online = 200 <= code_int < 300
+            served: list[str] = []
+            if online:
+                try:
+                    payload = json.loads(body.decode("utf-8", "replace"))
+                    served = [str(m.get("id")) for m in (payload.get("data") or [])
+                              if isinstance(m, dict) and m.get("id")]
+                except Exception:
+                    served = []
             return {"url": str(url), "online": online, "status_code": code_int,
-                    "latency_ms": int((time.monotonic() - started) * 1000)}
+                    "latency_ms": int((time.monotonic() - started) * 1000),
+                    "served_models": served}
         except Exception as exc:
             return {"url": str(url), "online": False, "status_code": None,
                     "latency_ms": int((time.monotonic() - started) * 1000),

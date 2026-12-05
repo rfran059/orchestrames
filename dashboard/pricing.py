@@ -90,6 +90,28 @@ def _ts_to_dt(value: Any) -> datetime | None:
         return None
 
 
+def _list_only(rows: Iterable[Mapping[str, Any]], start: datetime, now: datetime,
+               model_prefix: str) -> float:
+    """Cost of the same calls at LIST price with no member discount, for reconciliation."""
+    total = 0.0
+    for row in rows:
+        model = str(row.get("model") or "")
+        if not model.lower().startswith(model_prefix):
+            continue
+        when = _ts_to_dt(row.get("ts"))
+        if when is None or when < start or when > now:
+            continue
+        total += call_cost(
+            model,
+            int(row.get("in_new") or 0),
+            int(row.get("cache_read") or 0),
+            int(row.get("out") or 0),
+            when=when,
+            member=False,
+        )
+    return total
+
+
 def summarise(
     rows: Iterable[Mapping[str, Any]],
     *,
@@ -99,8 +121,9 @@ def summarise(
 ) -> dict[str, Any]:
     """Cost rollup over telemetry rows for one model family.
 
-    Returns the rolling 5-hour and 7-day windows plus the calendar month, because Command Code
-    enforces all three and a single monthly figure would hide a window that is about to bite.
+    Returns the rolling 5-hour, rolling 24-hour and 7-day windows plus the calendar month, because
+    Command Code enforces all of them and a single monthly figure would hide a window that is about
+    to bite.
     """
     now = now or datetime.now(timezone.utc)
     if now.tzinfo is None:
@@ -110,7 +133,7 @@ def summarise(
     week_start = now - timedelta(days=7)
 
     buckets = {
-        "month": 0.0, "week": 0.0, "window_5h": 0.0, "today": 0.0,
+        "month": 0.0, "week": 0.0, "window_5h": 0.0, "last_24h": 0.0,
     }
     tokens = {"in_new": 0, "cache_read": 0, "out": 0}
     calls = 0
@@ -144,7 +167,7 @@ def summarise(
         if when >= five_h_start:
             buckets["window_5h"] += cost
         if when >= now - timedelta(hours=24):
-            buckets["today"] += cost
+            buckets["last_24h"] += cost
         if when >= month_start:
             buckets["month"] += cost
             month_calls += 1
@@ -153,6 +176,9 @@ def summarise(
 
     return {
         "member": member,
+        # Same tokens at list price, no member discount. The gap between this and usd_month is the
+        # GOAT discount, and the provider's Usage page is closer to this number.
+        "usd_month_list": round(_list_only(rows, month_start, now, model_prefix), 4),
         "calls_total": calls,
         "calls_month": month_calls,
         "peak_calls_month": sum(
@@ -164,7 +190,7 @@ def summarise(
         "usd_month": round(buckets["month"], 4),
         "usd_week": round(buckets["week"], 4),
         "usd_window_5h": round(buckets["window_5h"], 4),
-        "usd_today": round(buckets["today"], 4),
+        "usd_last_24h": round(buckets["last_24h"], 4),
         "tokens_month": tokens,
         "unknown_models": sorted(unknown_models),
         "now": now.isoformat(),
