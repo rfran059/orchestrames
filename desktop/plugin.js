@@ -1579,7 +1579,35 @@ function ConfigView({ data, onSave }) {
               ] }) }),
               jsx('tbody', { children: tiers.map((t) =>
                 jsxs('tr', { children: [
-                  jsx('td', { style: S.td, children: jsx('span', { style: S.pill(C.muted), children: t.name }) }),
+                  jsx('td', { style: S.td, children: jsxs('div', {
+                    style: { display: 'flex', alignItems: 'center', gap: '6px' },
+                    children: [
+                      jsx('input', {
+                        value: draft[`name:${t.name}`] ?? t.name,
+                        onChange: (e) => setDraft((d) => ({ ...d, [`name:${t.name}`]: e.target.value })),
+                        onKeyDown: (e) => {
+                          if (e.key !== 'Enter') return
+                          const to = String(draft[`name:${t.name}`] ?? '').trim()
+                          if (to && to !== t.name) {
+                            save('tier_rename', { [t.name]: to }, `rename ${t.name} → ${to}`, `name:${t.name}`)
+                          }
+                        },
+                        style: { ...fieldStyle, width: '104px' },
+                        title: 'Rename this tier — the cap table, both role maps, the overflow target and the escalation ladder all follow',
+                      }),
+                      (draft[`name:${t.name}`] != null && (draft[`name:${t.name}`] || '').trim() !== t.name) &&
+                        jsx('button', {
+                          disabled: saving === `tier_rename:${t.name}`,
+                          onClick: () => {
+                            const to = (draft[`name:${t.name}`] || '').trim()
+                            if (to) save('tier_rename', { [t.name]: to },
+                                         `rename ${t.name} → ${to}`, `name:${t.name}`)
+                          },
+                          style: { ...S.tab(false), border: `1px solid ${C.ok}`, color: C.ok },
+                          children: saving === `tier_rename:${t.name}` ? '…' : 'rename',
+                        }),
+                    ],
+                  }) }),
                   jsx('td', { style: { ...S.td } , children: jsxs('div', {
                     style: { display: 'flex', alignItems: 'center', gap: '6px' },
                     children: [
@@ -1838,6 +1866,82 @@ function ConfigView({ data, onSave }) {
                   children: saving === 'max_parallel_subagents' ? '…' : 'save',
                 }),
                 jsx('span', { style: { fontSize: '10px', color: C.muted }, children: '1-64' }),
+              ],
+            }),
+
+            // --- default tier ---
+            // Which tier an unclassified task lands on. Editable in the API but not surfaced before.
+            jsxs('div', {
+              style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' },
+              children: [
+                jsx('span', { style: { ...S.statLabel }, children: 'Default tier' }),
+                jsx('select', {
+                  value: draft.default_tier ?? (c.default_tier || ''),
+                  onChange: (e) => setDraft((d) => ({ ...d, default_tier: e.target.value })),
+                  style: selectStyle,
+                  children: tiers.map((t) =>
+                    jsx('option', { value: t.name, style: optionStyle, children: t.name }, t.name)),
+                }),
+                jsx('button', {
+                  disabled: saving === 'default_tier' || draft.default_tier == null,
+                  onClick: () => save('default_tier', draft.default_tier ?? '', 'default tier'),
+                  style: { ...S.tab(false), border: `1px solid ${C.border}`,
+                    opacity: draft.default_tier == null ? 0.45 : 1 },
+                  children: saving === 'default_tier' ? '…' : 'save',
+                }),
+                jsx('span', { style: { fontSize: '10px', color: C.muted },
+                  children: 'where a task with no explicit role goes' }),
+              ],
+            }),
+
+            // --- local context window ---
+            jsxs('div', {
+              style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' },
+              children: [
+                jsx('span', { style: { ...S.statLabel }, children: 'Local context window' }),
+                jsx('input', {
+                  type: 'number', min: 1024, step: 1024,
+                  value: draft.local_ctx ?? (c.local_context_window ?? ''),
+                  onChange: (e) => setDraft((d) => ({ ...d, local_ctx: e.target.value })),
+                  style: fieldStyle,
+                }),
+                jsx('button', {
+                  disabled: saving === 'local_context_window' || draft.local_ctx == null,
+                  onClick: () => save('local_context_window', Number(draft.local_ctx), 'local context'),
+                  style: { ...S.tab(false), border: `1px solid ${C.border}`,
+                    opacity: draft.local_ctx == null ? 0.45 : 1 },
+                  children: saving === 'local_context_window' ? '…' : 'save',
+                }),
+                jsx('span', { style: { fontSize: '10px', color: C.muted }, children: 'tokens per local lane' }),
+              ],
+            }),
+
+            // --- free-tier overflow ---
+            // Where work goes when a FREE tier exhausts its monthly cap. This was editable in the
+            // API but had no control, so the one setting that decides whether a capped free tier
+            // silently refuses work or spills to a paid model could not be seen, let alone changed.
+            jsxs('div', {
+              style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' },
+              children: [
+                jsx('span', { style: { ...S.statLabel }, children: 'Free-tier overflow →' }),
+                jsx('select', {
+                  value: draft.overflow ?? (c.free_tier_cap_overflow || ''),
+                  onChange: (e) => setDraft((d) => ({ ...d, overflow: e.target.value })),
+                  style: selectStyle,
+                  children: [
+                    jsx('option', { value: '', style: optionStyle, children: '— refuse work —' }, '__none'),
+                    ...tiers.map((t) => jsx('option', { value: t.name, style: optionStyle, children: t.name }, t.name)),
+                  ],
+                }),
+                jsx('button', {
+                  disabled: saving === 'free_tier_cap_overflow' || draft.overflow == null,
+                  onClick: () => save('free_tier_cap_overflow', draft.overflow ?? '', 'free-tier overflow'),
+                  style: { ...S.tab(false), border: `1px solid ${C.border}`,
+                    opacity: draft.overflow == null ? 0.45 : 1 },
+                  children: saving === 'free_tier_cap_overflow' ? '…' : 'save',
+                }),
+                jsx('span', { style: { fontSize: '10px', color: C.muted },
+                  children: 'where a capped free tier spills. "refuse" fails the task instead.' }),
               ],
             }),
 

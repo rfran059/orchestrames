@@ -1277,6 +1277,51 @@ class TestDashboardAggregate(unittest.TestCase):
                          o["free_dispatches"] + o["metered_dispatches"] + o["plan_dispatches"])
         self.assertLess(o["free_share_pct"], 100.0)
 
+    def test_every_editable_setting_has_a_control_in_the_ui(self) -> None:
+        """An editable key with no control is a feature that does not exist.
+
+        `tier_rename` was implemented, tested and shipped on the backend while the Tier ladder still
+        rendered the name as a read-only pill — so the capability was invisible. The same had
+        happened to `free_tier_cap_overflow`, which decides whether a capped free tier refuses work
+        or spills to a paid model. Both were reachable only by hand-editing YAML.
+
+        This asserts the advertised editable surface and the UI agree, so a key cannot be added to
+        one without the other.
+        """
+        import importlib.util as ilu
+        import re
+
+        agg_path = PLUGIN_ROOT / "dashboard" / "_aggregate.py"
+        spec = ilu.spec_from_file_location("agg_editable", agg_path)
+        assert spec and spec.loader
+        mod = ilu.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        ui = (PLUGIN_ROOT / "desktop" / "plugin.js").read_text(encoding="utf-8", errors="replace")
+        # A bare substring match is too weak: the key also appears in `disabled ===` comparisons, so
+        # a key whose save button had been rewired away still "matched". Require the literal first
+        # argument of a save() call, which is the only thing that actually invokes the write path.
+        invoked = set(re.findall(r"save\(\s*'([^']+)'", ui))
+        missing = [k for k in mod.SETTINGS_WRITE_INTENT["editable"] if k not in invoked]
+        self.assertEqual(missing, [], f"editable but never saved by the UI: {missing}")
+
+    def test_tier_name_is_an_input_not_a_label(self) -> None:
+        """The rename control must actually be an editable field in the tier table.
+
+        A read-only pill for the tier name is exactly what shipped while `tier_rename` existed on
+        the backend. Counting inputs is not enough — it must read the tier name and offer to save it.
+        """
+        from pathlib import Path as _P
+        ui = (PLUGIN_ROOT / "desktop" / "plugin.js").read_text(encoding="utf-8", errors="replace")
+        self.assertIn("name:${t.name}", ui, "no per-tier name draft key")
+        self.assertIn("'tier_rename'", ui, "the rename action is not wired to the UI")
+        # The old read-only rendering must be gone.
+        self.assertNotIn(
+            "children: jsx('span', { style: S.pill(C.muted), children: t.name })",
+            ui,
+            "the tier name is still a read-only pill",
+        )
+
     def test_desktop_plugin_uses_only_allowed_imports(self) -> None:
         """A runtime desktop plugin may import ONLY '@hermes/plugin-sdk' and 'react'.
 

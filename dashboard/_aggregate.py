@@ -40,8 +40,11 @@ SETTINGS_WRITE_INTENT = {
         "tier_model",
         "tier_rename",
         "free_tier_monthly_cap",
+        # offline_role_tiers is settable on its own; role_default_tiers is NOT, because it is only
+        # ever written together with it by `tier_assignment`. Advertising it separately promised a
+        # control that does not exist — and a role edited in one map only is the defect that
+        # `tier_assignment` exists to prevent.
         "offline_role_tiers",
-        "role_default_tiers",
         "free_tier_cap_overflow",
         "max_parallel_subagents",
         "local_context_window",
