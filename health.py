@@ -109,11 +109,25 @@ class BasaltHealthMonitor:
             )
         except Exception as exc:
             elapsed = int((time.monotonic() - start) * 1000)
+            # Distinguish the two failures that look alike to an operator. A closed port on
+            # loopback is REFUSED in microseconds; a socket that accepts nothing for the whole
+            # timeout means the process is listening/accepting but not answering (wedged). Both
+            # printed as "urlopen error timed out" before, which sent the investigation in the
+            # wrong direction.
+            reason = f"{type(exc).__name__}: {exc}"
+            low = str(exc).lower()
+            if isinstance(exc, TimeoutError) or "timed out" in low:
+                reason = (
+                    f"{reason} — the port did not answer within {timeout_s}s "
+                    f"(process may be wedged, or firewalled)"
+                )
+            elif "refused" in low:
+                reason = f"{reason} — nothing is listening on that port"
             return ProbeResult(
                 url=url,
                 online=False,
                 status_code=None,
                 latency_ms=elapsed,
                 checked_at=time.monotonic(),
-                error=f"{type(exc).__name__}: {exc}",
+                error=reason,
             )

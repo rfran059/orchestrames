@@ -481,7 +481,7 @@ class TestOrchestratePluginV2(unittest.TestCase):
     def test_slash_commands_probe_and_8_lane_concurrency(self) -> None:
         cmd = OrchestrateCommand(store=self.store, get_settings=lambda: self.settings, health=self.health)
         self.assertIn("ON", cmd.handle("status", conversation_id="c3"))
-        self.assertIn("OFFLINE", cmd.handle("probe", conversation_id="c3"))
+        self.assertIn("probe FAILED", cmd.handle("probe", conversation_id="c3"))
         self.assertIn("OFF", cmd.handle("off", conversation_id="c3"))
         self.assertFalse(self.store.is_enabled())
         self.assertIn("ON", cmd.handle("on", conversation_id="c3"))
@@ -2244,7 +2244,7 @@ class TestGateScope(unittest.TestCase):
             health=health,
         )
         out = cmd.handle("probe", conversation_id="c-probe")
-        self.assertIn("Basalt OFFLINE", out)
+        self.assertIn("probe FAILED", out)
         self.assertIn("Effective offline routes:", out)
         for role, tier in (settings.offline_role_tiers or {}).items():
             self.assertIn(f"{role}->{tier}", out)
