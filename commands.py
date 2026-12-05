@@ -78,22 +78,11 @@ class OrchestrateCommand:
                     f"Basalt ONLINE at {p.url} (HTTP {p.status_code}, {p.latency_ms}ms). "
                     f"Scouts & mapped workers will use local ({settings.max_parallel_subagents} x {settings.local_context_window} ctx)."
                 )
-            # Name the check, and say what kind of failure it was. "OFFLINE (URLError ...)" left the
-            # obvious question open — WHICH endpoint failed? — and the tier name in the old message
-            # invited the guess that it was checking Flint/Beam. It is not: this is a single GET
-            # against the LOCAL Basalt endpoint listed above. Flint and Beam are remote providers
-            # reached through the commandcode API; this probe never contacts them.
-            kind = "refused (nothing listening)" if "refused" in p.error.lower() else (
-                "hung (no response)" if "timed out" in p.error.lower() else "unreachable"
-            )
+            # OFF is OFF. The URL is already named, so a timeout/latency descriptor adds nothing the
+            # operator needs — the routing consequence is the only actionable part.
             return (
-                f"Local Basalt probe FAILED: {kind} — GET {p.url} in {p.latency_ms}ms "
-                f"({p.error}).\n"
-                f"  This checks ONLY the local Basalt endpoint. Flint and Beam are remote "
-                f"(commandcode) and this probe never contacts them.\n"
-                f"Effective offline routes: {offline_summary}.\n"
-                f"  Local work therefore lands on Flint by default — the same intelligence class, with "
-                f"4x the context — while Beam stays reserved for long-context/cross-module work."
+                f"Basalt OFFLINE ({p.url}).\n"
+                f"Effective offline routes: {offline_summary}."
             )
 
         if sub == "on":
