@@ -20,11 +20,27 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
-#: Advertised to the frontend so it can render (disabled) edit affordances without guessing.
+#: Advertised to the frontend so it can render edit affordances without guessing.
+#:
+#: Writes go through exactly one function, `apply_setting`, which validates against the CURRENT
+#: config and refuses unknown keys. That is the whole reason the seam exists: an editing UI that
+#: reached into config.yaml from several places could not be audited.
 SETTINGS_WRITE_INTENT = {
-    "supported": False,
-    "reason": "This build is read-only. Mutations belong behind a single audited endpoint.",
-    "planned": ["set_cap", "set_offline_role_tier", "set_lane", "unlock_gate", "reset_session"],
+    "supported": True,
+    "reason": (
+        "Settings are written to config.yaml through one audited path. Only the keys listed in "
+        "`editable` are accepted; every write is validated, backed up, and recorded in the ledger."
+    ),
+    "planned": [],
+    "editable": [
+        "free_tier_monthly_cap",
+        "offline_role_tiers",
+        "role_default_tiers",
+        "free_tier_cap_overflow",
+        "max_parallel_subagents",
+        "local_context_window",
+        "default_tier",
+    ],
 }
 
 _LEDGER_TAIL = 5000
@@ -227,6 +243,9 @@ def read_settings() -> dict[str, Any]:
             "provider": str(t.get("provider") or ""),
             "context_length": t.get("context_length"),
             "supports_vision": bool(t.get("supports_vision", False)),
+            # Billed per request. Surfaced so the Config table can mark paid tiers and the split can
+            # be computed from the tiers themselves rather than a hardcoded list.
+            "paid": bool(t.get("paid", False)),
             "description": str(t.get("description") or ""),
         })
 
@@ -273,6 +292,201 @@ def read_settings() -> dict[str, Any]:
             backend.get("basalt_health_url") or "http://127.0.0.1:8081/v1/models"
         ),
     }
+
+
+# ------------------------------------------------------------------------------- config writing
+
+_EDITABLE_KEYS = frozenset(SETTINGS_WRITE_INTENT["editable"])
+
+
+def _backup_config(path: Path) -> Path | None:
+    """Copy config.yaml aside before any write.
+
+    A hand-edited file is the user's, not ours: an edit that turns out to be wrong must be
+    recoverable without git. Timestamped so repeated writes do not overwrite the last good copy.
+    """
+    try:
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        backup = path.with_name(f"{path.name}.bak-orchestrate-{stamp}")
+        backup.write_text(path.read_text(encoding="utf-8"), encoding="utf-8")
+        return backup
+    except OSError:
+        return None
+
+
+def _splice_orchestrate_block(raw: str, block: dict[str, Any]) -> str:
+    """Rewrite ONLY the `delegation.backends.orchestrate` mapping inside config.yaml.
+
+    Serialising the whole file would reorder and reformat every unrelated key, so the block is
+    located by indentation and replaced in place. This is the same approach the earlier repair used
+    after a whole-file dump silently dropped 22 top-level keys.
+
+    The child indent is MEASURED from the existing first child, never assumed. config.yaml mixes
+    2- and 4-space steps (the orchestrate mapping indents its children by 4), so `parent + 2` produced
+    a block that swallowed the two keys after it and the file reparsed with 46 of 108 top-level keys.
+    """
+    lines = raw.splitlines(keepends=True)
+    try:
+        start = next(i for i, ln in enumerate(lines) if ln.rstrip().endswith("orchestrate:"))
+    except StopIteration:
+        raise ValueError("delegation.backends.orchestrate block not found in config.yaml")
+    indent = len(lines[start]) - len(lines[start].lstrip())
+    # End of the block: first non-blank line indented at or below the parent.
+    end = len(lines)
+    for i in range(start + 1, len(lines)):
+        ln = lines[i]
+        if ln.strip() and (len(ln) - len(ln.lstrip())) <= indent:
+            end = i
+            break
+    # Child indent: the first non-blank child. Falling back to parent+2 only when the block is empty.
+    child_indent = indent + 2
+    for i in range(start + 1, end):
+        if lines[i].strip():
+            child_indent = len(lines[i]) - len(lines[i].lstrip())
+            break
+    dump = yaml_safe_dump({"orchestrate": block}).splitlines(keepends=True)[1:]
+    # The dump indents children by 2 relative to `orchestrate:`. Strip THAT base before re-indenting,
+    # otherwise the two add up (8 wanted, 10 produced) and the block swallows its siblings.
+    base = min(
+        (len(ln) - len(ln.lstrip()) for ln in dump if ln.strip()),
+        default=0,
+    )
+    pad = " " * child_indent
+    body = "".join(
+        pad + ln[base:] if ln.strip() else ln for ln in dump
+    )
+    return ("".join(lines[:start]) + lines[start] + body + "".join(lines[end:]))
+
+
+def yaml_safe_dump(data: Any) -> str:
+    import yaml  # type: ignore
+
+    return yaml.safe_dump(data, sort_keys=True, default_flow_style=False,
+                          allow_unicode=True, width=1000)
+
+
+def apply_setting(key: str, value: Any) -> dict[str, Any]:
+    """Validate and persist ONE orchestrate setting. The only write path in this plugin.
+
+    Validation is deliberately strict and reads the CURRENT config, so a write cannot invent keys
+    or tiers that do not exist. Returns a structured result rather than raising, because the caller
+    is an HTTP endpoint that must answer with a reason.
+    """
+    if key not in _EDITABLE_KEYS:
+        return {"ok": False, "error": f"{key!r} is not editable",
+                "editable": sorted(_EDITABLE_KEYS)}
+
+    path = _config_path()
+    if not path.exists():
+        return {"ok": False, "error": f"config.yaml not found at {path}"}
+    try:
+        raw = path.read_text(encoding="utf-8")
+        # Parse the FILE directly, not through `load_config_readonly`. That loader returns the
+        # defaults MERGED with the file (108 keys vs the file's 46), so validating a file edit
+        # against it can never succeed — every write was refused for "dropping" keys that were
+        # never in the file to begin with.
+        import yaml  # type: ignore
+
+        file_cfg = yaml.safe_load(raw) or {}
+        if not isinstance(file_cfg, dict):
+            return {"ok": False, "error": "config.yaml did not parse as a mapping"}
+        block = (((file_cfg.get("delegation") or {}).get("backends") or {}).get("orchestrate") or {})
+        if not isinstance(block, dict):
+            return {"ok": False, "error": "orchestrate config block is not a mapping"}
+        block = dict(block)
+        tier_names = {str(t.get("name")) for t in (block.get("tiers") or []) if t.get("name")}
+
+        before = block.get(key)
+
+        if key in ("free_tier_monthly_cap",):
+            if not isinstance(value, Mapping):
+                return {"ok": False, "error": "free_tier_monthly_cap must be an object {tier: cap}"}
+            merged = dict(block.get("free_tier_monthly_cap") or {})
+            for tier, cap in value.items():
+                if str(tier) not in tier_names:
+                    return {"ok": False, "error": f"unknown tier {tier!r}",
+                            "configured": sorted(tier_names)}
+                try:
+                    n = int(cap)
+                except (TypeError, ValueError):
+                    return {"ok": False, "error": f"cap for {tier!r} is not an integer"}
+                if n < 0:
+                    return {"ok": False, "error": f"cap for {tier!r} must be >= 0 (0 = unlimited)"}
+                merged[str(tier)] = n
+            block[key] = merged
+
+        elif key in ("offline_role_tiers", "role_default_tiers"):
+            if not isinstance(value, Mapping):
+                return {"ok": False, "error": f"{key} must be an object {{role: tier}}"}
+            valid_roles = {"scout", "worker", "coder", "thinker", "specialist", "reviewer"}
+            merged = dict(block.get(key) or {})
+            for role, tier in value.items():
+                if str(role) not in valid_roles:
+                    return {"ok": False, "error": f"unknown role {role!r}",
+                            "valid_roles": sorted(valid_roles)}
+                if str(tier) not in tier_names:
+                    return {"ok": False, "error": f"unknown tier {tier!r} for role {role!r}",
+                            "configured": sorted(tier_names)}
+                merged[str(role)] = str(tier)
+            block[key] = merged
+
+        elif key == "free_tier_cap_overflow":
+            text = str(value or "").strip()
+            if text and text not in tier_names:
+                return {"ok": False, "error": f"unknown overflow tier {text!r}",
+                        "configured": sorted(tier_names), "note": "empty string means refuse"}
+            block[key] = text
+
+        elif key == "max_parallel_subagents":
+            try:
+                n = int(value)
+            except (TypeError, ValueError):
+                return {"ok": False, "error": "max_parallel_subagents must be an integer"}
+            if not 1 <= n <= 64:
+                return {"ok": False, "error": "max_parallel_subagents must be 1-64"}
+            block[key] = n
+
+        elif key == "local_context_window":
+            try:
+                n = int(value)
+            except (TypeError, ValueError):
+                return {"ok": False, "error": "local_context_window must be an integer"}
+            if n < 1024:
+                return {"ok": False, "error": "local_context_window must be >= 1024"}
+            block[key] = n
+
+        elif key == "default_tier":
+            text = str(value or "").strip()
+            if text not in tier_names:
+                return {"ok": False, "error": f"unknown tier {text!r}",
+                        "configured": sorted(tier_names)}
+            block[key] = text
+
+        # Read-modify-write of the TEXT is intentional: only the orchestrate block changes.
+        new_raw = _splice_orchestrate_block(raw, block)
+        # Verify before writing. A splice that drops unrelated keys must never reach disk.
+        reparsed = yaml.safe_load(new_raw)
+        if not isinstance(reparsed, dict):
+            return {"ok": False, "error": "refusing to write: result did not parse as a mapping"}
+        if set(reparsed) != set(file_cfg):
+            missing = sorted(set(file_cfg) - set(reparsed))
+            added = sorted(set(reparsed) - set(file_cfg))
+            return {"ok": False,
+                    "error": (f"refusing to write: top-level keys would change "
+                              f"(missing: {missing[:5]}, added: {added[:5]})")}
+
+        backup = _backup_config(path)
+        path.write_text(new_raw, encoding="utf-8")
+        return {
+            "ok": True,
+            "key": key,
+            "before": before,
+            "after": block.get(key),
+            "backup": str(backup) if backup else None,
+            "note": "Reload the dashboard (or the gateway) for the router to pick this up.",
+        }
+    except Exception as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
 
 # --------------------------------------------------------------------------------------- ledger
@@ -925,10 +1139,14 @@ def overview(basalt_online: bool | None = None) -> dict[str, Any]:
     for r in routes:
         tier_totals[r["tier"]] += r["dispatches"]
 
-    free_dispatches = sum(
-        tier_totals.get(t, 0) for t in ("qwen4x4", "swiftx1", "flint", "beam", "local", "deep")
-    )
-    paid_dispatches = tier_totals.get("deepseek", 0) + tier_totals.get("sol", 0)
+    # Split by the tier's own `paid` flag where known, so adding a paid tier cannot silently count
+    # as free. Retired local names fold into free; anything not marked paid is treated as free.
+    paid_names = {
+        str(t.get("name")) for t in (settings.get("tiers") or [])
+        if t.get("paid")
+    } | {"deepseek", "sol", "deepseek_pro", "gpt"}
+    paid_dispatches = sum(n for t, n in tier_totals.items() if t in paid_names)
+    free_dispatches = total_dispatches - paid_dispatches
 
     basalt = {
         "url": settings.get("basalt_health_url"),

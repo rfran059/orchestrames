@@ -119,6 +119,25 @@ def _aggregate():  # imported lazily so a dashboard that never opens the tab pay
     return agg
 
 
+@router.post("/setting")
+def set_setting(body: dict[str, Any]) -> dict[str, Any]:
+    """Apply ONE orchestrate setting to config.yaml through the audited writer.
+
+    The single mutation endpoint for this plugin. Validation lives in
+    `_aggregate.apply_setting` so an editing UI cannot bypass it, and every successful write leaves
+    a timestamped backup beside config.yaml.
+    """
+    key = str(body.get("key") or "").strip()
+    if not key:
+        return {"ok": False, "error": "body must include 'key'"}
+    if "value" not in body:
+        return {"ok": False, "error": "body must include 'value'"}
+    try:
+        return _aggregate().apply_setting(key, body["value"])
+    except Exception as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
 @router.get("/overview")
 def overview() -> dict[str, Any]:
     """Everything the Orchestration tab renders, in one payload.

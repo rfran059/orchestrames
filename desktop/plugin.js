@@ -1125,35 +1125,94 @@ function GatesView({ data }) {
 
 function HealthView({ data }) {
   const h = data?.health || {}
+  const checks = h.checks || []
+  const failing = checks.filter((c) => !c.ok && !c.advisory)
+  const advisory = checks.filter((c) => !c.ok && c.advisory)
+  // A failed check's detail is the actionable part, so it gets its own colour rather than sharing
+  // muted grey with passing rows. Advisory failures are a different colour again: they report a
+  // fact without failing health, and colouring them like defects would cry wolf.
+  const detailColor = (c) => (c.ok ? C.muted : c.advisory ? C.warn : C.bad)
   return jsx(Card, {
     title: 'Invariants',
-    desc: 'Each row is a claim that MUST hold for the plugin to be working as intended. These are checked against the real ledger and settings, not inferred.',
-    right: jsx('span', { style: S.pill(statusColor(h.status)), children: `${h.passed}/${h.checks?.length || 0} · ${h.status || '?'}` }),
-    children: !h.checks?.length
+    desc: 'Each row is a claim that MUST hold for the plugin to be working as intended. These are checked against the real ledger and settings, not inferred. Red detail is a defect; amber detail is informational and does not fail health.',
+    right: jsx('span', { style: S.pill(statusColor(h.status)), children: `${h.passed}/${checks.length} · ${h.status || '?'}` }),
+    children: !checks.length
       ? jsx(Empty, { children: 'No checks ran — the aggregate failed. See the error banner above.' })
-      : jsx('div', { style: { display: 'flex', flexDirection: 'column', gap: '2px' },
-          children: h.checks.map((c) =>
-            jsxs('div', {
-              style: {
-                display: 'flex', gap: '10px', alignItems: 'baseline',
-                padding: '9px 4px', borderBottom: `1px solid ${C.border}`,
-              },
-              children: [
-                jsx('span', { style: { color: c.ok ? C.ok : C.bad, fontFamily: C.mono }, children: c.ok ? 'PASS' : 'FAIL' }),
-                jsx('span', { style: { flex: 1 }, children: c.label }),
-                jsx('span', { style: { ...S.mono, color: c.ok ? C.muted : C.bad }, children: c.detail }),
-              ],
-            }, c.id)
-          ) }),
+      : jsxs('div', { children: [
+          // Failures first: on a long list they must not require scrolling to find.
+          failing.length > 0 && jsxs('div', {
+            style: {
+              display: 'flex', gap: '8px', alignItems: 'baseline',
+              padding: '8px 10px', marginBottom: '10px', borderRadius: '6px',
+              border: `1px solid ${C.bad}`, background: 'transparent',
+              fontSize: '11.5px', color: C.bad, flexWrap: 'wrap',
+            },
+            children: [
+              jsx('span', { style: { fontWeight: 600 }, children: `${failing.length} failing` }),
+              jsx('span', { style: { color: C.muted }, children: failing.map((c) => c.label).join(' · ') }),
+            ],
+          }),
+          jsx('div', { style: { display: 'flex', flexDirection: 'column', gap: '2px' },
+            children: checks.map((c) =>
+              jsxs('div', {
+                style: {
+                  display: 'flex', gap: '10px', alignItems: 'baseline',
+                  padding: '9px 4px', borderBottom: `1px solid ${C.border}`,
+                },
+                children: [
+                  jsx('span', {
+                    style: {
+                      color: c.ok ? C.ok : c.advisory ? C.warn : C.bad,
+                      fontFamily: C.mono, flexShrink: 0,
+                    },
+                    children: c.ok ? 'PASS' : c.advisory ? 'ADV' : 'FAIL',
+                  }),
+                  jsx('span', { style: { flex: 1, color: c.ok ? C.fg : undefined }, children: c.label }),
+                  jsx('span', {
+                    style: {
+                      ...S.mono, color: detailColor(c),
+                      fontWeight: c.ok ? 400 : 600,
+                    },
+                    children: c.detail,
+                  }),
+                ],
+              }, c.id)
+            ) }),
+        ] }),
   })
 }
 
-function ConfigView({ data }) {
+function ConfigView({ data, onSave }) {
   const c = data?.config || {}
   const tiers = c.tiers || []
   const offline = c.offline_role_tiers || {}
   const caps = c.free_tier_monthly_cap || {}
   const write = data?.write_intent || {}
+  const [saving, setSaving] = useState(null)
+  const [result, setResult] = useState(null)
+  const [draft, setDraft] = useState({})
+  const [roleDraft, setRoleDraft] = useState({})
+
+  const save = async (key, value, label) => {
+    if (!onSave) return
+    setSaving(key)
+    setResult(null)
+    try {
+      const res = await onSave(key, value)
+      setResult({ key, label, ...(res || {}) })
+      if (res && res.ok) setDraft((d) => { const n = { ...d }; delete n[key]; return n })
+    } catch (err) {
+      setResult({ key, label, ok: false, error: err?.message || 'request failed' })
+    } finally {
+      setSaving(null)
+    }
+  }
+
+  const fieldStyle = {
+    background: 'transparent', color: C.fg, border: `1px solid ${C.border}`,
+    borderRadius: '5px', padding: '3px 7px', fontSize: '11px', width: '84px',
+    fontFamily: C.mono,
+  }
 
   return jsxs('div', {
     style: VSTACK,
@@ -1183,6 +1242,7 @@ function ConfigView({ data }) {
                 jsx('th', { style: S.th, children: 'Provider' }),
                 jsx('th', { style: { ...S.th, textAlign: 'right' }, children: 'Context' }),
                 jsx('th', { style: S.th, children: 'Vision' }),
+                jsx('th', { style: S.th, children: 'Billing' }),
                 jsx('th', { style: { ...S.th, textAlign: 'right' }, children: 'Monthly cap' }),
               ] }) }),
               jsx('tbody', { children: tiers.map((t) =>
@@ -1194,6 +1254,10 @@ function ConfigView({ data }) {
                   jsx('td', { style: S.td, children: jsx('span', {
                     style: S.pill(t.supports_vision ? C.ok : C.muted),
                     children: t.supports_vision ? 'image' : 'text only',
+                  }) }),
+                  jsx('td', { style: S.td, children: jsx('span', {
+                    style: S.pill(t.paid ? C.warn : C.ok),
+                    children: t.paid ? 'paid' : 'free',
                   }) }),
                   jsx('td', { style: S.tdNum, children: caps[t.name] != null ? num(caps[t.name]) : '—' }),
                 ] }, t.name)
@@ -1213,20 +1277,112 @@ function ConfigView({ data }) {
 
       jsx(Card, {
         title: 'Editing',
-        desc: write.reason || 'This view is read-only.',
+        desc: write.supported
+          ? 'Writes go to config.yaml through one audited path: values are validated against the tiers and roles that actually exist, a timestamped backup is taken, and the file is re-parsed before anything is committed. Reload after saving for the router to pick it up.'
+          : (write.reason || 'This view is read-only.'),
         children: jsxs('div', {
-          style: { display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' },
+          style: { display: 'flex', flexDirection: 'column', gap: '16px' },
           children: [
-            ...(write.planned || []).map((p) =>
-              jsx('button', {
-                disabled: true,
-                style: { ...S.tab(false), opacity: 0.45, cursor: 'not-allowed', border: `1px solid ${C.border}` },
-                title: 'Not implemented — read-only build',
-                children: p,
-              }, p)
-            ),
-            jsx('span', { style: { fontSize: '11px', color: C.muted },
-              children: 'Mutations are deliberately unimplemented until there is one audited endpoint for them.' }),
+            result && jsxs('div', {
+              style: {
+                border: `1px solid ${result.ok ? C.ok : C.bad}`, borderRadius: '6px',
+                padding: '8px 10px', fontSize: '11.5px',
+                color: result.ok ? C.ok : C.bad, overflowWrap: 'anywhere',
+              },
+              children: result.ok
+                ? `Saved ${result.label}: ${JSON.stringify(result.before)} → ${JSON.stringify(result.after)}${
+                    result.backup ? ` · backup ${result.backup.split(/[\\/]/).pop()}` : ''}`
+                : `Refused ${result.label}: ${result.error}`,
+            }),
+
+            // --- monthly caps ---
+            tiers.filter((t) => caps[t.name] != null).length > 0 && jsxs('div', {
+              children: [
+                jsx('div', { style: { ...S.statLabel, marginBottom: '6px' }, children: 'Monthly cap' }),
+                jsx('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px' } ,
+                  children: tiers.filter((t) => caps[t.name] != null).map((t) =>
+                    jsxs('div', {
+                      style: { display: 'flex', alignItems: 'center', gap: '8px' },
+                      children: [
+                        jsx('span', { style: { ...S.mono, width: '84px', flexShrink: 0 }, children: t.name }),
+                        jsx('input', {
+                          type: 'number', min: 0,
+                          value: draft[`cap:${t.name}`] ?? caps[t.name],
+                          onChange: (e) => setDraft((d) => ({ ...d, [`cap:${t.name}`]: e.target.value })),
+                          style: fieldStyle,
+                        }),
+                        jsx('button', {
+                          disabled: saving === 'free_tier_monthly_cap',
+                          onClick: () => save('free_tier_monthly_cap', { [t.name]: Number(draft[`cap:${t.name}`] ?? caps[t.name]) }, `cap ${t.name}`),
+                          style: { ...S.tab(false), border: `1px solid ${C.border}`, opacity: saving ? 0.5 : 1 },
+                          children: saving === 'free_tier_monthly_cap' ? '…' : 'save',
+                        }),
+                        jsx('span', { style: { fontSize: '10px', color: C.muted }, children: '0 = unlimited' }),
+                      ],
+                    }, t.name)
+                  ) }),
+              ],
+            }),
+
+            // --- offline reroutes ---
+            Object.keys(offline).length > 0 && jsxs('div', {
+              children: [
+                jsx('div', { style: { ...S.statLabel, marginBottom: '6px' }, children: 'Basalt-offline route' }),
+                jsx('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px' },
+                  children: Object.entries(offline).sort().map(([role, tier]) =>
+                    jsxs('div', {
+                      style: { display: 'flex', alignItems: 'center', gap: '8px' },
+                      children: [
+                        jsx('span', { style: { ...S.mono, width: '84px', flexShrink: 0 }, children: role }),
+                        jsx('select', {
+                          value: roleDraft[`role:${role}`] ?? tier,
+                          onChange: (e) => setRoleDraft((d) => ({ ...d, [`role:${role}`]: e.target.value })),
+                          style: { ...fieldStyle, width: '110px', padding: '3px 4px' },
+                          children: tiers.map((t) => jsx('option', { value: t.name, children: t.name }, t.name)),
+                        }),
+                        jsx('button', {
+                          disabled: saving === 'offline_role_tiers',
+                          onClick: () => save('offline_role_tiers', { [role]: roleDraft[`role:${role}`] ?? tier }, `${role} offline route`),
+                          style: { ...S.tab(false), border: `1px solid ${C.border}`, opacity: saving ? 0.5 : 1 },
+                          children: saving === 'offline_role_tiers' ? '…' : 'save',
+                        }),
+                      ],
+                    }, role)
+                  ) }),
+              ],
+            }),
+
+            // --- parallelism ---
+            jsxs('div', {
+              style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' },
+              children: [
+                jsx('span', { style: { ...S.statLabel }, children: 'Max parallel subagents' }),
+                jsx('input', {
+                  type: 'number', min: 1, max: 64,
+                  value: draft.max_parallel ?? c.max_parallel_subagents ?? 12,
+                  onChange: (e) => setDraft((d) => ({ ...d, max_parallel: e.target.value })),
+                  style: fieldStyle,
+                }),
+                jsx('button', {
+                  disabled: saving === 'max_parallel_subagents',
+                  onClick: () => save('max_parallel_subagents', Number(draft.max_parallel ?? c.max_parallel_subagents ?? 12), 'max parallel'),
+                  style: { ...S.tab(false), border: `1px solid ${C.border}`, opacity: saving ? 0.5 : 1 },
+                  children: saving === 'max_parallel_subagents' ? '…' : 'save',
+                }),
+                jsx('span', { style: { fontSize: '10px', color: C.muted }, children: '1-64' }),
+              ],
+            }),
+
+            !write.supported && jsx('div', {
+              style: { display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' },
+              children: (write.planned || []).map((p) =>
+                jsx('button', {
+                  disabled: true,
+                  style: { ...S.tab(false), opacity: 0.45, cursor: 'not-allowed', border: `1px solid ${C.border}` },
+                  children: p,
+                }, p)
+              ),
+            }),
           ],
         }),
       }),
@@ -1264,6 +1420,13 @@ function OrchestratePage({ ctx }) {
       setProbe({ online: false, error: 'unreachable' })
     }
   }, [ctx])
+
+  const saveSetting = useCallback(async (key, value) => {
+    const res = await ctx.rest('/setting', { method: 'POST', body: { key, value } })
+    // Refresh so the view reflects what was actually written, not what was requested.
+    if (res && res.ok) await load()
+    return res
+  }, [ctx, load])
 
   useEffect(() => {
     load()
@@ -1352,7 +1515,7 @@ function OrchestratePage({ ctx }) {
           view === 'budget' && jsx(BudgetView, { data }),
           view === 'gates' && jsx(GatesView, { data }),
           view === 'health' && jsx(HealthView, { data }),
-          view === 'config' && jsx(ConfigView, { data }),
+          view === 'config' && jsx(ConfigView, { data, onSave: saveSetting }),
         ],
       }),
     ],

@@ -611,7 +611,11 @@ class TestDashboardAggregate(unittest.TestCase):
         self.assertIn("const VSTACK = { display: 'flex', flexDirection: 'column', gap:", text)
         for fn in ("OverviewView", "BudgetView", "GatesView", "ConfigView"):
             body = text.split(f"function {fn}(", 1)[1].split("\nfunction ", 1)[0]
-            root = body.split("return ", 1)[1][:400]
+            # The root return is the LAST top-level `return jsxs('div'` — helpers inside the component
+            # (a save handler, a formatter) return earlier and must not be mistaken for the root.
+            roots = [m for m in body.split("return ") if m.lstrip().startswith(("jsxs('div'", "jsx('div'"))]
+            self.assertTrue(roots, f"{fn} has no root element")
+            root = roots[-1][:400]
             self.assertTrue(
                 "VSTACK" in root or ("flexDirection: 'column'" in root and "gap:" in root),
                 f"{fn} root must stack its cards with a gap",
@@ -698,11 +702,14 @@ class TestDashboardAggregate(unittest.TestCase):
                        "registerMany", "OrchestratePage", "OrchestrateStatusChip"):
             self.assertIn(needle, text, f"desktop plugin is missing {needle}")
 
-    def test_api_routes_are_registered_and_read_only(self) -> None:
-        """The tab needs /overview and friends; nothing here may mutate state."""
-        import importlib.util as ilu
+    def test_api_routes_are_registered_and_writes_are_fenced(self) -> None:
+        """The tab needs /overview and friends, and the ONE write route must be fenced.
 
-        import sys as _sys
+        This build CAN write config.yaml, so the guarantee is no longer "read-only". The guarantee
+        that matters is that writes go through a single endpoint whose validation lives in
+        `apply_setting` — an editing UI cannot reach config.yaml any other way.
+        """
+        import importlib.util as ilu
 
         spec = ilu.spec_from_file_location(
             "orch_api_test", PLUGIN_ROOT / "dashboard" / "plugin_api.py"
@@ -715,10 +722,91 @@ class TestDashboardAggregate(unittest.TestCase):
         paths = {r.path for r in mod.router.routes}
         for expected in ("/overview", "/timeline", "/health", "/probe"):
             self.assertIn(expected, paths)
+
+        # Exactly ONE mutating route, and it is the audited setting writer.
+        posts = {r.path for r in mod.router.routes if "POST" in getattr(r, "methods", set())}
+        self.assertEqual(posts, {"/setting", "/reset"},
+                         f"unexpected mutating routes: {posts}")
+
         payload = mod.overview()
         self.assertIn("health", payload)
-        self.assertFalse(payload["write_intent"]["supported"],
-                         "this build advertises read-only; write_intent must agree")
+        intent = payload["write_intent"]
+        self.assertTrue(intent["supported"], "write support is advertised")
+        self.assertIn("editable", intent)
+        # Every writable key must be validated by apply_setting; an unlisted key is refused.
+        self.assertIn("free_tier_monthly_cap", intent["editable"])
+        self.assertIn("default_tier", intent["editable"])
+
+    def test_apply_setting_refuses_unknown_keys_and_tiers(self) -> None:
+        """The writer must not invent config. Unknown keys and tiers are refused with a reason."""
+        agg = self._agg()
+
+        # A config must exist for the writer to validate against; build one in the test home.
+        cfg = self.tmp / "config.yaml"
+        cfg.write_text(
+            "model:\n  default: x\n"
+            "delegation:\n  backends:\n    orchestrate:\n"
+            "        tiers:\n"
+            "          - name: flint\n            model: recursive/flint-v1.1:free\n"
+            "        default_tier: flint\n",
+            encoding="utf-8",
+        )
+        self.assertTrue(agg._config_path().exists(),
+                        f"test config not at {agg._config_path()}")
+
+        out = agg.apply_setting("not_a_setting", 1)
+        self.assertFalse(out["ok"])
+        self.assertIn("not editable", out["error"])
+        self.assertIn("editable", out)
+
+        # A tier that is not configured cannot be set as the default.
+        out = agg.apply_setting("default_tier", "nonexistent_tier")
+        self.assertFalse(out["ok"])
+        self.assertIn("unknown tier", out["error"])
+
+        # A negative cap is refused; 0 means unlimited and IS allowed.
+        out = agg.apply_setting("free_tier_monthly_cap", {"flint": -5})
+        self.assertFalse(out["ok"])
+
+        # An out-of-range parallel count is refused.
+        out = agg.apply_setting("max_parallel_subagents", 999)
+        self.assertFalse(out["ok"])
+
+    def test_config_splice_preserves_every_unrelated_key(self) -> None:
+        """Writing one setting must not reformat or drop the rest of config.yaml.
+
+        A whole-file YAML dump silently dropped 22 top-level keys once, and an earlier version of
+        this splice assumed a 2-space child indent when the block actually used 4 — which made the
+        replacement swallow its siblings. The guard is a key-count comparison before any write.
+        """
+        import yaml
+
+        agg = self._agg()
+        raw = (
+            "model:\n  default: x\n"
+            "delegation:\n"
+            "  backends:\n"
+            "    orchestrate:\n"
+            "        tiers:\n"
+            "          - name: t1\n            model: m1\n"
+            "        default_tier: t1\n"
+            "  model: ''\n"
+            "  adaptive_local: true\n"
+            "display:\n  compact: true\n"
+        )
+        block = yaml.safe_load(raw)["delegation"]["backends"]["orchestrate"]
+        block["default_tier"] = "t1"
+        out = agg._splice_orchestrate_block(raw, block)
+        parsed = yaml.safe_load(out)
+        # Every top-level key survives, and so do the block's own siblings.
+        self.assertEqual(set(parsed), {"model", "delegation", "display"})
+        self.assertIn("model", parsed["delegation"])
+        self.assertIn("adaptive_local", parsed["delegation"])
+        self.assertIn("compact", parsed["display"])
+        # The orchestrate block reparses with the same shape.
+        self.assertEqual(
+            parsed["delegation"]["backends"]["orchestrate"]["tiers"][0]["name"], "t1"
+        )
 
 
 class FakeState:

@@ -81,8 +81,39 @@ DEFAULT_TIERS: list[dict[str, Any]] = [
         "model": "deepseek/deepseek-v4.1-flash",
         "context_length": 1000000,
         "supports_vision": True,
+        "paid": True,
+    },
+    {
+        "name": "deepseek_pro",
+        "description": (
+            "DeepSeek V4 PRO via Command Code (1M ctx). The stronger DeepSeek, for work that "
+            "Flash gets wrong twice. Paid: each dispatch is billed."
+        ),
+        "provider": "commandcode",
+        "model": "deepseek/deepseek-v4-pro",
+        "context_length": 1000000,
+        "supports_vision": False,
+        "paid": True,
+    },
+    {
+        "name": "gpt",
+        "description": (
+            "GPT via Command Code (gpt-5.5, 1M ctx, vision). Paid. Use for work that needs a "
+            "frontier model and where a wrong answer costs more than the call."
+        ),
+        "provider": "commandcode",
+        "model": "gpt-5.5",
+        "context_length": 1000000,
+        "supports_vision": True,
+        "paid": True,
     },
 ]
+
+# Tiers billed per request. Everything else is free (local Basalt, Flint, Beam). Used to separate
+# "what did the free tiers carry" from "what did this cost", which is the whole point of the split.
+PAID_TIERS: frozenset[str] = frozenset(
+    str(t["name"]) for t in DEFAULT_TIERS if t.get("paid")
+)
 
 # Provider prefix marking a tier as served by the local Basalt rig. Every Basalt tier shares ONE
 # endpoint and ONE availability state: when it is down, all of them are unreachable together. That
@@ -101,16 +132,20 @@ BASALT_SIBLING_TIERS: dict[str, frozenset[str]] = {
 # Tiers that accept image inputs. Flint and Beam are text-only APIs: an image sent to either is
 # dropped. Membership here is a CLAIM only; `delegation._tier_supports_vision` re-checks the tier's
 # own `supports_vision` flag and, for Basalt, what the endpoint reports as actually resident.
-VISION_CAPABLE_TIERS: tuple[str, ...] = ("qwen4x4", "swiftx1", "deepseek")
+VISION_CAPABLE_TIERS: tuple[str, ...] = ("qwen4x4", "swiftx1", "deepseek", "gpt")
 
 # Vision-capable tier a text-only tier falls back to when a task carries images. DeepSeek is
 # preferred (1M ctx, so a Beam-sized task keeps its window). Basalt tiers may map to each other so a
 # 256k image task is not down-scoped to 128k when Swift is online.
 VISION_FALLBACK_TIER: dict[str, str] = {
+    # Cheapest vision-capable destination first. deepseek (Flash) is the default paid fallback;
+    # gpt is reachable explicitly but must not be chosen by a reroute, since it costs more.
     "flint": "deepseek",
     "beam": "deepseek",
     "qwen4x4": "swiftx1",
     "swiftx1": "qwen4x4",
+    "deepseek_pro": "deepseek",
+    "gpt": "deepseek",
 }
 
 # Default tier for each team role when Basalt is ONLINE.
