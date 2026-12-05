@@ -143,15 +143,18 @@ class TestDashboardAggregate(unittest.TestCase):
         beam = routes[("beam", "reflection/beam-contributor:free")]
         self.assertEqual(beam["overflows"], 1, "cap_overflow must be counted")
 
-    def test_budget_reconciles_reserved_vs_dispatched(self) -> None:
-        """flint dispatched=5 but reserved=2 — the gap must be reported, not hidden.
+    def test_budget_counts_pre_cap_dispatches_against_the_cap(self) -> None:
+        """flint dispatched=5 but reserved=2 — all 5 count against the cap.
 
-        This is the confusion that produced 'why does it say 2 dispatched but 1/1000 used'.
+        The reservation counter only starts when the cap is configured, so dispatches made before
+        that were invisible to the monthly total and the cap over-reported headroom. The provider
+        counts them regardless, so USED is the larger of the two counters. `unmetered_dispatches`
+        keeps the pre-cap count visible without excluding it.
         """
         agg = self._agg()
         tiers = {t["tier"]: t for t in agg.overview()["budget"]["tiers"]}
-        self.assertEqual(tiers["flint"]["reserved"], 2)
         self.assertEqual(tiers["flint"]["dispatched_lifetime"], 5)
+        self.assertEqual(tiers["flint"]["reserved"], 5, "pre-cap dispatches must count")
         self.assertEqual(tiers["flint"]["unmetered_dispatches"], 3)
 
     def test_gates_and_block_counts(self) -> None:

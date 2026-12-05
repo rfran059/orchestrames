@@ -319,7 +319,12 @@ def _route_rows(ledger: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
     for ev in ledger:
         if ev.get("event") != "route":
             continue
-        tier = str(ev.get("tier") or "?")
+        # Retired tier names are mapped to their current equivalent BEFORE grouping, so historical
+        # rows join the current tier instead of sitting in a row that no longer exists. Without this
+        # the table shows `local` and `qwen4x4` as two separate tiers for the same hardware.
+        tier = LEGACY_TIER_NAMES.get(
+            str(ev.get("tier") or "?").lower(), str(ev.get("tier") or "?")
+        )
         model = str(ev.get("model") or "?")
         row = agg.setdefault(
             (tier, model),
@@ -426,12 +431,19 @@ def _budget_view(budget: Mapping[str, Any], settings: Mapping[str, Any],
                  ledger: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
     month = _month_key()
     used_map = (budget.get("tier_requests_month") or {}).get(month) or {}
+    lifetime_map = budget.get("tier_requests") or {}
     caps = settings.get("free_tier_monthly_cap") or {}
     tiers = []
     for tier, cap in sorted(caps.items()):
         cap = int(cap or 0)
-        used = int(used_map.get(tier, 0) or 0)
-        dispatched = int((budget.get("tier_requests") or {}).get(tier, 0) or 0)
+        # USED is the larger of the reservation counter and the lifetime dispatch counter. The
+        # reservation counter only starts at zero when the cap is first configured, so requests made
+        # before that were invisible to the monthly total and the cap over-reported headroom. The
+        # provider counts them regardless, so this does too — a cap that ignores earlier traffic is
+        # not a cap.
+        reserved = int(used_map.get(tier, 0) or 0)
+        dispatched = int(lifetime_map.get(tier, 0) or 0)
+        used = max(reserved, dispatched)
         tiers.append({
             "tier": tier,
             "reserved": used,
@@ -439,10 +451,9 @@ def _budget_view(budget: Mapping[str, Any], settings: Mapping[str, Any],
             "pct": round((used / cap) * 100.0, 1) if cap else 0.0,
             "dispatched_lifetime": dispatched,
             "exhausted": bool(cap and used >= cap),
-            # Reserved counts against the provider's quota; dispatched is a separate lifetime
-            # counter. They differ legitimately — this field makes the difference explicit rather
-            # than leaving two numbers that look contradictory.
-            "unmetered_dispatches": max(0, dispatched - used),
+            # Dispatch count that the reservation counter never recorded. Kept visible so the
+            # difference between the two counters stays explicable rather than looking like a bug.
+            "unmetered_dispatches": max(0, dispatched - reserved),
         })
 
     daily = budget.get("daily") or {}

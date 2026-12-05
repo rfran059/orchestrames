@@ -210,7 +210,7 @@ function OrchestrateStatusChip({ ctx }) {
                     style: { fontWeight: 600, fontSize: '12px' },
                     children: [
                       windowMode === '24h' ? '24h Token Spread' : 'Session Token Spread',
-                      pctInt !== null ? ` (${pctInt}% non-${primaryLabel})` : '',
+                      pctInt !== null ? ` · ${pctInt}% non-${primaryLabel}` : '',
                     ],
                   }),
                   freePctInt !== null &&
@@ -932,7 +932,9 @@ function BudgetView({ data }) {
                             jsx('span', { style: { color: C.muted }, children: `${pct(t.pct)} of cap` }),
                             jsxs('span', { style: { color: C.muted, fontSize: '11px' }, children: [
                               '· ', `${t.dispatched_lifetime} dispatched`,
-                              t.unmetered_dispatches > 0 ? ` (${t.unmetered_dispatches} pre-cap)` : '',
+                              t.unmetered_dispatches > 0
+                                ? ` · ${t.unmetered_dispatches} pre-cap`
+                                : '',
                             ] }),
                           ],
                         }),
