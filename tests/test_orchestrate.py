@@ -576,6 +576,54 @@ class TestDashboardAggregate(unittest.TestCase):
             # Cards are separated by the wrapper's gap, not by a per-card margin that would double it.
             self.assertIn("flexDirection: 'column', gap:", body)
 
+    def test_gap_below_the_sticky_bar_lives_outside_the_bar(self) -> None:
+        """The separation from the sticky bar must come from the page, not the bar's own children.
+
+        The tab row carried `margin: '14px 0 16px'` INSIDE the sticky wrapper, so the bar's bottom
+        border sat directly beneath the tabs and content began flush against it. Space that belongs
+        after the bar has to be outside it, or the bar's border trims it away.
+        """
+        text = (PLUGIN_ROOT / "desktop" / "plugin.js").read_text(encoding="utf-8", errors="replace")
+        sticky = text.split("sticky: {", 1)[1].split("}\n", 1)[0]
+        self.assertNotIn("paddingBottom", sticky.replace(" ", ""))
+        self.assertNotIn("padding: '20px 24px 16px'", sticky)
+        # A dedicated body wrapper supplies the gap, and every view is rendered inside it.
+        self.assertIn("body: {", text)
+        body = text.split("body: {", 1)[1].split("}", 1)[0]
+        self.assertIn("paddingTop", body)
+        self.assertIn("gap", body)
+        body_block = text.split("style: S.body,", 1)[1]
+        for view in ("OverviewView", "RoutesView", "TimelineView", "BudgetView",
+                     "GatesView", "HealthView", "ConfigView"):
+            self.assertIn(view, body_block, f"{view} must render inside the spaced body wrapper")
+        # Tabs keep only their own inline spacing, not a margin that leaks past the border.
+        self.assertIn("margin: '14px 0 10px'", text)
+
+    def test_every_multi_card_view_stacks_with_a_gap(self) -> None:
+        """A view that returns sibling cards without a gap renders them flush together.
+
+        Overview did exactly that while Budget had a gap, which is why the defect looked page-specific
+        rather than systematic.
+        """
+        import re
+
+        text = (PLUGIN_ROOT / "desktop" / "plugin.js").read_text(encoding="utf-8", errors="replace")
+        self.assertIn("const VSTACK = { display: 'flex', flexDirection: 'column', gap:", text)
+        for fn in ("OverviewView", "BudgetView", "GatesView", "ConfigView"):
+            body = text.split(f"function {fn}(", 1)[1].split("\nfunction ", 1)[0]
+            root = body.split("return ", 1)[1][:400]
+            self.assertTrue(
+                "VSTACK" in root or ("flexDirection: 'column'" in root and "gap:" in root),
+                f"{fn} root must stack its cards with a gap",
+            )
+
+    def test_pills_have_room_inside_their_border(self) -> None:
+        """1px vertical padding on 10px text made every pill look cramped against its own border."""
+        text = (PLUGIN_ROOT / "desktop" / "plugin.js").read_text(encoding="utf-8", errors="replace")
+        pill = text.split("pill: (color) => ({", 1)[1].split("}),", 1)[0]
+        self.assertIn("padding: '2px 9px'", pill.replace("padding: '1px 7px'", "OLD"))
+        self.assertIn("lineHeight", pill)
+
     def test_desktop_plugin_uses_only_allowed_imports(self) -> None:
         """A runtime desktop plugin may import ONLY '@hermes/plugin-sdk' and 'react'.
 

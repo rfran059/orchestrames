@@ -432,6 +432,9 @@ const C = {
   mono: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
 }
 
+// Every view root stacks its cards with the same rhythm.
+const VSTACK = { display: 'flex', flexDirection: 'column', gap: '14px' }
+
 const S = {
   page: { padding: '0 24px 24px', maxWidth: '1180px', color: C.fg, fontSize: '13px' },
   // Sticky header + tab bar. The panel scrolls as one document, so pinning the title and tabs to the
@@ -440,13 +443,18 @@ const S = {
   sticky: {
     position: 'sticky', top: 0, zIndex: 20,
     background: C.bg,
+    // No bottom padding or margin on the tabs: the bar's own border is the last thing in it, and the
+    // gap after the bar is provided by the page content wrapper so the bar cannot trim it.
     margin: '0 -24px', padding: '20px 24px 0',
     borderBottom: `1px solid ${C.border}`,
   },
+  // Content below the sticky bar. The top gap lives HERE, so the bar stays visually sealed to its
+  // border and the space reads as separation rather than as a gap inside the bar.
+  body: { paddingTop: '16px', display: 'flex', flexDirection: 'column', gap: '14px' },
   header: { display: 'flex', alignItems: 'center', gap: '10px', marginBottom: '4px' },
   h1: { fontSize: '17px', fontWeight: 600, margin: 0 },
   sub: { color: C.muted, fontSize: '12px', marginTop: '2px' },
-  tabs: { display: 'flex', gap: '2px', flexWrap: 'wrap', margin: '14px 0 16px' },
+  tabs: { display: 'flex', gap: '2px', flexWrap: 'wrap', margin: '14px 0 10px' },
   tab: (active) => ({
     padding: '5px 11px', borderRadius: '5px', border: 'none', cursor: 'pointer',
     fontSize: '12px', fontWeight: active ? 600 : 400,
@@ -498,9 +506,9 @@ const S = {
   },
   mono: { fontFamily: C.mono, fontSize: '11px' },
   pill: (color) => ({
-    display: 'inline-block', padding: '1px 7px', borderRadius: '9999px',
+    display: 'inline-block', padding: '2px 9px', borderRadius: '9999px',
     fontSize: '10px', fontWeight: 500, border: `1px solid ${color}`,
-    color, whiteSpace: 'nowrap',
+    color, whiteSpace: 'nowrap', lineHeight: 1.5,
   }),
   empty: { padding: '22px 8px', textAlign: 'center', color: C.muted, fontSize: '12px' },
   bar: { height: '6px', borderRadius: '9999px', background: C.border,
@@ -681,6 +689,7 @@ function OverviewView({ data, probe }) {
   const tierOrder = ['qwen4x4', 'swiftx1', 'flint', 'beam', 'deepseek', 'local', 'deep', 'sol']
 
   return jsxs('div', {
+    style: VSTACK,
     children: [
       jsxs('div', {
         style: S.grid(172),
@@ -1049,6 +1058,7 @@ function GatesView({ data }) {
   const blocks = g.block_reasons || []
 
   return jsxs('div', {
+    style: VSTACK,
     children: [
       jsx(Card, {
         title: 'Release verdicts',
@@ -1146,6 +1156,7 @@ function ConfigView({ data }) {
   const write = data?.write_intent || {}
 
   return jsxs('div', {
+    style: VSTACK,
     children: [
       jsx(Card, {
         title: 'Effective configuration',
@@ -1312,31 +1323,38 @@ function OrchestratePage({ ctx }) {
         ],
       }),
 
-      error && jsx('div', {
-        style: {
-          border: `1px solid ${C.warn}`, borderRadius: '7px', padding: '9px 12px',
-          marginBottom: '12px', fontSize: '11.5px', color: C.warn,
-        },
-        children: `Backend: ${error}`,
-      }),
-
-      // Persistent across every view: a failing invariant must not live behind a tab you have to
-      // remember to open.
-      jsx(AlertBanner, { alerts: data?.alerts, onJump: setView }),
-
-      view === 'overview' && jsxs('div', {
-        style: { display: 'flex', flexDirection: 'column', gap: '14px' },
+      // Everything below the bar lives in ONE wrapper whose paddingTop provides the separation from
+      // the sticky header. Applied here rather than per-view so every page gets the same gap.
+      jsxs('div', {
+        style: S.body,
         children: [
-          jsx(RoleStrip, { roles: data?.roles, intentState: data?.role_intent_state }),
-          jsx(OverviewView, { data, probe }),
+          error && jsx('div', {
+            style: {
+              border: `1px solid ${C.warn}`, borderRadius: '7px', padding: '9px 12px',
+              fontSize: '11.5px', color: C.warn,
+            },
+            children: `Backend: ${error}`,
+          }),
+
+          // Persistent across every view: a failing invariant must not live behind a tab you have to
+          // remember to open.
+          jsx(AlertBanner, { alerts: data?.alerts, onJump: setView }),
+
+          view === 'overview' && jsxs('div', {
+            style: { display: 'flex', flexDirection: 'column', gap: '14px' },
+            children: [
+              jsx(RoleStrip, { roles: data?.roles, intentState: data?.role_intent_state }),
+              jsx(OverviewView, { data, probe }),
+            ],
+          }),
+          view === 'routes' && jsx(RoutesView, { data }),
+          view === 'timeline' && jsx(TimelineView, { data }),
+          view === 'budget' && jsx(BudgetView, { data }),
+          view === 'gates' && jsx(GatesView, { data }),
+          view === 'health' && jsx(HealthView, { data }),
+          view === 'config' && jsx(ConfigView, { data }),
         ],
       }),
-      view === 'routes' && jsx(RoutesView, { data }),
-      view === 'timeline' && jsx(TimelineView, { data }),
-      view === 'budget' && jsx(BudgetView, { data }),
-      view === 'gates' && jsx(GatesView, { data }),
-      view === 'health' && jsx(HealthView, { data }),
-      view === 'config' && jsx(ConfigView, { data }),
     ],
   })
 }
