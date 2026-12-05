@@ -8,7 +8,7 @@ All models run on Hermes's native default **medium** thinking (no `reasoning_eff
 
 | Tier | Role (`agent_role`) | Model ID | Context Window | Behavior |
 |---|---|---|---|---|
-| **0: Local** | `scout`, `worker` | `swift15-iq3_xxs-np8-65k` | `65,536` (×8 slots) | Read-only research, explicitly mapped edits. Image input only when the resident model supports it (probed live, not assumed). Auto-probed at `http://127.0.0.1:8081/v1/models` |
+| **0: Local** | `scout`, `worker` | `qwen4-35b-a3b-np4-512k` | `524,288` (×4 slots, shared pool) | Read-only research, explicitly mapped edits. Image input only when the resident model supports it (probed live, not assumed). Auto-probed at `http://127.0.0.1:8081/v1/models`. `channels` must equal the engine's `max-running`. |
 | **1: Free Coder** | `coder` (+ `worker`, `scout` when Basalt offline) | `recursive/flint-v1.1:free` | `262,144` | Multi-turn coding loops, tests, lint/build fixes, simple bugs. **Also the default home for Basalt's work when Basalt is down** — same intelligence class, 4x the context. **Text only** |
 | **2: Free Thinker** | `thinker` only | `reflection/beam-contributor:free` | `1,000,000` | **Reserved** for work the small models cannot hold: long-context synthesis, multi-file refactors, cross-module reasoning. Not a bigger box for cheap work. **Text only** |
 | **3: Paid Core** | Main session + `specialist`, `reviewer` | `deepseek/deepseek-v4.1-flash` | `1,000,000` | Orchestrator, hardest thinking before Sol, vision/UI, escalations, adversarial review |
@@ -81,7 +81,7 @@ hermes plugins doctor   "<plugins>/orchestrate" --ci
 |---|---|---|
 | Command Code provider | `custom:command_code` | `commandcode` (`custom:command_code` does not exist) |
 | DeepSeek model id | `CommandCode/deepseek/deepseek-v4.1-flash` | `deepseek/deepseek-v4.1-flash` (the prefixed id returns HTTP 400) |
-| Basalt model id | `basalt/swift15-iq3_xxs-np8-65k` | `swift15-iq3_xxs-np8-65k` (a `basalt/` prefix 404s) |
+| Basalt model id | `qwen4-35b-a3b-np4-512k` | must match an id in `/v1/models` exactly (a `basalt/` prefix 404s) |
 | Flint / Beam provider | `openrouter` | `commandcode` |
 | Flint / Beam images | (not stated) | **Text-only** — no image input |
 | Sol | `OPENAI_API_KEY` | `openai-codex` OAuth (`gpt-6.2-sol` is not in the Command Code plan) |

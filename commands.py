@@ -291,13 +291,14 @@ class OrchestrateCommand:
         return f"  Basalt offline reroutes: {pairs}"
 
     def _format_monthly_caps(self, settings: OrchestrateSettings) -> str:
-        """`flint 137/1000 this month (13.7%), resets 2026-01-01` per metered tier."""
+        """`flint 137/1000 this cycle (13.7%), resets 2026-01-04` per metered tier."""
         caps = settings.free_tier_monthly_cap or {}
         metered = {k: int(v or 0) for k, v in caps.items() if int(v or 0) > 0}
         overflow = settings.free_tier_cap_overflow or "refuse"
         if not metered:
-            return "Monthly free-tier allowances: none configured (unmetered)."
-        lines = [f"Monthly free-tier allowances (UTC month, resets {next_month_start()}):"]
+            return "Free-tier allowances: none configured (unmetered)."
+        # The providers reset on the 4th, not the 1st; the label says which boundary is in force.
+        lines = [f"Free-tier allowances (billing cycle, resets {next_month_start()}):"]
         for tier, cap in metered.items():
             st = self.store.quota_status(tier, cap)
             pct = (st["used"] / cap * 100.0) if cap else 0.0

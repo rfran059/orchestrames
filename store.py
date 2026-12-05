@@ -32,19 +32,40 @@ def _week_key(now: dt.datetime | None = None) -> str:
 
 
 def _month_key(now: dt.datetime | None = None) -> str:
-    """UTC calendar month, e.g. ``2026-12``. Free-tier allowances reset on this boundary."""
+    """Key for the billing cycle containing *now*, e.g. ``2026-12``.
+
+    The key is still a month (the per-month counters are keyed that way), but the cycle it names runs
+    from the reset day, not from the 1st.
+    """
     now = now or _utc_now()
     return now.strftime("%Y-%m")
 
 
-def _next_month_start(now: dt.datetime | None = None) -> str:
+#: Day every provider here resets its monthly allowance. Not the 1st: Command Code, Beam and Flint
+#: all roll over on the 4th, so a "resets on the 1st" label was wrong by three days and, worse, the
+#: counter restarted from a boundary the provider does not use.
+BILLING_RESET_DAY = 4
+
+
+def billing_cycle(now: dt.datetime | None = None, reset_day: int = BILLING_RESET_DAY) -> tuple[str, str]:
+    """(start_iso, next_reset_iso) for the billing cycle containing *now*.
+
+    A cycle runs from `reset_day` of one month to `reset_day` of the next, so on Dec 5 the cycle
+    began Dec 4 and resets Jan 4.
+    """
     now = now or _utc_now()
-    year, month = now.year, now.month
-    if month == 12:
-        year, month = year + 1, 1
+    reset_day = max(1, min(28, int(reset_day)))
+    if now.day >= reset_day:
+        sy, sm = now.year, now.month
     else:
-        month += 1
-    return f"{year:04d}-{month:02d}-01"
+        sy, sm = (now.year - 1, 12) if now.month == 1 else (now.year, now.month - 1)
+    ey, em = (sy + 1, 1) if sm == 12 else (sy, sm + 1)
+    return (f"{sy:04d}-{sm:02d}-{reset_day:02d}", f"{ey:04d}-{em:02d}-{reset_day:02d}")
+
+
+def _next_month_start(now: dt.datetime | None = None) -> str:
+    """When the current billing cycle resets. Kept under its old name for callers."""
+    return billing_cycle(now)[1]
 
 
 def _month_start_after(month_key: str) -> str:
@@ -309,14 +330,18 @@ class OrchestrateStore:
 
     # -- monthly free-tier allowance ------------------------------------------
     def month_tier_usage(self, month: str | None = None) -> dict[str, int]:
-        """Per-tier request counts for a UTC month (default: the current one)."""
+        """Per-tier request counts for a billing cycle (default: the current one).
+
+        The counters are keyed by month, and the cycle containing a date belongs to the month it
+        started in — so a request on Dec 5 counts under `2026-12`, whose cycle began on the 4th.
+        """
         with self._lock:
             data = self._load_budget()
             raw = data["tier_requests_month"].get(month or _month_key(), {})
             return {str(k): int(v) for k, v in (raw or {}).items()} if isinstance(raw, dict) else {}
 
     def quota_status(self, tier: str, cap: int, month: str | None = None) -> dict[str, Any]:
-        """Read-only view of one tier's monthly allowance."""
+        """Read-only view of one tier's allowance for the current billing cycle."""
         mk = month or _month_key()
         used = self.month_tier_usage(mk).get(tier, 0)
         capped = cap > 0
