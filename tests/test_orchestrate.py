@@ -1857,6 +1857,172 @@ class TestGateScope(unittest.TestCase):
         r = provider.route_task({"agent_role": "coder", "goal": "do work"}, cfg)
         self.assertEqual(r["model"], "recursive/flint-v1.1:free")
 
+    def test_ledger_rotation_creates_dot1_and_hydrates_the_whole_window(self) -> None:
+        """Rotation must produce .1/.2/.3 — and hydration must find what rotation wrote.
+
+        The old shift used src=".jsonl.{i}" for i>1 and src=".jsonl" for i==1, moving the ACTIVE
+        file straight to .2 and never creating .1 at all. Files ended up as .2/.3/.4 while
+        `_hydrate_recent_window` scans .1/.2/.3, so the newest backup was invisible across a
+        restart and /tokens 24h undercounted.
+        """
+        import time as _time
+
+        from orchestrate.telemetry.config import TelemetryConfig
+        from orchestrate.telemetry.ledger import TelemetryLedger, _AsyncJsonlWriter
+
+        d = self.tmp / "ledger_rot"
+        d.mkdir()
+        log = d / "telemetry.jsonl"
+
+        w = _AsyncJsonlWriter(log, max_bytes=1500, backups=3)
+        for i in range(120):
+            w.write({
+                "type": "api_call", "ts": _time.time(), "route_key": f"r{i}", "label": "L",
+                "model": "m", "kind": "orchestrator", "in_new": 10, "cache_read": 0,
+                "cache_write": 0, "out": 1, "reasoning": 0,
+            })
+        w.close()
+
+        names = {p.name for p in d.iterdir()}
+        self.assertIn("telemetry.jsonl.1", names,
+                      f"rotation must create .jsonl.1 (newest backup); got {sorted(names)}")
+        # No gaps: hydration scans exactly .1/.2/.3.
+        for i in (1, 2, 3):
+            self.assertIn(f"telemetry.jsonl.{i}", names, f"missing backup .{i}")
+
+        on_disk = sum(
+            sum(1 for ln in p.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip())
+            for p in d.iterdir() if p.is_file()
+        )
+
+        cfg = TelemetryConfig(data_dir=d)
+        led = TelemetryLedger(cfg)
+        try:
+            hydrated = len(led._window_events)
+        finally:
+            led.close()
+        self.assertEqual(hydrated, on_disk,
+                         f"hydration must restore every on-disk record ({hydrated}/{on_disk})")
+
+    def test_hydration_survives_a_non_object_jsonl_line(self) -> None:
+        """A syntactically valid non-object line must be skipped, not abort the whole window.
+
+        `float(ev.get("ts", 0))` ran in the same try as json.loads, so a line of `[]` or `123`
+        raised AttributeError — which that except clause did not catch — and killed hydration for
+        every record after it.
+        """
+        from orchestrate.telemetry.config import TelemetryConfig
+        from orchestrate.telemetry.ledger import TelemetryLedger
+
+        d = self.tmp / "ledger_hyd"
+        d.mkdir()
+        now = __import__("time").time()
+
+        def rec(key: str, ts) -> str:
+            return (
+                '{"type":"api_call","ts":%s,"route_key":"%s","label":"L","model":"m",'
+                '"kind":"orchestrator","in_new":1,"cache_read":0,"cache_write":0,"out":1,'
+                '"reasoning":0}' % (ts if isinstance(ts, str) and ts == "NOTNUM" else repr(ts), key)
+            )
+
+        lines = [
+            rec("a", now),
+            "[]",                      # valid JSON, not an object
+            "123",                     # valid JSON, not an object
+            '"just a string"',         # valid JSON, not an object
+            '{"type":"api_call","ts":"not-a-number","route_key":"b"}',
+            rec("c", now),
+        ]
+        (d / "telemetry.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        led = TelemetryLedger(TelemetryConfig(data_dir=d))
+        try:
+            hydrated = len(led._window_events)
+        finally:
+            led.close()
+        self.assertEqual(hydrated, 2, "the two valid records must survive the junk lines")
+
+    def test_budget_reset_preserves_monthly_quota_usage(self) -> None:
+        """`/orchestrate budget reset` must NOT zero the provider-side monthly quota counters.
+
+        reset_budget rebuilt the payload without `tier_requests_month`, so a routine Sol-counter
+        reset silently put flint/beam back to 0/1000 and the next 1000 requests overshot the real
+        provider quota. It is not a spend counter; it mirrors what the provider has already metered.
+        """
+        store = OrchestrateStore(data_dir=str(self.tmp / "budget_store"))
+        store.reserve_tier_slot("flint", 1000)
+        store.reserve_tier_slot("flint", 1000)
+        before = store.quota_status("flint", 1000)
+        self.assertEqual(before["used"], 2)
+
+        store.reset_budget(include_tiers=False)
+
+        after = store.quota_status("flint", 1000)
+        self.assertEqual(after["used"], 2, "monthly quota usage must survive a budget reset")
+
+        # Even the fuller reset must not touch it: only an explicit month rollover should.
+        store.reset_budget(include_tiers=True)
+        self.assertEqual(store.quota_status("flint", 1000)["used"], 2)
+
+    def test_clustered_short_push_flags_are_refused(self) -> None:
+        """`git push -fu` is a force-push; whole-token matching let it through.
+
+        `flag in _UNSAFE_PUSH_FLAGS` compared complete tokens, so clustered short flags never
+        equalled `-f`/`-u`/`-d` and were silently authorized. Reproduced end-to-end on a real repo
+        during review: `git push -fu origin master` actually rewrote the remote.
+        """
+        repo = self.tmp / "shortflag_repo"
+        repo.mkdir()
+
+        def git(*args: str) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True, text=True)
+
+        git("init", "-q", "-b", "main")
+        git("config", "user.email", "t@t.t")
+        git("config", "user.name", "t")
+        (repo / "a.py").write_text("x = 1\n", encoding="utf-8")
+        git("add", "-A")
+        git("commit", "-qm", "one")
+        head = git("rev-parse", "HEAD").stdout.strip()
+        repo_s = str(repo)
+
+        for cmd in (
+            "git push -fu origin main",
+            "git push -uf origin main",
+            "git push -fq origin main",
+            "git push -dfu origin main",
+            "git push -f origin main",
+            "git push --force origin main",
+            "git push --force-with-lease origin main",
+        ):
+            self.assertIsNotNone(
+                rules.push_authorization_problem(cmd, repo_s, head),
+                f"`{cmd}` must be refused as unsafe",
+            )
+
+        # A benign short flag cluster (`-q` quiet, `-v` verbose) is still allowed.
+        self.assertIsNone(rules.push_authorization_problem("git push -qv origin main", repo_s, head))
+
+    def test_sol_tier_cannot_be_reached_through_a_role(self) -> None:
+        """The subagent-Sol ban must hold for role maps and default_tier, not just `tier='sol'`.
+
+        Only the explicit-tier path was guarded, so `role_default_tiers: {specialist: sol}` routed
+        gpt-6.2-sol to a subagent.
+        """
+        tiers = [
+            {"name": "flint", "provider": "commandcode", "model": "recursive/flint-v1.1:free"},
+            {"name": "sol", "provider": "openai-codex", "model": "gpt-6.2-sol"},
+        ]
+        health = BasaltHealthMonitor()
+        health.check = lambda *a, **k: None
+        provider = OrchestrateDelegationProvider(health=health)
+
+        cfg = {"delegation": {"backend": "orchestrate", "backends": {"orchestrate": {
+            "tiers": tiers, "role_default_tiers": {"specialist": "sol"},
+        }}}}
+        with self.assertRaises(DelegationRouteError):
+            provider.route_task({"agent_role": "specialist", "goal": "x"}, cfg)
+
     def test_status_shows_the_effective_offline_routes_not_a_stale_label(self) -> None:
         """Status must name the real reroute map while Basalt is down.
 

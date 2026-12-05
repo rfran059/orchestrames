@@ -234,6 +234,15 @@ class OrchestrateDelegationProvider(DelegationProvider):
                 f"Unknown tier {requested_tier!r}. Configured tiers: {', '.join(tiers)}."
             )
 
+        # Sol is a single-shot judge, never a subagent, no matter HOW the tier was chosen. Only the
+        # explicit `tier="sol"` path used to be refused, so a `role_default_tiers` map or a
+        # `default_tier: sol` could reach gpt-6.2-sol through a role — contradicting the class
+        # docstring and the guard the escalation and overflow paths already implement.
+        if requested_tier == "sol":
+            raise DelegationRouteError(
+                "GPT 6.2 Sol cannot run as a delegated subagent. Use single-shot sol_plan or sol_check instead."
+            )
+
         # -- image routing ------------------------------------------------------
         # Flint and Beam are text-only APIs: an image forwarded to either is dropped, so a task that
         # carries images must run on a vision-capable tier. Capability is a property of the MODEL

@@ -231,11 +231,17 @@ class _AsyncJsonlWriter:
                 return
             if self._path.stat().st_size < self._max_bytes:
                 return
+            # Shift .N -> .N+1 oldest-first, then the active file -> .1.
+            # The previous version used src=".jsonl.{i}" for i>1 and src=".jsonl" for i==1, which
+            # moved the ACTIVE file to .2 and never created .1 at all: files ended up as
+            # .2/.3/.4 while `_hydrate_recent_window` scans .1/.2/.3, so the newest backup was
+            # invisible and a restart restored only a subset of the window.
+            oldest = self._path.with_suffix(f".jsonl.{self._backups + 1}")
+            if oldest.exists():
+                oldest.unlink(missing_ok=True)
             for i in range(self._backups, 0, -1):
-                src = self._path.with_suffix(f".jsonl.{i}" if i > 1 else ".jsonl")
-                dst = self._path.with_suffix(f".jsonl.{i + 1}")
-                if i == self._backups and dst.exists():
-                    dst.unlink(missing_ok=True)
+                src = self._path.with_suffix(f".jsonl.{i - 1}" if i > 1 else ".jsonl")
+                dst = self._path.with_suffix(f".jsonl.{i}")
                 if src.exists():
                     os.replace(src, dst)
         except OSError:
@@ -914,12 +920,20 @@ class TelemetryLedger:
                             continue
                         try:
                             ev = json.loads(line)
-                            ts = float(ev.get("ts", 0))
-                        except (json.JSONDecodeError, TypeError, ValueError):
-                            # One malformed line (a non-numeric ts, a truncated write) must not
-                            # abort hydration and take the whole telemetry subsystem with it.
+                        except json.JSONDecodeError:
                             continue
-                        if isinstance(ev, dict) and ts >= cutoff:
+                        # Validate the SHAPE before touching it. `.get` on a syntactically valid
+                        # non-object line (`[]`, `123`, `"x"`) raises AttributeError, which the
+                        # except clause below does not cover, so one such line aborted hydration
+                        # and took the whole window with it.
+                        if not isinstance(ev, dict):
+                            continue
+                        try:
+                            ts = float(ev.get("ts", 0) or 0)
+                        except (TypeError, ValueError):
+                            # A non-numeric ts cannot be placed in the window; skip this record.
+                            continue
+                        if ts >= cutoff:
                             self._window_events.append(ev)
             except OSError:
                 continue

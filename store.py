@@ -425,6 +425,14 @@ class OrchestrateStore:
             return {str(k): int(v) for k, v in data.get("tier_requests", {}).items()}
 
     def reset_budget(self, include_tiers: bool = False) -> None:
+        """Reset Sol spend counters.
+
+        ``tier_requests_month`` is ALWAYS carried forward. It is not a spend counter, it is the
+        record of what has been claimed against the provider's monthly free-tier quota, which the
+        provider enforces whether or not this file remembers it. Rebuilding the payload from
+        scratch used to drop the key, so `/orchestrate budget reset` silently reset flint/beam to
+        0/1000 and the next 1000 requests overshot the real quota.
+        """
         with self._lock:
             existing = self._load_budget()
             payload = {
@@ -432,6 +440,8 @@ class OrchestrateStore:
                 "weekly": {},
                 "total": 0,
                 "tier_requests": {} if include_tiers else existing.get("tier_requests", {}),
+                # Never reset by this command: it mirrors provider-side monthly usage.
+                "tier_requests_month": existing.get("tier_requests_month", {}),
             }
             self._write_json_atomic(self._budget_path, payload)
 

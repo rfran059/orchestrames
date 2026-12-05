@@ -156,7 +156,17 @@ def push_authorization_problem(command: str, repo_hint: str | None, approved_sha
             rest = rest[1:]
         for flag in rest:
             if flag.startswith("-"):
-                if flag in _UNSAFE_PUSH_FLAGS or flag.startswith("--force"):
+                # `flag in _UNSAFE_PUSH_FLAGS` compares WHOLE tokens, so clustered short flags
+                # (`-fu`, `-uf`, `-fq`, `-dfu`) never matched `-f`/`-u`/`-d` and silently passed.
+                # `git push -fu` really does force-push. Any single-dash token is decomposed into
+                # its short flags and each is checked.
+                unsafe = flag in _UNSAFE_PUSH_FLAGS or flag.startswith("--force")
+                if not unsafe and not flag.startswith("--"):
+                    letters = flag.lstrip("-")
+                    # A value attached to a short flag (`-o foo`, `--push-option=bar`) is not a
+                    # flag cluster, but for the ones in this list the letter alone is decisive.
+                    unsafe = any(f"-{ch}" in _UNSAFE_PUSH_FLAGS for ch in letters)
+                if unsafe:
                     return (
                         f"`{flag}` is not authorized in the high lane: a release covers exactly one "
                         f"commit to one branch. Push it explicitly, e.g. `git push origin <branch>`."
