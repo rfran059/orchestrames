@@ -1136,6 +1136,107 @@ class TestDashboardAggregate(unittest.TestCase):
         self.assertEqual(set(before), set(after))
         self.assertEqual(len(before), len(after))
 
+    def test_every_option_carries_its_own_colours(self) -> None:
+        """A native <option> popup is painted by the OS, not by the <select>.
+
+        Styling the select with a transparent background left the popup on the system light theme:
+        a white menu with our light option text, which is unreadable. `color-scheme: dark` on the
+        control plus an explicit background/colour per option is the only thing that reaches the
+        popup. This asserts every one of them, because the defect is invisible until you open it.
+        """
+        import re
+        text = (PLUGIN_ROOT / "desktop" / "plugin.js").read_text(encoding="utf-8", errors="replace")
+        options = re.findall(r"jsx\('option',\s*\{([^}]*)\}", text)
+        self.assertGreater(len(options), 0, "no options found — the regex has drifted")
+        for body in options:
+            self.assertIn("style: optionStyle", body,
+                          f"an <option> has no explicit colour: {body[:80]}")
+        selects = re.findall(r"jsx\('select',\s*\{(.*?)\n\s{20,}\}\)", text, re.S)
+        self.assertGreater(len(selects), 0)
+        for body in selects:
+            self.assertIn("selectStyle", body, "a <select> does not use the dark select style")
+        self.assertIn("colorScheme: 'dark'", text,
+                      "without color-scheme the OS paints a light popup under light text")
+
+    def test_renaming_a_tier_cascades_to_every_reference(self) -> None:
+        """A rename must move every key that names the tier, or it silently misroutes.
+
+        `flint` is referenced by the cap table, the overflow target, both role maps and the
+        escalation ladder. Renaming only the tier left all of them pointing at a name that no
+        longer exists — the health check then reports a dangling escalation target, and a role
+        routes to a tier that cannot be resolved.
+        """
+        import yaml
+        agg = self._agg()
+        cfg = self.tmp / "config.yaml"
+        cfg.write_text(
+            "model:\n  default: x\n"
+            "delegation:\n  backends:\n    orchestrate:\n"
+            "      default_tier: qwen4x4\n"
+            "      free_tier_cap_overflow: deepseek\n"
+            "      free_tier_monthly_cap:\n        flint: 1000\n"
+            "      telemetry:\n        escalation_ladder:\n"
+            "        - qwen4x4\n        - flint\n        - deepseek\n"
+            "      role_default_tiers:\n        coder: qwen4x4\n"
+            "      offline_role_tiers:\n        coder: flint\n        scout: flint\n"
+            "      tiers:\n"
+            "      - name: qwen4x4\n        model: qwen4-35b-a3b-np4-512k\n"
+            "        provider: custom:basalt\n"
+            "      - name: flint\n        model: recursive/flint-v1.1:free\n"
+            "        provider: commandcode\n"
+            "      - name: deepseek\n        model: deepseek/deepseek-v4.1-flash\n"
+            "        provider: commandcode\n",
+            encoding="utf-8",
+        )
+        before = yaml.safe_load(cfg.read_text(encoding="utf-8"))
+        out = agg.apply_setting("tier_rename", {"flint": "fast-local"})
+        self.assertTrue(out["ok"], out)
+
+        after = yaml.safe_load(cfg.read_text(encoding="utf-8"))
+        block = after["delegation"]["backends"]["orchestrate"]
+        self.assertEqual([t["name"] for t in block["tiers"]],
+                         ["qwen4x4", "fast-local", "deepseek"])
+        self.assertIn("fast-local", block["free_tier_monthly_cap"])
+        self.assertNotIn("flint", block["free_tier_monthly_cap"])
+        self.assertEqual(block["offline_role_tiers"]["coder"], "fast-local")
+        self.assertEqual(block["offline_role_tiers"]["scout"], "fast-local")
+        self.assertEqual(block["telemetry"]["escalation_ladder"],
+                         ["qwen4x4", "fast-local", "deepseek"])
+        # And nothing else in the file may change shape.
+        self.assertEqual(set(before), set(after))
+
+        self.assertFalse(agg.apply_setting("tier_rename", {"beam": "deepseek"})["ok"],
+                         "renaming onto an existing name must be refused")
+        self.assertFalse(agg.apply_setting("tier_rename", {"ghost": "x"})["ok"])
+
+    def test_pricing_loads_without_sys_path(self) -> None:
+        """The dashboard loads _aggregate by FILE PATH, so `import pricing` fails in the app.
+
+        This works under pytest — which puts the dashboard directory on sys.path — and fails in the
+        host, which produced "Cost unavailable — ModuleNotFoundError: No module named 'pricing'".
+        The sibling must be loaded by location so the result cannot depend on the caller.
+        """
+        import importlib.util as ilu
+        import sys
+
+        saved = list(sys.path)
+        try:
+            sys.path[:] = [p for p in sys.path if "orchestrate" not in p]
+            for mod in ("_aggregate", "pricing"):
+                sys.modules.pop(mod, None)
+            spec = ilu.spec_from_file_location(
+                "agg_no_path", PLUGIN_ROOT / "dashboard" / "_aggregate.py")
+            assert spec and spec.loader
+            m = ilu.module_from_spec(spec)
+            spec.loader.exec_module(m)
+            mod = m._load_sibling_module("pricing")
+            self.assertTrue(hasattr(mod, "summarise"),
+                            "the sibling must expose summarise after a path load")
+        finally:
+            sys.path[:] = saved
+            for mod in ("_aggregate", "pricing"):
+                sys.modules.pop(mod, None)
+
     def test_desktop_plugin_uses_only_allowed_imports(self) -> None:
         """A runtime desktop plugin may import ONLY '@hermes/plugin-sdk' and 'react'.
 

@@ -1525,6 +1525,19 @@ function ConfigView({ data, onSave }) {
     fontFamily: C.mono,
   }
 
+  // The DROPDOWN POPUP is rendered by the OS, not by the <select> style, so it inherits the system
+  // light theme: white menu, and our light option text made it unreadable. Options must carry their
+  // own colours, and the collapsed control needs a real background (transparent + a light popup is
+  // how the caret vanished too).
+  const selectStyle = {
+    ...fieldStyle,
+    width: 'auto', minWidth: '110px',
+    background: C.bg,
+    color: C.fg,
+    colorScheme: 'dark',
+  }
+  const optionStyle = { background: C.bg, color: C.fg }
+
   return jsxs('div', {
     style: VSTACK,
     children: [
@@ -1570,7 +1583,8 @@ function ConfigView({ data, onSave }) {
                         title: 'Switch the model this tier uses',
                       }),
                       jsx('datalist', { id: `models-${t.name}`,
-                        children: (servedModels || []).map((mm) => jsx('option', { value: mm }, mm)) }),
+                        children: (servedModels || []).map((mm) =>
+                          jsx('option', { value: mm, style: optionStyle }, mm)) }),
                       (draft[`model:${t.name}`] != null && draft[`model:${t.name}`] !== t.model) &&
                         jsx('button', {
                           disabled: saving === `tier_model:${t.name}`,
@@ -1616,10 +1630,11 @@ function ConfigView({ data, onSave }) {
                 jsx('select', {
                   value: draft[key] ?? online,
                   onChange: (e) => setDraft((d) => ({ ...d, [key]: e.target.value })),
-                  style: { ...fieldStyle, minWidth: '110px' },
+                  style: selectStyle,
                   children: [
-                    jsx('option', { value: '', children: '— no intent —' }, '__none'),
-                    ...tierNames.map((tn) => jsx('option', { value: tn, children: tn }, tn)),
+                    jsx('option', { value: '', style: optionStyle, children: '— no intent —' }, '__none'),
+                    ...tierNames.map((tn) =>
+                      jsx('option', { value: tn, style: optionStyle, children: tn }, tn)),
                   ],
                 }),
                 off && off !== online && jsx('span', { style: { fontSize: '10.5px', color: C.muted },
@@ -1687,9 +1702,12 @@ function ConfigView({ data, onSave }) {
             // --- offline reroutes ---
             Object.keys(offline).length > 0 && jsxs('div', {
               children: [
-                jsx('div', { style: { ...S.statLabel, marginBottom: '6px' }, children: 'Basalt-offline route' }),
+                jsx('div', { style: { ...S.statLabel, marginBottom: '6px' },
+                  children: 'Basalt-offline fallback — where each role goes when the rig is down' }),
                 jsx('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px' },
-                  children: Object.entries(offline).sort().map(([role, tier]) =>
+                  // Every role is listed, not just the configured ones: a role with no fallback is a
+                  // decision someone has to make explicitly, and hiding it hides the gap.
+                  children: ROLES.map((r) => [r, offline[r] || '']).map(([role, tier]) =>
                     jsxs('div', {
                       style: { display: 'flex', alignItems: 'center', gap: '8px' },
                       children: [
@@ -1697,14 +1715,24 @@ function ConfigView({ data, onSave }) {
                         jsx('select', {
                           value: roleDraft[`role:${role}`] ?? tier,
                           onChange: (e) => setRoleDraft((d) => ({ ...d, [`role:${role}`]: e.target.value })),
-                          style: { ...fieldStyle, width: '110px', padding: '3px 4px' },
-                          children: tiers.map((t) => jsx('option', { value: t.name, children: t.name }, t.name)),
+                          style: { ...selectStyle, width: '130px', padding: '3px 4px' },
+                          children: [
+                            jsx('option', { value: '', style: optionStyle,
+                              children: '— no fallback —' }, '__none'),
+                            ...tiers.map((t) =>
+                              jsx('option', { value: t.name, style: optionStyle, children: t.name }, t.name)),
+                          ],
                         }),
                         jsx('button', {
-                          disabled: saving === 'offline_role_tiers',
-                          onClick: () => save('offline_role_tiers', { [role]: roleDraft[`role:${role}`] ?? tier }, `${role} offline route`),
-                          style: { ...S.tab(false), border: `1px solid ${C.border}`, opacity: saving ? 0.5 : 1 },
-                          children: saving === 'offline_role_tiers' ? '…' : 'save',
+                          disabled: saving === `offline:${role}`,
+                          // Offline-only save. `tier_assignment` deliberately moves BOTH maps; this
+                          // control exists to set the fallback independently, so it must not.
+                          onClick: () => save('offline_role_tiers',
+                            { [role]: roleDraft[`role:${role}`] ?? tier },
+                            `${role} offline route`, `role:${role}`),
+                          style: { ...S.tab(false), border: `1px solid ${C.border}`,
+                            opacity: roleDraft[`role:${role}`] != null ? 1 : 0.45 },
+                          children: saving === `offline:${role}` ? '…' : 'save',
                         }),
                       ],
                     }, role)
@@ -1760,9 +1788,10 @@ function ConfigView({ data, onSave }) {
                         setDraft((d) => ({ ...d, ladder: [...cur, pick].join(' → ') }))
                         e.target.value = ''
                       },
-                      style: { ...fieldStyle, width: '110px' },
-                      children: [jsx('option', { value: '', children: 'append…' }),
-                        ...tiers.map((t) => jsx('option', { value: t.name, children: t.name }, t.name))],
+                      style: { ...selectStyle, width: '110px' },
+                      children: [jsx('option', { value: '', style: optionStyle, children: 'append…' }),
+                        ...tiers.map((t) =>
+                          jsx('option', { value: t.name, style: optionStyle, children: t.name }, t.name))],
                     }),
                     jsx('button', {
                       onClick: () => setDraft((d) => { const n = { ...d }; delete n.ladder; return n }),

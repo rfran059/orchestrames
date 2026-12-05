@@ -38,6 +38,7 @@ SETTINGS_WRITE_INTENT = {
         # inside a tier is validated against the live /v1/models list for the local rig.
         "tier_assignment",
         "tier_model",
+        "tier_rename",
         "free_tier_monthly_cap",
         "offline_role_tiers",
         "role_default_tiers",
@@ -76,6 +77,31 @@ def data_dir() -> Path:
     if home:
         return Path(home) / "plugin-data" / "orchestrate"
     return Path.home() / ".hermes" / "plugin-data" / "orchestrate"
+
+
+_SIBLING_MODULES: dict[str, Any] = {}
+
+
+def _load_sibling_module(name: str) -> Any:
+    """Import a module that lives beside this file, regardless of sys.path.
+
+    This dashboard is loaded by absolute file path by the host, so it is not a package and its
+    directory is NOT on sys.path. A bare `import pricing` therefore fails in the app and succeeds
+    under pytest (which sets the path) — the classic "works in tests, broken in production" split.
+    Loading by file location removes the dependency on how the caller arranged sys.path.
+    """
+    if name in _SIBLING_MODULES:
+        return _SIBLING_MODULES[name]
+    import importlib.util
+
+    path = Path(__file__).resolve().parent / f"{name}.py"
+    spec = importlib.util.spec_from_file_location(f"_orchestrate_dash_{name}", path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load {name} from {path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    _SIBLING_MODULES[name] = module
+    return module
 
 
 def _read_json(path: Path, default: Any) -> Any:
@@ -640,10 +666,16 @@ def apply_setting(key: str, value: Any,
                 if str(role) not in valid_roles:
                     return {"ok": False, "error": f"unknown role {role!r}",
                             "valid_roles": sorted(valid_roles)}
-                if str(tier) not in tier_names:
-                    return {"ok": False, "error": f"unknown tier {tier!r} for role {role!r}",
+                text = str(tier or "").strip()
+                if text == "":
+                    # "no fallback configured" must be expressible; storing "" would look like a
+                    # tier named empty and would fail the dangling-tier health check.
+                    merged.pop(str(role), None)
+                    continue
+                if text not in tier_names:
+                    return {"ok": False, "error": f"unknown tier {text!r} for role {role!r}",
                             "configured": sorted(tier_names)}
-                merged[str(role)] = str(tier)
+                merged[str(role)] = text
             block[key] = merged
 
         elif key == "free_tier_cap_overflow":
@@ -722,6 +754,58 @@ def apply_setting(key: str, value: Any,
                 if before_model == text:
                     continue
             block["tiers"] = tiers
+
+        elif key == "tier_rename":
+            # Renaming a tier is a MULTI-KEY change, not a text edit. The old name is referenced by
+            # default_tier, both role maps, the free-tier caps, the overflow target and the
+            # escalation ladder. Renaming only the tier leaves every one of those pointing at a name
+            # that no longer exists — silent misrouting rather than an error, which is worse.
+            if not isinstance(value, Mapping):
+                return {"ok": False, "error": "tier_rename must be an object {old: new}"}
+            tiers = list(block.get("tiers") or [])
+            names = {str(t.get("name")) for t in tiers}
+            renamed: dict[str, str] = {}
+            for old, new in value.items():
+                o, n = str(old).strip(), str(new or "").strip()
+                if o not in names:
+                    return {"ok": False, "error": f"unknown tier {o!r}", "configured": sorted(names)}
+                if not n:
+                    return {"ok": False, "error": f"new name for {o!r} cannot be empty"}
+                if n in names and n != o:
+                    return {"ok": False, "error": f"tier {n!r} already exists"}
+                renamed[o] = n
+            if not renamed:
+                return {"ok": False, "error": "nothing to rename"}
+
+            for i, t in enumerate(tiers):
+                cur = str(t.get("name"))
+                if cur in renamed:
+                    tiers[i] = {**t, "name": renamed[cur]}
+            block["tiers"] = tiers
+
+            # Cascade through every reference.
+            if str(block.get("default_tier")) in renamed:
+                block["default_tier"] = renamed[str(block["default_tier"])]
+            if str(block.get("free_tier_cap_overflow")) in renamed:
+                block["free_tier_cap_overflow"] = renamed[str(block["free_tier_cap_overflow"])]
+            for map_key in ("role_default_tiers", "offline_role_tiers"):
+                current = dict(block.get(map_key) or {})
+                block[map_key] = {r: renamed.get(str(v), str(v)) for r, v in current.items()}
+            caps = dict(block.get("free_tier_monthly_cap") or {})
+            if caps:
+                block["free_tier_monthly_cap"] = {
+                    renamed.get(str(k), str(k)): v for k, v in caps.items()
+                }
+            # The ladder is `delegation.backends.orchestrate.telemetry.escalation_ladder` — INSIDE
+            # the block this function rewrites, not a top-level key. Writing it to file_cfg would
+            # have been silently discarded by the splice, leaving a ladder naming a retired tier
+            # (which the health check then reports as a dangling escalation target).
+            tel = dict(block.get("telemetry") or {})
+            if isinstance(tel.get("escalation_ladder"), list):
+                tel["escalation_ladder"] = [
+                    renamed.get(str(t), str(t)) for t in tel["escalation_ladder"]
+                ]
+                block["telemetry"] = tel
 
         elif key == "tier_assignment":
             # Which tier each ROLE dispatches to, for both Basalt-up and Basalt-down states.
@@ -1246,7 +1330,11 @@ def _budget_view(budget: Mapping[str, Any], settings: Mapping[str, Any],
     # different mechanisms, both able to say "this is how much is left".
     command_code: dict[str, Any] = {"available": False}
     try:
-        import pricing as _pricing  # type: ignore
+        # Import the SIBLING MODULE BY PATH. The dashboard loads this file directly rather than as a
+        # package, so its directory is not on sys.path and a plain `import pricing` raises
+        # ModuleNotFoundError inside the host process — which surfaced as "Cost unavailable" on the
+        # card while working perfectly under pytest, where we add the path ourselves.
+        _pricing = _load_sibling_module("pricing")
 
         tel_rows = _tail_jsonl(data_dir() / "telemetry.jsonl", 200000)
         if tel_rows:
