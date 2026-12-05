@@ -648,8 +648,12 @@ class TestDashboardAggregate(unittest.TestCase):
             body = text.split(f"function {fn}(", 1)[1].split("\nfunction ", 1)[0]
             # The root return is the LAST top-level `return jsxs('div'` — helpers inside the component
             # (a save handler, a formatter) return earlier and must not be mistaken for the root.
-            roots = [m for m in body.split("return ") if m.lstrip().startswith(("jsxs('div'", "jsx('div'"))]
-            self.assertTrue(roots, f"{fn} has no root element")
+            # The root return is the LAST `return jsxs('div'` at the component's own indentation
+            # (two spaces). Helpers and inline row-builders return deeper, and matching those made
+            # this assertion fire on a view whose root was already correct.
+            roots = [m for m in body.split(chr(10) + "  return ")
+                     if m.lstrip().startswith(("jsxs('div'", "jsx('div'"))]
+            self.assertTrue(roots, f"{fn} has no top-level root element")
             root = roots[-1][:400]
             self.assertTrue(
                 "VSTACK" in root or ("flexDirection: 'column'" in root and "gap:" in root),
@@ -813,11 +817,20 @@ class TestDashboardAggregate(unittest.TestCase):
         o = agg.overview(basalt_online=False)["overview"]
         for key in ("free_dispatches", "metered_dispatches", "plan_dispatches"):
             self.assertIn(key, o)
+        # Two separate partitions, both meaningful:
+        #   free + metered == dispatches_total   (children doing work)
+        #   free + metered + plan == model_work_total  (that plus the judge's gate calls)
+        self.assertEqual(o["free_dispatches"] + o["metered_dispatches"], o["dispatches_total"],
+                         "the dispatch mix must partition the dispatch total")
         self.assertEqual(
             o["free_dispatches"] + o["metered_dispatches"] + o["plan_dispatches"],
-            o["dispatches_total"],
-            "the three classes must partition the dispatch total",
+            o["model_work_total"],
+            "all model work must partition into the three classes",
         )
+        # Plan work comes from gate events, not route events. The fixture has one gate call, so a
+        # hard 0 here is the bug this asserts against: Sol spends allowance and must be visible.
+        self.assertEqual(o["plan_dispatches"], o.get("judge_calls_total", 0),
+                         "plan work is the judge's gate calls, not dispatched tiers")
         self.assertGreaterEqual(o["metered_dispatches"], 0)
 
     def test_billing_health_check_catches_an_unknown_class(self) -> None:
@@ -977,8 +990,13 @@ class TestDashboardAggregate(unittest.TestCase):
         }
         cap = agg._capacity_view(settings)
         self.assertEqual(cap["max_parallel_subagents"], 12)
-        self.assertEqual(cap["local_slots"], 5, "4 qwen slots + 1 swift slot")
-        self.assertEqual(cap["queues_beyond_slots"], 7)
+        # Basalt loads ONE profile at a time, so qwen4x4 (4) and swiftx1 (1) are ALTERNATIVES.
+        # The ceiling is the larger, not the sum — 5 was arithmetically right and physically
+        # impossible, and it was the number the Config tab printed.
+        self.assertTrue(cap["local_exclusive"])
+        self.assertEqual(cap["local_ceiling"], 4)
+        self.assertEqual(cap["local_slots"], 4, "exclusive: max profile, not the sum")
+        self.assertEqual(cap["queues_beyond_slots"], 8)
         names = {t["tier"] for t in cap["local_tiers"]}
         self.assertEqual(names, {"qwen4x4", "swiftx1"})
         self.assertIn("deepseek", cap["overflow_targets"])
@@ -1012,6 +1030,111 @@ class TestDashboardAggregate(unittest.TestCase):
         self.assertGreater(out["usd_month"], 0)
         # list must exceed member by exactly the inverse of the discount
         self.assertAlmostEqual(out["usd_month_list"] / out["usd_month"], 1 / 0.40, places=2)
+
+    # ------------------------------------------------- role / tier / model editing
+
+    def _writable_config(self) -> Path:
+        """A real config.yaml in the fixture home, so apply_setting can read and rewrite it."""
+        cfg = self.tmp / "config.yaml"
+        cfg.write_text(
+            "model:\n  default: x\n"
+            "delegation:\n  backends:\n    orchestrate:\n"
+            "      default_tier: qwen4x4\n"
+            "      role_default_tiers:\n        coder: qwen4x4\n        thinker: beam\n"
+            "      offline_role_tiers:\n        coder: flint\n"
+            "      tiers:\n"
+            "        - name: qwen4x4\n          model: qwen4-35b-a3b-np4-512k\n"
+            "          provider: custom:basalt\n"
+            "        - name: deepseek\n          model: deepseek/deepseek-v4.1-flash\n"
+            "          provider: commandcode\n"
+            "        - name: flint\n          model: recursive/flint-v1.1:free\n"
+            "          provider: commandcode\n"
+            "        - name: beam\n          model: reflection/beam-contributor:free\n"
+            "          provider: commandcode\n",
+            encoding="utf-8",
+        )
+        return cfg
+
+    def test_swapping_a_model_is_validated_against_the_served_catalogue(self) -> None:
+        """A local model swap must be checked against /v1/models, not trusted.
+
+        A tier pointing at a model id the rig does not serve fails EVERY dispatch to it instantly
+        with HTTP 404 — that is what killed three subagents in 1.4s, and it is indistinguishable
+        from "the tier is fine" if nothing verifies the id.
+        """
+        import yaml
+        agg = self._agg()
+        cfg = self._writable_config()
+        served = ["qwen4-35b-a3b-np4-512k", "qwen4-35b-a3b", "swift15-nvfp4-lamina"]
+
+        ok = agg.apply_setting("tier_model", {"qwen4x4": "qwen4-35b-a3b"},
+                               {"served_models": served})
+        self.assertTrue(ok["ok"], ok)
+        models = {t["name"]: t["model"]
+                  for t in yaml.safe_load(cfg.read_text(encoding="utf-8"))
+                  ["delegation"]["backends"]["orchestrate"]["tiers"]}
+        self.assertEqual(models["qwen4x4"], "qwen4-35b-a3b")
+
+        bad = agg.apply_setting("tier_model", {"qwen4x4": "ghost-model"},
+                                {"served_models": served})
+        self.assertFalse(bad["ok"])
+        self.assertIn("not served", bad["error"])
+
+        # Unverifiable must refuse rather than silently accept: accepting an id we cannot check is
+        # exactly how the stale np8 id survived in config while the rig served np4.
+        blind = agg.apply_setting("tier_model", {"qwen4x4": "whatever"}, {"served_models": []})
+        self.assertFalse(blind["ok"])
+        self.assertIn("cannot be verified", blind["error"])
+
+    def test_a_cloud_tier_may_take_an_unverified_model_id(self) -> None:
+        """Cloud catalogues are far larger than anything probed here, so they are not blocked."""
+        import yaml
+        agg = self._agg()
+        cfg = self._writable_config()
+        out = agg.apply_setting("tier_model", {"deepseek": "deepseek/deepseek-v4-pro"},
+                                {"served_models": ["qwen4-35b-a3b-np4-512k"]})
+        self.assertTrue(out["ok"], out)
+        models = {t["name"]: t["model"]
+                  for t in yaml.safe_load(cfg.read_text(encoding="utf-8"))
+                  ["delegation"]["backends"]["orchestrate"]["tiers"]}
+        self.assertEqual(models["deepseek"], "deepseek/deepseek-v4-pro")
+
+    def test_role_assignment_sets_both_online_and_offline_maps(self) -> None:
+        """A role must not route sensibly with Basalt up and nonsense with it down.
+
+        Editing only `role_default_tiers` left the offline map pointing somewhere unrelated, which
+        is invisible until the rig goes away — the worst time to discover it.
+        """
+        import yaml
+        agg = self._agg()
+        cfg = self._writable_config()
+        out = agg.apply_setting("tier_assignment", {"coder": "beam"})
+        self.assertTrue(out["ok"], out)
+        block = yaml.safe_load(cfg.read_text(encoding="utf-8"))["delegation"]["backends"]["orchestrate"]
+        self.assertEqual(block["role_default_tiers"]["coder"], "beam")
+        self.assertEqual(block["offline_role_tiers"]["coder"], "beam",
+                         "the offline map must move with the online one")
+
+        # Clearing means "no explicit intent" and must drop the key from BOTH maps.
+        agg.apply_setting("tier_assignment", {"coder": ""})
+        block = yaml.safe_load(cfg.read_text(encoding="utf-8"))["delegation"]["backends"]["orchestrate"]
+        self.assertNotIn("coder", block["role_default_tiers"])
+        self.assertNotIn("coder", block["offline_role_tiers"])
+
+        self.assertFalse(agg.apply_setting("tier_assignment", {"sysadmin": "beam"})["ok"])
+        self.assertFalse(agg.apply_setting("tier_assignment", {"coder": "ghost"})["ok"])
+
+    def test_role_and_model_edits_preserve_every_top_level_key(self) -> None:
+        """A write may not drop unrelated config. A whole-file dump once lost 22 top-level keys."""
+        import yaml
+        agg = self._agg()
+        cfg = self._writable_config()
+        before = yaml.safe_load(cfg.read_text(encoding="utf-8"))
+        agg.apply_setting("tier_assignment", {"thinker": "deepseek"})
+        agg.apply_setting("tier_model", {"flint": "recursive/other:free"})
+        after = yaml.safe_load(cfg.read_text(encoding="utf-8"))
+        self.assertEqual(set(before), set(after))
+        self.assertEqual(len(before), len(after))
 
     def test_desktop_plugin_uses_only_allowed_imports(self) -> None:
         """A runtime desktop plugin may import ONLY '@hermes/plugin-sdk' and 'react'.

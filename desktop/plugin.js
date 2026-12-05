@@ -406,6 +406,10 @@ function OrchestrateStatusChip({ ctx }) {
 const TAB_ID = 'orchestrate'
 const TAB_POLL_MS = 15000
 
+// Roles the router knows. Kept in sync with _aggregate.ROLE_TIERS; a name here that the backend does
+// not validate would be refused on save, and one missing here would be uneditable.
+const ROLES = ['scout', 'worker', 'coder', 'thinker', 'specialist', 'reviewer']
+
 const VIEWS = [
   { id: 'overview', label: 'Overview' },
   { id: 'routes', label: 'Routes' },
@@ -1483,20 +1487,31 @@ function ConfigView({ data, onSave }) {
   const offline = c.offline_role_tiers || {}
   const caps = c.free_tier_monthly_cap || {}
   const cap = data?.capacity
+  const onlineRole = c.role_default_tiers || {}
+  const tierNames = tiers.map((t) => t.name)
+  // The local server's own catalogue, so a model swap cannot type an id the engine does not serve.
+  const servedModels = c.served_models || data?.capacity?.served_models || []
   const write = data?.write_intent || {}
   const [saving, setSaving] = useState(null)
   const [result, setResult] = useState(null)
   const [draft, setDraft] = useState({})
   const [roleDraft, setRoleDraft] = useState({})
 
-  const save = async (key, value, label) => {
+  // `draftKey` names the draft entry this save consumes. They differ for per-tier edits
+  // ('tier_model' vs 'model:<tier>'), so passing the setting key alone left the edited value in the
+  // box after a successful save, making it look like nothing happened.
+  const save = async (key, value, label, draftKey) => {
     if (!onSave) return
     setSaving(key)
     setResult(null)
     try {
-      const res = await onSave(key, value)
+      // served_models rides along so the backend can verify a local model id against the live
+      // catalogue instead of trusting the string typed into the box.
+      const res = await onSave(key, value, servedModels)
       setResult({ key, label, ...(res || {}) })
-      if (res && res.ok) setDraft((d) => { const n = { ...d }; delete n[key]; return n })
+      if (res && res.ok) setDraft((d) => {
+        const n = { ...d }; delete n[draftKey || key]; return n
+      })
     } catch (err) {
       setResult({ key, label, ok: false, error: err?.message || 'request failed' })
     } finally {
@@ -1544,7 +1559,28 @@ function ConfigView({ data, onSave }) {
               jsx('tbody', { children: tiers.map((t) =>
                 jsxs('tr', { children: [
                   jsx('td', { style: S.td, children: jsx('span', { style: S.pill(C.muted), children: t.name }) }),
-                  jsx('td', { style: { ...S.td, ...S.mono }, children: t.model }),
+                  jsx('td', { style: { ...S.td } , children: jsxs('div', {
+                    style: { display: 'flex', alignItems: 'center', gap: '6px' },
+                    children: [
+                      jsx('input', {
+                        list: `models-${t.name}`,
+                        value: draft[`model:${t.name}`] ?? t.model ?? '',
+                        onChange: (e) => setDraft((d) => ({ ...d, [`model:${t.name}`]: e.target.value })),
+                        style: { ...fieldStyle, ...S.mono, minWidth: '230px' },
+                        title: 'Switch the model this tier uses',
+                      }),
+                      jsx('datalist', { id: `models-${t.name}`,
+                        children: (servedModels || []).map((mm) => jsx('option', { value: mm }, mm)) }),
+                      (draft[`model:${t.name}`] != null && draft[`model:${t.name}`] !== t.model) &&
+                        jsx('button', {
+                          disabled: saving === `tier_model:${t.name}`,
+                          onClick: () => save('tier_model', { [t.name]: draft[`model:${t.name}`] },
+                                              `${t.name} model`, `model:${t.name}`),
+                          style: { ...S.tab(false), border: `1px solid ${C.ok}`, color: C.ok },
+                          children: saving === `tier_model:${t.name}` ? '…' : 'set',
+                        }),
+                    ],
+                  }) }),
                   jsx('td', { style: { ...S.td, ...S.mono, color: C.muted }, children: t.provider }),
                   jsx('td', { style: S.tdNum, children: t.context_length ? num(t.context_length) : '—' }),
                   jsx('td', { style: S.td, children: jsx('span', {
@@ -1565,13 +1601,38 @@ function ConfigView({ data, onSave }) {
       }),
 
       jsx(Card, {
-        title: 'Basalt-offline reroutes',
-        desc: `Live state is probed separately; this is the map the router applies when Basalt does not answer.`,
-        children: Object.keys(offline).length === 0
-          ? jsx(Empty, { children: 'No offline reroute map configured.' })
-          : jsx('div', { style: S.grid(150), children: Object.entries(offline).sort().map(([role, tier]) =>
-              jsx(Stat, { label: role, value: tier, note: 'offline route' }, role)
-            ) }),
+        title: 'Role → tier assignment',
+        desc: `Which tier each role dispatches to, and where it goes when Basalt is not answering. Saving sets BOTH, so a role cannot route sensibly with the rig up and nonsense with it down.`,
+        children: jsx('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px' },
+          children: ROLES.map((role) => {
+            const online = onlineRole[role] || ''
+            const off = offline[role] || ''
+            const key = `role:${role}`
+            const pending = draft[key] != null && draft[key] !== online
+            return jsxs('div', {
+              style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' },
+              children: [
+                jsx('span', { style: { ...S.mono, width: '84px', flexShrink: 0 }, children: role }),
+                jsx('select', {
+                  value: draft[key] ?? online,
+                  onChange: (e) => setDraft((d) => ({ ...d, [key]: e.target.value })),
+                  style: { ...fieldStyle, minWidth: '110px' },
+                  children: [
+                    jsx('option', { value: '', children: '— no intent —' }, '__none'),
+                    ...tierNames.map((tn) => jsx('option', { value: tn, children: tn }, tn)),
+                  ],
+                }),
+                off && off !== online && jsx('span', { style: { fontSize: '10.5px', color: C.muted },
+                  children: `offline: ${off}` }),
+                pending && jsx('button', {
+                  disabled: saving === `role:${role}`,
+                  onClick: () => save('tier_assignment', { [role]: draft[key] }, `${role} route`, key),
+                  style: { ...S.tab(false), border: `1px solid ${C.ok}`, color: C.ok },
+                  children: saving === `role:${role}` ? '…' : 'set',
+                }),
+              ],
+            }, role)
+          }) }),
       }),
 
       jsx(Card, {
@@ -1743,23 +1804,29 @@ function ConfigView({ data, onSave }) {
               ],
             }),
 
-            // Capacity is two different numbers and conflating them caused a hard failure: children
-            // ASSIGNED vs requests the local engine can actually run at once. Basalt serves 4 (plus
-            // 1 on swiftx1); the rest queue, and claiming more slots than exist returns
-            // "the KV pool has no room" 500s. Stated here so the ceiling is never guessed at.
+            // Capacity, stated the way the hardware actually behaves. Basalt loads ONE model pack
+            // at a time, so qwen4x4 (4 slots) and swiftx1 (1 slot) are alternatives, not additive —
+            // the earlier "5 run at once locally" text was arithmetically the sum and physically
+            // impossible. Three numbers that were previously conflated are now named separately.
             cap && jsxs('div', {
               style: { display: 'flex', flexDirection: 'column', gap: '4px',
-                paddingTop: '2px', borderTop: `1px solid ${C.border}` },
+                paddingTop: '4px', borderTop: `1px solid ${C.border}` },
               children: [
-                jsxs('div', { style: { fontSize: '11px', color: C.muted, lineHeight: 1.5 }, children: [
+                jsxs('div', { style: { fontSize: '11px', color: C.muted, lineHeight: 1.55 }, children: [
                   jsx('span', { style: { ...S.mono, color: C.fg }, children: String(num(cap.max_parallel_subagents)) }),
-                  ' may be assigned concurrently · ',
-                  jsx('span', { style: { ...S.mono, color: C.fg }, children: String(num(cap.local_slots)) }),
-                  ' run at once locally (',
-                  (cap.local_tiers || []).map((t) => `${t.tier} ${t.channels}`).join(', '),
-                  '). Overflow is not dropped: ',
+                  ' may be assigned at once · ',
+                  jsx('span', { style: { ...S.mono, color: C.fg }, children: String(num(cap.local_ceiling)) }),
+                  ' run at once on Basalt',
+                  cap.local_exclusive
+                    ? ' — it loads one profile at a time, so these are alternatives: '
+                    : ' (',
+                  (cap.local_tiers || []).map((t) => `${t.tier} ${t.channels}`).join(' OR '),
+                  cap.local_exclusive ? '.' : ').',
+                ] }),
+                jsxs('div', { style: { fontSize: '11px', color: C.muted, lineHeight: 1.55 }, children: [
+                  'The other ',
                   jsx('span', { style: { ...S.mono, color: C.fg }, children: String(num(cap.queues_beyond_slots)) }),
-                  ' queue on the rig, and beyond that the router overflows to ',
+                  ' queue rather than fail, and beyond the queue the router overflows to ',
                   (cap.overflow_targets || []).join(' / ') || 'none configured',
                   '.',
                 ] }),
@@ -1821,8 +1888,11 @@ function OrchestratePage({ ctx }) {
     return res
   }, [ctx, load])
 
-  const saveSetting = useCallback(async (key, value) => {
-    const res = await ctx.rest('/setting', { method: 'POST', body: { key, value } })
+  const saveSetting = useCallback(async (key, value, servedModels) => {
+    // served_models is context for validation only; it is never written to config.
+    const res = await ctx.rest('/setting', {
+      method: 'POST', body: { key, value, served_models: servedModels || [] },
+    })
     // Refresh so the view reflects what was actually written, not what was requested.
     if (res && res.ok) await load()
     return res

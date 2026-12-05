@@ -134,7 +134,10 @@ def set_setting(body: dict[str, Any]) -> dict[str, Any]:
     if "value" not in body:
         return {"ok": False, "error": "body must include 'value'"}
     try:
-        return _aggregate().apply_setting(key, body["value"])
+        # `served_models` rides along so a model swap can be validated against the live catalogue
+        # rather than trusting the string the browser sent.
+        return _aggregate().apply_setting(key, body["value"],
+                                          {"served_models": body.get("served_models") or []})
     except Exception as exc:
         return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 

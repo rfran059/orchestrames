@@ -34,6 +34,10 @@ SETTINGS_WRITE_INTENT = {
     ),
     "planned": [],
     "editable": [
+        # Role/tier/model edits. These change where work actually goes, and switching a model
+        # inside a tier is validated against the live /v1/models list for the local rig.
+        "tier_assignment",
+        "tier_model",
         "free_tier_monthly_cap",
         "offline_role_tiers",
         "role_default_tiers",
@@ -572,16 +576,21 @@ REMEDIES: dict[str, str] = {
 }
 
 
-def apply_setting(key: str, value: Any) -> dict[str, Any]:
+def apply_setting(key: str, value: Any,
+                  payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """Validate and persist ONE orchestrate setting. The only write path in this plugin.
 
     Validation is deliberately strict and reads the CURRENT config, so a write cannot invent keys
     or tiers that do not exist. Returns a structured result rather than raising, because the caller
     is an HTTP endpoint that must answer with a reason.
+
+    `payload` carries request-scoped context that is NOT in config.yaml — currently the live
+    `served_models` list, so a model swap can be checked against what the provider actually offers.
     """
     if key not in _EDITABLE_KEYS:
         return {"ok": False, "error": f"{key!r} is not editable",
                 "editable": sorted(_EDITABLE_KEYS)}
+    payload = dict(payload or {})
 
     path = _config_path()
     if not path.exists():
@@ -668,6 +677,79 @@ def apply_setting(key: str, value: Any) -> dict[str, Any]:
                 return {"ok": False, "error": f"unknown tier {text!r}",
                         "configured": sorted(tier_names)}
             block[key] = text
+
+        elif key == "tier_model":
+            # Swap the model inside an existing tier. Validated against what the provider actually
+            # serves when that list is reachable, because a tier pointing at a model id the server
+            # does not offer fails every dispatch to it instantly (HTTP 404) before any work starts —
+            # that is not a hypothesis, it killed three subagents in 1.4s.
+            if not isinstance(value, Mapping):
+                return {"ok": False, "error": "tier_model must be an object {tier: model}"}
+            tiers = list(block.get("tiers") or [])
+            # The served list is not in config.yaml (it comes from the live probe), so it must be
+            # passed IN on the request rather than read from `settings` -- which does not exist in
+            # this function's scope. Without it we cannot tell a valid model id from a stale one,
+            # and a stale id 404s every dispatch to that tier.
+            served = [str(m) for m in (payload.get("served_models") or [])]
+            by_name = {str(t.get("name")): i for i, t in enumerate(tiers)}
+            for tier, model in value.items():
+                name = str(tier)
+                if name not in by_name:
+                    return {"ok": False, "error": f"unknown tier {name!r}",
+                            "configured": sorted(by_name)}
+                text = str(model or "").strip()
+                if not text:
+                    return {"ok": False, "error": f"model for {name!r} cannot be empty"}
+                idx = by_name[name]
+                provider = str(tiers[idx].get("provider") or "")
+                # The local rig is the case we CAN verify, so there we refuse anything not in its
+                # catalogue: a tier pointing at an absent model id fails every dispatch instantly
+                # with HTTP 404, which is how three subagents died in 1.4s. Cloud providers expose a
+                # catalogue far larger than we fetch here, so for those an unverified id is allowed
+                # and simply reported — refusing would make a legitimate model swap impossible.
+                is_local = "basalt" in provider.lower()
+                if is_local and served and text not in served:
+                    return {"ok": False,
+                            "error": f"{text!r} is not served by Basalt",
+                            "served_models": list(served)}
+                if is_local and not served:
+                    return {"ok": False,
+                            "error": ("Basalt is not answering, so this model id cannot be verified. "
+                                      "Start the rig and retry, or the dispatch may 404.")}
+                before_model = tiers[idx].get("model")
+                tiers[idx] = {**tiers[idx], "model": text}
+                block["tiers"] = tiers
+                if before_model == text:
+                    continue
+            block["tiers"] = tiers
+
+        elif key == "tier_assignment":
+            # Which tier each ROLE dispatches to, for both Basalt-up and Basalt-down states.
+            # This is the pair that actually decides where work goes; editing one without the other
+            # leaves a role that routes sensibly at noon and nonsensically when the rig is offline.
+            if not isinstance(value, Mapping):
+                return {"ok": False, "error": "tier_assignment must be an object {role: tier}"}
+            valid_roles = {"scout", "worker", "coder", "thinker", "specialist", "reviewer"}
+            online_map = dict(block.get("role_default_tiers") or {})
+            offline_map = dict(block.get("offline_role_tiers") or {})
+            for role, tier in value.items():
+                r = str(role)
+                if r not in valid_roles:
+                    return {"ok": False, "error": f"unknown role {r!r}",
+                            "valid_roles": sorted(valid_roles)}
+                text = str(tier or "").strip()
+                if text == "":
+                    # Empty means "no explicit intent"; drop the key rather than storing "".
+                    online_map.pop(r, None)
+                    offline_map.pop(r, None)
+                    continue
+                if text not in tier_names:
+                    return {"ok": False, "error": f"unknown tier {text!r} for role {r!r}",
+                            "configured": sorted(tier_names)}
+                online_map[r] = text
+                offline_map[r] = text
+            block["role_default_tiers"] = online_map
+            block["offline_role_tiers"] = offline_map
 
         elif key == "escalation":
             if not isinstance(value, Mapping):
@@ -1036,25 +1118,33 @@ def _gates(ledger: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
 def _capacity_view(settings: Mapping[str, Any]) -> dict[str, Any]:
     """How much parallel work can actually run, and where it goes when the local rig is full.
 
-    The distinction that matters and was previously invisible: `max_parallel_subagents` is how many
-    children may be ASSIGNED, while each local tier has a much smaller number of engine slots. The
-    difference is not failure — extra children queue — but claiming more slots than exist is exactly
-    what produced Basalt's "KV pool has no room" 500s, so the two numbers are reported side by side.
+    THE LOCAL PROFILE IS EXCLUSIVE. Basalt loads ONE model pack at a time, so `qwen4x4` (4 slots) and
+    `swiftx1` (1 slot) are alternatives, not additive: the local ceiling is 4 OR 1 depending on which
+    profile is resident, never 5. Summing channels across Basalt tiers overstated capacity and was
+    the wording that told the user "5 run at once locally" when 4 is the most the rig can do.
+
+    Two other numbers are separate and were previously conflated:
+      * `max_parallel_subagents` — how many children may be ASSIGNED at once.
+      * concurrent execution — how many can actually run now, which is the resident profile's slots.
+    Children beyond that queue; beyond the queue the router overflows to a free or paid tier.
     """
     tiers = settings.get("tiers") or []
     max_parallel = int(settings.get("max_parallel_subagents") or 0)
 
-    local_slots = 0
     local_tiers: list[dict[str, Any]] = []
     for t in tiers:
-        if settings.get("basalt_online_only") is False:
-            pass
         provider = str(t.get("provider") or "")
         name = str(t.get("name") or "")
         if "basalt" in provider.lower() or name in ("qwen4x4", "swiftx1"):
-            ch = int(t.get("channels") or 0)
-            local_slots += ch
-            local_tiers.append({"tier": name, "channels": ch, "model": t.get("model")})
+            local_tiers.append({
+                "tier": name,
+                "channels": int(t.get("channels") or 0),
+                "model": t.get("model"),
+            })
+
+    # Exclusive, so the ceiling is the LARGEST profile, not the sum.
+    local_ceiling = max((t["channels"] for t in local_tiers), default=0)
+    exclusive = len(local_tiers) > 1
 
     overflow = settings.get("free_tier_cap_overflow") or ""
     offline_tiers = settings.get("offline_role_tiers") or {}
@@ -1064,11 +1154,13 @@ def _capacity_view(settings: Mapping[str, Any]) -> dict[str, Any]:
 
     return {
         "max_parallel_subagents": max_parallel,
-        "local_slots": local_slots,
+        # Total slots IF every profile could be resident at once. Only meaningful when not exclusive.
+        "local_slots": local_ceiling if exclusive else sum(t["channels"] for t in local_tiers),
         "local_tiers": local_tiers,
-        # Work that arrives while every slot is busy is not dropped: it queues on the local rig, and
-        # beyond that the router sends it to a free or paid tier.
-        "queues_beyond_slots": max(0, max_parallel - local_slots),
+        # Basalt loads one pack at a time, so these tiers are alternatives.
+        "local_exclusive": exclusive,
+        "local_ceiling": local_ceiling,
+        "queues_beyond_slots": max(0, max_parallel - local_ceiling),
         "overflow_targets": overflow_targets,
         "default_tier": settings.get("default_tier"),
     }
@@ -1710,11 +1802,20 @@ def overview(basalt_online: bool | None = None,
     metered_dispatches = sum(
         n for t, n in dispatch_totals.items() if billing_by_tier.get(t, "free") == "metered"
     )
-    plan_dispatches = sum(
-        n for t, n in dispatch_totals.items() if billing_by_tier.get(t, "free") == "plan"
-    )
-    paid_dispatches = metered_dispatches + plan_dispatches
-    free_dispatches = max(0, total_dispatches - paid_dispatches)
+    # PLAN WORK IS THE JUDGE. Sol never emits a `route` event, so summing dispatched tiers reported
+    # plan=0 even with 20 gate calls in the ledger — a "0 where we know there is activity" number,
+    # which is the fastest way to lose trust in the whole panel. Gate calls ARE plan work: they
+    # spend the entitlement. Counted from gate events.
+    #
+    # It stays OUT of `dispatches_total` on purpose. A dispatch is a child doing work; a judge call
+    # is a review of work already done. Folding one into the other is what made the free share go
+    # negative once before. So:
+    #     free + metered == dispatches_total          (the dispatch mix)
+    #     free + metered + plan == model_work_total   (the whole spend mix, incl. judging)
+    plan_dispatches = int(total_judge_calls)
+    paid_dispatches = metered_dispatches
+    free_dispatches = max(0, total_dispatches - metered_dispatches)
+    model_work_total = free_dispatches + metered_dispatches + plan_dispatches
 
     basalt = {
         "url": settings.get("basalt_health_url"),
@@ -1749,8 +1850,10 @@ def overview(basalt_online: bool | None = None,
             "metered_dispatches": metered_dispatches,
             "plan_dispatches": plan_dispatches,
             "billing_by_tier": billing_by_tier,
-            "free_share_pct": round((free_dispatches / total_dispatches) * 100.0, 1)
-            if total_dispatches else None,
+            # All model work, routed children + judge calls. The share below divides by this.
+            "model_work_total": model_work_total,
+            "free_share_pct": round((free_dispatches / model_work_total) * 100.0, 1)
+            if model_work_total else None,
             "basalt": basalt,
         },
         "roles": _role_matrix(ledger, settings, basalt_online),
@@ -1764,5 +1867,6 @@ def overview(basalt_online: bool | None = None,
         "capacity": capacity_view,
         "gates": _gates(ledger),
         "health": health_view,
-        "config": settings,
+        # settings, plus the live catalogue so the model picker can only offer ids that exist.
+        "config": {**settings, "served_models": list(served_models or [])},
     }
