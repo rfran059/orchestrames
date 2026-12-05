@@ -1237,6 +1237,46 @@ class TestDashboardAggregate(unittest.TestCase):
             for mod in ("_aggregate", "pricing"):
                 sys.modules.pop(mod, None)
 
+    def test_no_dispatch_share_can_exceed_one_hundred_percent(self) -> None:
+        """A percentage over 100 is a denominator bug, and it was on screen as "sol · 133.3%".
+
+        `dispatches_by_tier` includes sol's gate calls, but the chart divided every row by
+        `dispatches_total`, which excludes them. Sol's bar ran wider than the chart on the one panel
+        whose entire claim is that its numbers can be trusted. Tiers divide by routed dispatches;
+        sol divides by all model work.
+        """
+        agg = self._agg()
+        o = agg.overview(basalt_online=False)["overview"]
+        model_work = o["model_work_total"]
+        total = o["dispatches_total"]
+        by_tier = o["dispatches_by_tier"]
+        self.assertGreater(model_work, 0)
+        # The invariant the UI now relies on: every row has a denominator it fits inside.
+        for tier, n in by_tier.items():
+            denom = model_work if tier == "sol" else total
+            if denom:
+                self.assertLessEqual(n / denom, 1.0 + 1e-9,
+                                     f"{tier} share exceeds 100% ({n}/{denom})")
+        # And sol must actually be in the chart, or the guard above is vacuous.
+        self.assertIn("sol", by_tier)
+
+    def test_free_share_counts_plan_work_from_gate_calls(self) -> None:
+        """plan=0 while gate calls exist is the defect, so assert it cannot regress.
+
+        Sol never emits a `route` event, so a dispatch-only sum reports zero plan work. The panel
+        showed "8 free · 7 metered · 0 plan" with 20 gate calls in the ledger.
+        """
+        agg = self._agg()
+        o = agg.overview(basalt_online=False)["overview"]
+        self.assertEqual(o["plan_dispatches"], o.get("judge_calls_total", 0),
+                         "plan work must be the judge's gate calls")
+        self.assertGreater(o["plan_dispatches"], 0,
+                           "the fixture has a gate event, so plan work cannot be zero")
+        # The share must include it: dividing by dispatches alone inflated the free percentage.
+        self.assertEqual(o["model_work_total"],
+                         o["free_dispatches"] + o["metered_dispatches"] + o["plan_dispatches"])
+        self.assertLess(o["free_share_pct"], 100.0)
+
     def test_desktop_plugin_uses_only_allowed_imports(self) -> None:
         """A runtime desktop plugin may import ONLY '@hermes/plugin-sdk' and 'react'.
 

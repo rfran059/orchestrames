@@ -743,6 +743,14 @@ function OverviewView({ data, probe, onJump }) {
   const o = data?.overview || {}
   const health = data?.health || {}
   const total = o.dispatches_total || 0
+  // `dispatches_by_tier` includes sol's GATE CALLS, which are not dispatches. Dividing them by the
+  // dispatch total printed "sol · 133.3%" and drew a bar wider than the chart. Each row now divides
+  // by the total it actually belongs to: tiers by routed dispatches, sol by all model work.
+  const modelWork = o.model_work_total || 0
+  const shareOf = (tier) => {
+    if (tier === 'sol') return modelWork ? (Number(o.dispatches_by_tier?.[tier] || 0) / modelWork) * 100 : 0
+    return total ? (Number(o.dispatches_by_tier?.[tier] || 0) / total) * 100 : 0
+  }
   const byTier = o.dispatches_by_tier || {}
   const tierOrder = ['qwen4x4', 'swiftx1', 'flint', 'beam', 'deepseek', 'local', 'deep', 'sol']
 
@@ -779,7 +787,7 @@ function OverviewView({ data, probe, onJump }) {
 
       jsx(Card, {
         title: 'Dispatch split',
-        desc: 'How work was distributed across the ladder. The plugin\'s purpose is that cheap tiers carry what they can — a heavy deepseek bar means work is escalating.',
+        desc: 'How work was distributed across the ladder. Tier bars are a share of routed dispatches; sol is a share of ALL model work, because its gate calls are reviews rather than dispatches. A heavy deepseek bar means work is escalating.',
         children: total === 0
           ? jsx(Empty, { children: 'No routed dispatches recorded yet.' })
           : jsx('div', {
@@ -793,13 +801,13 @@ function OverviewView({ data, probe, onJump }) {
                         jsx('span', { style: { ...S.mono, color: C.fg }, children: t }),
                         jsx('span', {
                           style: { color: C.muted, fontVariantNumeric: 'tabular-nums' },
-                          children: `${byTier[t]} · ${pct((byTier[t] / total) * 100)}`,
+                          children: `${byTier[t]} · ${pct(shareOf(t))}`,
                         }),
                       ],
                     }),
                     jsx('div', { style: S.bar, children: jsx('div', {
                       style: {
-                        width: `${(byTier[t] / total) * 100}%`, height: '100%',
+                        width: `${Math.min(100, shareOf(t))}%`, height: '100%',
                         background: t === 'deepseek' || t === 'sol' ? C.warn : C.ok,
                         borderRadius: '9999px',
                       },
