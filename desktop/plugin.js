@@ -752,7 +752,7 @@ function OverviewView({ data, probe, onJump }) {
     return total ? (Number(o.dispatches_by_tier?.[tier] || 0) / total) * 100 : 0
   }
   const byTier = o.dispatches_by_tier || {}
-  const tierOrder = ['qwen4x4', 'swiftx1', 'flint', 'beam', 'deepseek', 'local', 'deep', 'sol']
+  const tierOrder = ['qwen4', 'swift', 'flint', 'beam', 'deepseek', 'local', 'deep', 'sol']
 
   return jsxs('div', {
     style: VSTACK,
@@ -1945,26 +1945,30 @@ function ConfigView({ data, onSave }) {
               ],
             }),
 
-            // Capacity, stated the way the hardware actually behaves. Basalt loads ONE model pack
-            // at a time, so qwen4x4 (4 slots) and swiftx1 (1 slot) are alternatives, not additive —
-            // the earlier "5 run at once locally" text was arithmetically the sum and physically
-            // impossible. Three numbers that were previously conflated are now named separately.
+            // Capacity, stated as the hardware behaves. Basalt loads ONE profile at a time, so
+            // qwen4 (4 slots) and swift (1 slot) are alternatives — never additive, and never both
+            // in flight. Flint is a different provider and may run alongside qwen4 freely.
             cap && jsxs('div', {
-              style: { display: 'flex', flexDirection: 'column', gap: '4px',
-                paddingTop: '4px', borderTop: `1px solid ${C.border}` },
+              style: { display: 'flex', flexDirection: 'column', gap: '5px',
+                paddingTop: '6px', borderTop: `1px solid ${C.border}` },
               children: [
-                jsxs('div', { style: { fontSize: '11px', color: C.muted, lineHeight: 1.55 }, children: [
+                jsxs('div', { style: { fontSize: '11px', color: C.muted, lineHeight: 1.6 }, children: [
                   jsx('span', { style: { ...S.mono, color: C.fg }, children: String(num(cap.max_parallel_subagents)) }),
                   ' may be assigned at once · ',
                   jsx('span', { style: { ...S.mono, color: C.fg }, children: String(num(cap.local_ceiling)) }),
                   ' run at once on Basalt',
-                  cap.local_exclusive
-                    ? ' — it loads one profile at a time, so these are alternatives: '
-                    : ' (',
-                  (cap.local_tiers || []).map((t) => `${t.tier} ${t.channels}`).join(' OR '),
-                  cap.local_exclusive ? '.' : ').',
+                  cap.local_exclusive ? '.' : ' (additive).',
                 ] }),
-                jsxs('div', { style: { fontSize: '11px', color: C.muted, lineHeight: 1.55 }, children: [
+                cap.local_exclusive && jsxs('div', {
+                  style: { fontSize: '11px', lineHeight: 1.6, color: C.warn },
+                  children: [
+                    'Exclusive: ',
+                    jsx('span', { style: { ...S.mono }, children: (cap.exclusive_tiers || []).join(' OR ') }),
+                    '. Basalt holds one model pack at a time, so a dispatch to the other one does not queue — it fails. ',
+                    'Flint and Beam are separate providers and may run in parallel.',
+                  ],
+                }),
+                jsxs('div', { style: { fontSize: '11px', color: C.muted, lineHeight: 1.6 }, children: [
                   'The other ',
                   jsx('span', { style: { ...S.mono, color: C.fg }, children: String(num(cap.queues_beyond_slots)) }),
                   ' queue rather than fail, and beyond the queue the router overflows to ',

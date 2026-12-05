@@ -14,8 +14,8 @@ local (Qwen-class, free)  ->  flint (small, 262k, free)  ->  beam (large, 1M, fr
 
 | Tier | Roles | Model | Context | What it is for |
 |---|---|---|---|---|
-| **0** Local | `scout`, `worker`, `coder` | `qwen4-35b-a3b-np4-512k` (Qwen4) | 524,288 × **4 slots** | Research, mapped edits, ordinary coding. Vision. Free. |
-| **0b** Local | — (explicit `tier: swiftx1`) | `swift15-nvfp4-lamina` (Swift 1.5) | 262,144 × 1 slot | One task that genuinely needs a long single window |
+| **0** Local | `scout`, `worker`, `coder` | `qwen4-35b-a3b-np4-512k` (Qwen4) | 524,288 × 4 slots | **Ultra-fast worker.** Bulk research, mapped edits, ordinary coding. Vision. Free. |
+| **0b** Local | — (choose `tier: swift`) | `swift15-nvfp4-lamina` (Swift 1.5) | 262,144 × 1 slot | **Smarter worker.** Harder coding where quality matters more than speed. Beam is its fallback. |
 | **1** Free | `scout`/`worker`/`coder` when Basalt is offline or full | `recursive/flint-v1.1:free` | 262,144 | The local model's **overflow**, not a specialty |
 | **2** Free | `thinker` | `reflection/beam-contributor:free` | 1,000,000 | **Reserved.** Long-context synthesis, multi-file refactors, cross-module reasoning |
 | **3** Metered | main session, `specialist`, `reviewer` | `deepseek/deepseek-v4.1-flash` | 1,000,000 | Hard thinking, vision, adversarial review. **Real money.** |
@@ -24,13 +24,29 @@ local (Qwen-class, free)  ->  flint (small, 262k, free)  ->  beam (large, 1M, fr
 **The ladder runs low intelligence first.** The whole point is that cheap work stays cheap. Beam is
 not a bigger box for research — it is reserved for work the small models structurally cannot hold.
 
+### qwen4 OR swift — never both
+
+**Basalt loads one model pack at a time.** These two tiers are therefore **mutually exclusive**, not
+additive: the concurrent ceiling is 4 (qwen4) **or** 1 (swift), never 5, and dispatch must not target
+both in the same batch.
+
+A request for the non-resident model does not swap it — it **fails**. Measured on this host with
+swift resident, a qwen4 request returned
+`HTTP 500 "the KV pool has no room for this prompt (no running slot to preempt)"` after 21 seconds.
+That is why escalation steps *over* the sibling: retrying a failed qwen4 task on swift would ask the
+busy rig for the other profile and fail by construction.
+
+**Flint and Beam are different providers and may always run in parallel.** Multiple flint + qwen4
+children is the intended shape: flint is qwen4's equivalent-intelligence peer, not a rung above it.
+Beam plays the same role for swift.
+
 **Flint is the local model's overflow, not a specialist tier.** It is the same intelligence class as
 Qwen4 and carries the *same work* — research, mapped edits, ordinary coding — whenever Basalt is
-offline or full. `qwen4x4` and `swiftx1` are the same physical box, so escalation steps over
-`swiftx1` rather than retrying a failed local task on the other local model.
+offline or full. `qwen4` and `swift` are the same physical box, so escalation steps over
+`swift` rather than retrying a failed local task on the other local model.
 
 Flint and Beam are **text-only**; any task carrying images is routed to a vision-capable tier
-(`qwen4x4`, `swiftx1`, or `deepseek`). Vision is read from each tier's **own** model on the live
+(`qwen4`, `swift`, or `deepseek`). Vision is read from each tier's **own** model on the live
 endpoint — not from whichever quant happens to be resident — and Basalt tiers are skipped when the
 endpoint is down, so an image task lands on `deepseek` instead of failing.
 
@@ -49,7 +65,7 @@ under-reported metered usage as if it were free. Every tier declares one of:
 
 | Class | Tiers | What it consumes |
 |---|---|---|
-| **free** | `qwen4x4`, `swiftx1`, `flint`, `beam` | Nothing. No allowance of any kind. |
+| **free** | `qwen4`, `swift`, `flint`, `beam` | Nothing. No allowance of any kind. |
 | **metered** | `deepseek` (Command Code) | **Money** against a monthly API allowance, plus weekly and 5-hour windows. |
 | **plan** | `sol` (Codex Plus) | A subscription entitlement with weekly and 5-hour caps and **no monetary value**. |
 
@@ -73,7 +89,7 @@ elsewhere is invisible to it, so the provider's Usage page will read higher.
 ### Capacity: assigned is not the same as running
 
 `max_parallel_subagents` is how many children may be **assigned** concurrently; each local tier has
-far fewer engine **slots**. The default is 12 assigned against 4 Basalt slots (+1 on `swiftx1`):
+far fewer engine **slots**. The default is 12 assigned against a local ceiling of **4**:
 extra children queue rather than fail, and beyond that the router overflows to `flint`, `beam` or
 `deepseek`. Claiming more slots than the engine has returns `the KV pool has no room` — the Config
 tab states both numbers so the ceiling is never guessed at.

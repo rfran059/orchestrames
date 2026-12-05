@@ -204,7 +204,7 @@ class OrchestrateCommand:
         lost, and only tiers with traffic are listed to keep the line short.
         """
         merged: dict[str, int] = {}
-        legacy = {"local": "qwen4x4", "deep": "qwen4x4"}
+        legacy = {"local": "qwen4", "deep": "qwen4", "qwen4x4": "qwen4", "swiftx1": "swift"}
         for name, value in (counts or {}).items():
             try:
                 n = int(value)
@@ -233,7 +233,7 @@ class OrchestrateCommand:
         slots the engine has. Conflating them reported a 4-slot Basalt as 8 lanes.
 
         A single-channel tier reports 1. Otherwise the tier's own `channels`/`slots` key wins, then
-        the tier-name convention (``qwen4x4`` -> 4), then the configured `qwen4_channels`.
+        the tier-name convention (``qwen4`` -> 4), then the configured `qwen4_channels`.
         """
         cfg = settings.tier_map().get(tier, {})
         for key in ("channels", "slots", "parallel"):
@@ -243,7 +243,7 @@ class OrchestrateCommand:
                     return value
             except (TypeError, ValueError):
                 continue
-        # `swiftx1` / `qwen4x4` name their channel count; trust the name before the flat default.
+        # `qwen4` names its channel count; trust the tier before the flat default.
         m = re.search(r"x(\d+)$", str(tier))
         if m:
             try:

@@ -226,7 +226,7 @@ def _fmt_iso(ts: Any) -> str | None:
 
 # ------------------------------------------------------------------------------------- settings
 
-DEFAULT_LADDER = ["qwen4x4", "swiftx1", "flint", "beam", "deepseek"]
+DEFAULT_LADDER = ["qwen4", "flint", "beam", "deepseek"]
 
 # Sol is NOT a subagent tier: it is the single-shot judge reached through sol_plan / sol_check. It
 # never receives a dispatch, so it produces no `route` event — which is why it was invisible in
@@ -254,12 +254,14 @@ SOL_TIER = {
 # hardware. Historical ledger rows still carry those names, and showing a retired name — or worse,
 # counting it as an unknown-tier defect — misreports what happened.
 LEGACY_TIER_NAMES: dict[str, str] = {
-    "local": "qwen4x4",
-    "deep": "qwen4x4",
+    "local": "qwen4",
+    "deep": "qwen4",
+    "qwen4x4": "qwen4",
+    "swiftx1": "swift",
 }
 
 # Display order including retired names, so old rows sort sensibly next to current ones.
-LADDER_ORDER = ["qwen4x4", "swiftx1", "flint", "beam", "deepseek", "local", "deep", "sol"]
+LADDER_ORDER = ["qwen4", "swift", "flint", "beam", "deepseek", "local", "deep", "sol"]
 DEFAULT_OFFLINE = {"scout": "flint", "worker": "flint", "coder": "flint", "thinker": "beam"}
 
 # Online role intent, mirroring `settings.ROLE_DEFAULT_TIERS`. Duplicated rather than imported: the
@@ -270,7 +272,7 @@ DEFAULT_OFFLINE = {"scout": "flint", "worker": "flint", "coder": "flint", "think
 SOL_ROLES = ("judge",)
 
 DEFAULT_ROLE_TIERS = {
-    "scout": "qwen4x4", "worker": "qwen4x4", "coder": "qwen4x4",
+    "scout": "qwen4", "worker": "qwen4", "coder": "qwen4",
     "thinker": "beam", "specialist": "deepseek", "reviewer": "deepseek",
 }
 DEFAULT_CAPS = {"flint": 1000, "beam": 1000}
@@ -1202,11 +1204,21 @@ def _gates(ledger: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
     }
 
 
+#: Mirrors orchestrate.settings.BANNED_MODEL_ALIASES. Duplicated rather than imported because this
+#: module is loaded by file path in a process that may not have the plugin package. Matched as WHOLE
+#: alias names: the legitimate `qwen4-35b-a3b-np4-512k` contains "-np4", so substring matching
+#: flagged the tier that is actually in use.
+BANNED_ALIASES_FOR_DASHBOARD: frozenset[str] = frozenset({
+    "swift15-iq3_xxs-np8-65k",
+    "qwen3.8-fn-nvfp4-dq6_k",
+})
+
+
 def _capacity_view(settings: Mapping[str, Any]) -> dict[str, Any]:
     """How much parallel work can actually run, and where it goes when the local rig is full.
 
-    THE LOCAL PROFILE IS EXCLUSIVE. Basalt loads ONE model pack at a time, so `qwen4x4` (4 slots) and
-    `swiftx1` (1 slot) are alternatives, not additive: the local ceiling is 4 OR 1 depending on which
+    THE LOCAL PROFILE IS EXCLUSIVE. Basalt loads ONE model pack at a time, so `qwen4` (4 slots) and
+    `swift` (1 slot) are alternatives, not additive: the local ceiling is 4 OR 1 depending on which
     profile is resident, never 5. Summing channels across Basalt tiers overstated capacity and was
     the wording that told the user "5 run at once locally" when 4 is the most the rig can do.
 
@@ -1222,7 +1234,7 @@ def _capacity_view(settings: Mapping[str, Any]) -> dict[str, Any]:
     for t in tiers:
         provider = str(t.get("provider") or "")
         name = str(t.get("name") or "")
-        if "basalt" in provider.lower() or name in ("qwen4x4", "swiftx1"):
+        if "basalt" in provider.lower() or name in ("qwen4", "swift", "qwen4x4", "swiftx1"):
             local_tiers.append({
                 "tier": name,
                 "channels": int(t.get("channels") or 0),
@@ -1250,6 +1262,14 @@ def _capacity_view(settings: Mapping[str, Any]) -> dict[str, Any]:
         "queues_beyond_slots": max(0, max_parallel - local_ceiling),
         "overflow_targets": overflow_targets,
         "default_tier": settings.get("default_tier"),
+        # Stated explicitly so the UI never has to infer it: the two local tiers are ALTERNATIVES.
+        # Dispatch must not target both, and each one's escalation must skip the other.
+        "exclusive_tiers": ([t["tier"] for t in local_tiers] if exclusive else []),
+        "exclusive_rule": (
+            "Basalt loads one profile at a time: "
+            + " OR ".join(f"{t['tier']} ({t['channels']})" for t in local_tiers)
+            + ". Never both. Flint may run in parallel."
+        ) if exclusive else "",
     }
 
 
@@ -1396,7 +1416,7 @@ def _health(settings: Mapping[str, Any], budget: Mapping[str, Any],
     #    tier, a specialist route), and flagging those as defects produced a false failure.
     #
     #    LEGACY names are mapped first. The ladder renamed `local` (the 65k Swift slot) into
-    #    `qwen4x4`, and `deep` was a mislabelled duplicate of it; those names persist in historical
+    #    `qwen4`, and `deep` was a mislabelled duplicate of it; those names persist in historical
     #    ledger rows and are a vocabulary change, not an invariant failure.
     known = {str(t.get("name")).lower() for t in (settings.get("tiers") or []) if t.get("name")}
     known |= set(ladder)
@@ -1629,6 +1649,48 @@ def _health(settings: Mapping[str, Any], budget: Mapping[str, Any],
             "plan = draws a subscription entitlement with no monetary value.",
         action={"kind": "goto", "payload": {"view": "config"}})
 
+    # 13b-2. No tier may point at a retired profile. Matched as WHOLE alias names: the legitimate
+    #        `qwen4-35b-a3b-np4-512k` contains "-np4", and a substring ban took out the tier we
+    #        actually run.
+    banned_hits = [
+        f"{t.get('name')}:{t.get('model')}"
+        for t in (settings.get("tiers") or [])
+        if str(t.get("model") or "").strip().lower() in BANNED_ALIASES_FOR_DASHBOARD
+    ]
+    add("no_banned_local_profiles", "No tier targets a retired Basalt profile",
+        not banned_hits,
+        ("targets: " + ", ".join(banned_hits)) if banned_hits
+        else "no np>=1 profiles referenced",
+        why=("np>=1 aliases are the retired multi-slot experiments. A tier pointing at one requests a "
+             "profile the rig does not run, so those dispatches fail instead of falling back."),
+        fix="Point the tier at the plain profile (qwen4-35b-a3b-np4-512k, swift15-nvfp4-lamina).",
+        action={"kind": "goto", "payload": {"view": "config"}})
+
+    # 13b-3. The two Basalt tiers must never be advertised as concurrently runnable. They are ONE
+    #        profile at a time: qwen4 OR swift. Reporting 4+1=5 invented capacity the hardware cannot
+    #        provide, and a batch mixing them deadlocks on the KV pool.
+    local_tiers = [t for t in (settings.get("tiers") or [])
+                   if "basalt" in str(t.get("provider") or "").lower()]
+    slot_list = [int(t.get("channels") or 0) for t in local_tiers]
+    # What must be TRUE is that the capacity view reports the CEILING, not the sum. Declaring two
+    # Basalt tiers is correct and expected (they are alternatives); the failure mode is a panel that
+    # adds them and advertises 4+1=5 concurrent slots, which the rig cannot deliver. So compare the
+    # view's own reported capacity against the two candidate answers.
+    capacity_sum = sum(slot_list)
+    capacity_ceiling = max(slot_list, default=0)
+    reported = _capacity_view(settings).get("local_slots")
+    exclusive_ok = (len(slot_list) <= 1
+                    or reported == capacity_ceiling
+                    or reported != capacity_sum)
+    add("local_tiers_are_exclusive", "Local tiers are alternatives, not additive",
+        exclusive_ok,
+        ("one profile resident at a time — ceilings " +
+         " / ".join(f"{t.get('name')}={int(t.get('channels') or 0)}" for t in local_tiers)
+         if len(slot_list) > 1 else "single local tier"),
+        why=("Both Basalt tiers load the same engine and only one model pack is resident at a time. "
+             "A dispatch to the non-resident model does not swap it — it fails with a KV-pool error."),
+        fix="Never schedule qwen4 and swift together. Flint may run in parallel with qwen4.")
+
     # 13c. A tier's declared model must be one the provider actually serves. This is the failure that
     #      killed three subagents in 1.4s: config said qwen4-...-np8-512k while Basalt offered
     #      ...-np4-512k, so every local dispatch 404'd before it could do any work.
@@ -1716,7 +1778,7 @@ def _role_matrix(ledger: Iterable[Mapping[str, Any]],
 
     The intent depends on whether Basalt is UP. Comparing every role against
     `offline_role_tiers` unconditionally marked `coder` as "not the configured tier" while Basalt was
-    serving it — the online intent is `role_default_tiers` (qwen4x4), not the offline fallback (flint).
+    serving it — the online intent is `role_default_tiers` (qwen4), not the offline fallback (flint).
     `basalt_online=None` means the caller does not know, so one intent is picked and stated.
     """
     online_intent = settings.get("role_default_tiers") or {}

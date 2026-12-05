@@ -61,7 +61,11 @@ class TelemetryConfig:
         # swiftx1 IS on the ladder so a task routed there can still escalate, but it is a SIBLING of
     # qwen4x4 (same box, bigger window) and `next_tier` steps over it: a failure climbs provider,
     # not window.
-    escalation_ladder: tuple[str, ...] = ("qwen4x4", "swiftx1", "flint", "beam", "deepseek")
+    # Failure climbs PROVIDER, not profile. qwen4 and swift are the same box and mutually exclusive
+    # (one profile resident at a time), so escalating a failed qwen4 task onto swift would spend the
+    # retry on the very hardware that just failed — and, because the rig is busy, the second call
+    # 500s on the KV pool. Swift is therefore reachable by CHOOSING it, never by escalating into it.
+    escalation_ladder: tuple[str, ...] = ("qwen4", "flint", "beam", "deepseek")
 
     # Cache-aware compaction timing guard (ContextEngine).
     context_engine_name: str = "orchestrate_cache_aware"

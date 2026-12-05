@@ -16,25 +16,27 @@ from typing import Any
 #    (not OpenRouter) and are text-only — see `VISION_CAPABLE_TIERS`.
 DEFAULT_TIERS: list[dict[str, Any]] = [
     {
-        "name": "qwen4x4",
+        "name": "qwen4",
         "description": (
-            "Local Basalt — Qwen4-35B-A3B: 4 parallel channels x 128k ctx, vision, free. Default "
-            "home for research, mapped edits, and ordinary coding."
+            "ULTRA-FAST WORKER. Local Basalt Qwen4-35B-A3B: 4 slots sharing a 512k pool, vision, "
+            "free. Bulk research, mapped edits, ordinary coding. Mutually exclusive with swift — "
+            "the rig holds one profile at a time."
         ),
         "provider": "custom:basalt",
-        "model": "qwen4-35b-a3b-np8-132k",
+        "model": "qwen4-35b-a3b-np4-512k",
         "base_url": "http://127.0.0.1:8081/v1",
         "api_key": "no-key-required",
-        "context_length": 131072,
+        "context_length": 524288,
         "health_url": "http://127.0.0.1:8081/v1/models",
         "supports_vision": True,
         "fallback_providers": [],
     },
     {
-        "name": "swiftx1",
+        "name": "swift",
         "description": (
-            "Local Basalt — Swift 1.5 NVFP4: 1 channel x 256k ctx, vision, free. For a single task "
-            "that genuinely needs more than 128k in one window."
+            "SMARTER WORKER. Local Basalt Swift-1.5 NVFP4: 1 slot x 256k, vision, free. Harder "
+            "coding where quality matters more than speed. Beam is its fallback. Mutually exclusive "
+            "with qwen4 — the rig holds one profile at a time."
         ),
         "provider": "custom:basalt",
         "model": "swift15-nvfp4-lamina",
@@ -121,18 +123,74 @@ PLAN_TIERS: frozenset[str] = frozenset(
 # to silently disable both the offline reroute and vision promotion.
 BASALT_PROVIDER = "custom:basalt"
 
-# Basalt tiers that are SIBLINGS: the same physical box, same model family, differing only in window
-# and channel count. Escalation never moves between them — a failure on one is a failure on the
-# hardware, so the retry climbs to a different provider instead of the other local model.
+# Basalt tiers that are SIBLINGS: the same physical box, differing only in the loaded model pack.
+# Escalation never moves between them — a failure on one is a failure on the hardware, so the retry
+# climbs to a different provider instead of the other local model.
+#
+# MORE IMPORTANTLY, THEY ARE MUTUALLY EXCLUSIVE AT RUNTIME. The rig holds exactly ONE profile at a
+# time: issuing a request for the non-resident model does not swap, it fails. Measured directly on
+# this host — with swift resident, a qwen4 request returned
+#   HTTP 500 "the KV pool has no room for this prompt (no running slot to preempt)"
+# after 21 seconds. So dispatch must never target both at once, and a retry must never bounce from
+# one to the other: that turns one slow failure into a second guaranteed failure on the other model.
 BASALT_SIBLING_TIERS: dict[str, frozenset[str]] = {
-    "qwen4x4": frozenset({"swiftx1"}),
-    "swiftx1": frozenset({"qwen4x4"}),
+    "qwen4": frozenset({"swift"}),
+    "swift": frozenset({"qwen4"}),
 }
+
+#: The exclusive local pair, in preference order. `EXCLUSIVE_LOCAL_TIERS[a]` are the tiers that must
+#: NOT be dispatched concurrently with `a`.
+EXCLUSIVE_LOCAL_TIERS: dict[str, frozenset[str]] = BASALT_SIBLING_TIERS
+
+#: Model aliases that must NOT be called. Matched as WHOLE alias names, never substrings: the
+#: legitimate `qwen4-35b-a3b-np4-512k` contains "-np4", so a substring ban disabled the tier we
+#: actually run. The retired experiment is the bare `swift15-iq3_xxs-np8-65k`, and the duplicate
+#: `qwen4-35b-a3b` (single-slot copy of the same pack, which also collides on its conversation
+#: folder). The user's rule is: one plain profile per family.
+BANNED_MODEL_ALIASES: frozenset[str] = frozenset({
+    "swift15-iq3_xxs-np8-65k",   # np8 multi-slot experiment
+    "qwen3.8-fn-nvfp4-dq6_k",    # unused pack
+})
+
+#: Previous tier names, mapped to their current identity. A config written before the rename still
+#: says `qwen4x4`/`swiftx1`; resolving through this keeps routing and escalation working instead of
+#: treating those as unknown tiers (which silently sends a local failure to the most expensive rung).
+LEGACY_TIER_ALIASES: dict[str, str] = {
+    "qwen4x4": "qwen4",
+    "swiftx1": "swift",
+}
+
+
+def exclusive_conflicts(tiers: "list[str] | set[str] | tuple[str, ...]") -> list[tuple[str, str]]:
+    """Pairs in *tiers* that cannot be resident at the same time.
+
+    The rig holds ONE Basalt model pack at a time. Asking for the other one does not swap it — it
+    fails. Measured on this host: with swift loaded, a qwen4 request returned
+       HTTP 500 "the KV pool has no room for this prompt (no running slot to preempt)"
+    after 21 seconds. So a batch containing both cannot run: the second family blocks, retries, and
+    burns wall-clock to produce nothing.
+
+    Returns the offending pairs so a caller can either drop one or run them sequentially.
+    """
+    seen = {canonical_tier(t) for t in tiers}
+    out: list[tuple[str, str]] = []
+    for tier in seen:
+        for peer in EXCLUSIVE_LOCAL_TIERS.get(tier, frozenset()):
+            if peer in seen and (peer, tier) not in out:
+                out.append((tier, peer))
+    return out
+
+
+def canonical_tier(name: str | None) -> str:
+    """Resolve a tier name to its current identity."""
+    key = str(name or "").strip()
+    return LEGACY_TIER_ALIASES.get(key, key)
+
 
 # Tiers that accept image inputs. Flint and Beam are text-only APIs: an image sent to either is
 # dropped. Membership here is a CLAIM only; `delegation._tier_supports_vision` re-checks the tier's
 # own `supports_vision` flag and, for Basalt, what the endpoint reports as actually resident.
-VISION_CAPABLE_TIERS: tuple[str, ...] = ("qwen4x4", "swiftx1", "deepseek")
+VISION_CAPABLE_TIERS: tuple[str, ...] = ("qwen4", "swift", "deepseek")
 
 # Vision-capable tier a text-only tier falls back to when a task carries images. DeepSeek is
 # preferred (1M ctx, so a Beam-sized task keeps its window). Basalt tiers may map to each other so a
@@ -142,19 +200,19 @@ VISION_FALLBACK_TIER: dict[str, str] = {
     # vision-capable paid tier — a reroute must never pick a costlier model on its own.
     "flint": "deepseek",
     "beam": "deepseek",
-    "qwen4x4": "swiftx1",
-    "swiftx1": "qwen4x4",
+    "qwen4": "swift",
+    "swift": "qwen4",
 }
 
 # Default tier for each team role when Basalt is ONLINE.
-# Ladder, cheapest/lowest-intelligence first: qwen4x4/swiftx1 (Qwen-class) -> flint (small, 262k)
+# Ladder, cheapest/lowest-intelligence first: qwen4 (Qwen-class) -> flint (small, 262k)
 # -> beam (larger, 1M) -> deepseek. Flint is the SAME intelligence class as Qwen4 and carries no
 # specialty of its own: it is where local work goes when Basalt is unavailable or full. `coder` is
 # therefore a LOCAL role like scout and worker — not a Flint role.
 ROLE_DEFAULT_TIERS: dict[str, str] = {
-    "scout": "qwen4x4",       # read-only codebase research & file:line mapping (flint when offline)
-    "worker": "qwen4x4",      # explicitly mapped, disjoint-file mechanical edits (flint when offline)
-    "coder": "qwen4x4",       # multi-turn coding, tests, lint/build fixes, simple bugs
+    "scout": "qwen4",         # read-only codebase research & file:line mapping (flint when offline)
+    "worker": "qwen4",        # explicitly mapped, disjoint-file mechanical edits (flint when offline)
+    "coder": "qwen4",         # multi-turn coding, tests, lint/build fixes, simple bugs (swift for harder)
     "thinker": "beam",        # long-context synthesis, multi-file refactors, reasoning small models cannot hold
     "specialist": "deepseek", # hardest thinking before Sol, vision, escalations (1M)
     "reviewer": "deepseek",   # independent adversarial review in fresh context (1M)
@@ -250,7 +308,7 @@ DEFAULT_CODE_TOOLS: list[str] = ["execute_code", "python_repl", "run_code", "cod
 
 @dataclass
 class OrchestrateSettings:
-    default_tier: str = "qwen4x4"
+    default_tier: str = "qwen4"
     max_parallel_subagents: int = 8
     qwen4_channels: int = 4
     qwen4_context: int = 131072

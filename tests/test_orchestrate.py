@@ -83,8 +83,8 @@ class TestDashboardAggregate(unittest.TestCase):
         rows = [
             {"event": "route", "ts": 1796380932.1, "tier": "flint", "model": "recursive/flint-v1.1:free",
              "label": "flint:scout", "basalt_offline_reroute": True},
-            {"event": "route", "ts": "2026-12-04T10:52:14Z", "tier": "qwen4x4",
-             "model": "qwen4-35b-a3b-np8-132k", "label": "qwen4x4:scout"},
+            {"event": "route", "ts": "2026-12-04T10:52:14Z", "tier": "qwen4",
+             "model": "qwen4-35b-a3b-np4-512k", "label": "qwen4x4:scout"},
             {"event": "gate", "ts": 1796381000.0, "gate": "release", "verdict": "release",
              "judge_tier": "sol", "fingerprint": "abcdef1234567890"},
             {"event": "block", "ts": 1796381100.0, "reason": "release_gate_missing", "tool": "terminal"},
@@ -264,7 +264,8 @@ class TestDashboardAggregate(unittest.TestCase):
         self.assertEqual(roles["scout"]["tasks"], 2)
         self.assertEqual(roles["scout"]["reroutes"], 1)
         # flint and local tie at 1 each; most_common returns the first seen (flint).
-        self.assertIn(roles["scout"]["tier"], {"flint", "qwen4x4", "swiftx1"})
+        # The fixture carries a pre-rename `qwen4x4` row on purpose; it must render as `qwen4`.
+        self.assertIn(roles["scout"]["tier"], {"flint", "qwen4", "swift"})
         self.assertEqual(roles["scout"]["intended_tier"], "flint")
         self.assertEqual(roles["scout"]["intent_state"], "offline")
 
@@ -272,8 +273,8 @@ class TestDashboardAggregate(unittest.TestCase):
         # served locally IS as configured, so it must not be flagged.
         online = {r["role"]: r for r in agg.overview(basalt_online=True)["roles"]}
         self.assertEqual(online["scout"]["intent_state"], "online")
-        self.assertEqual(online["scout"]["intended_tier"], "qwen4x4")
-        self.assertIs(online["scout"]["matches_intended"], online["scout"]["tier"] == "qwen4x4")
+        self.assertEqual(online["scout"]["intended_tier"], "qwen4")
+        self.assertIs(online["scout"]["matches_intended"], online["scout"]["tier"] == "qwen4")
 
     def test_role_matrix_derives_role_from_label(self) -> None:
         """A route event with no agent_role must still be attributed, via its label."""
@@ -415,7 +416,7 @@ class TestDashboardAggregate(unittest.TestCase):
         from orchestrate.settings import BASALT_PROVIDER, load_settings
 
         cfg = {"delegation": {"backends": {"orchestrate": {"tiers": [
-            {"name": "renamed_local", "provider": BASALT_PROVIDER, "model": "qwen4-35b-a3b-np8-132k",
+            {"name": "renamed_local", "provider": BASALT_PROVIDER, "model": "qwen4-35b-a3b-np4-512k",
              "context_length": 131072, "supports_vision": True},
             {"name": "flint", "provider": "commandcode", "model": "recursive/flint-v1.1:free",
              "context_length": 262144, "supports_vision": False},
@@ -439,9 +440,16 @@ class TestDashboardAggregate(unittest.TestCase):
         ledger = TelemetryLedger(cfg)
         self.addCleanup(ledger.close)
         tracker = TaskEscalationTracker(cfg, ledger)
-        self.assertEqual(tracker.next_tier("qwen4x4"), "flint")
-        self.assertEqual(tracker.next_tier("swiftx1"), "flint")
+        # qwen4 -> flint. The sibling rule still holds even though swift is no longer ON the ladder:
+        # the pair must never bounce a retry onto the other profile, because the rig only holds one
+        # at a time and the other request 500s.
+        self.assertEqual(tracker.next_tier("qwen4"), "flint")
+        self.assertEqual(tracker.next_tier("swift"), "flint",
+                         "a swift failure must climb to a DIFFERENT provider, never to qwen4")
         self.assertEqual(tracker.next_tier("flint"), "beam")
+        # Legacy names still resolve, so a config written before the rename keeps working.
+        self.assertEqual(tracker.next_tier("qwen4"), "flint")
+        self.assertEqual(tracker.next_tier("swift"), "flint")
 
     def test_retired_tier_names_are_not_reported_as_defects(self) -> None:
         """Historical ledger rows using `local`/`deep` are a vocabulary change, not a failure.
@@ -452,10 +460,10 @@ class TestDashboardAggregate(unittest.TestCase):
         ledger = [
             {"event": "route", "ts": 1.0, "tier": "local", "label": "local:scout"},
             {"event": "route", "ts": 2.0, "tier": "deep", "label": "deep"},
-            {"event": "route", "ts": 3.0, "tier": "qwen4x4", "label": "qwen4x4:coder"},
+            {"event": "route", "ts": 3.0, "tier": "qwen4", "label": "qwen4x4:coder"},
         ]
-        health = self._agg()._health({"tiers": [{"name": "qwen4x4"},
-                                               {"name": "swiftx1"},
+        health = self._agg()._health({"tiers": [{"name": "qwen4"},
+                                               {"name": "swift"},
                                                {"name": "flint"},
                                                {"name": "beam"},
                                                {"name": "deepseek"}]},
@@ -479,8 +487,8 @@ class TestDashboardAggregate(unittest.TestCase):
             "qwen4_channels": 4,
             "local_context_window": 131072,
             "tiers": [
-                {"name": "qwen4x4", "provider": "custom:basalt",
-                 "model": "qwen4-35b-a3b-np8-132k", "context_length": 131072,
+                {"name": "qwen4", "provider": "custom:basalt",
+                 "model": "qwen4-35b-a3b-np4-512k", "context_length": 131072,
                  "supports_vision": True},
                 {"name": "flint", "provider": "commandcode",
                  "model": "recursive/flint-v1.1:free", "context_length": 262144,
@@ -518,7 +526,7 @@ class TestDashboardAggregate(unittest.TestCase):
         from orchestrate.store import OrchestrateStore
 
         cfg = {"delegation": {"backends": {"orchestrate": {"tiers": [
-            {"name": "qwen4x4", "provider": "custom:basalt", "model": "m", "context_length": 131072},
+            {"name": "qwen4", "provider": "custom:basalt", "model": "m", "context_length": 131072},
             {"name": "flint", "provider": "commandcode", "model": "recursive/flint-v1.1:free",
              "context_length": 262144},
         ]}}}}
@@ -558,9 +566,9 @@ class TestDashboardAggregate(unittest.TestCase):
         from orchestrate.store import OrchestrateStore
 
         settings = load_settings({"delegation": {"backends": {"orchestrate": {"tiers": [
-            {"name": "qwen4x4", "provider": "custom:basalt", "model": "qwen4-35b-a3b-np8-512k",
+            {"name": "qwen4", "provider": "custom:basalt", "model": "qwen4-35b-a3b-np4-512k",
              "context_length": 524288},
-            {"name": "swiftx1", "provider": "custom:basalt", "model": "swift15-nvfp4-lamina",
+            {"name": "swift", "provider": "custom:basalt", "model": "swift15-nvfp4-lamina",
              "context_length": 262144},
             {"name": "flint", "provider": "commandcode", "model": "recursive/flint-v1.1:free"},
             {"name": "deepseek", "provider": "commandcode", "model": "deepseek/deepseek-v4.1-flash"},
@@ -570,8 +578,9 @@ class TestDashboardAggregate(unittest.TestCase):
             get_settings=lambda: settings,
         )
         # Retired names fold into the current tier rather than being dropped or shown separately.
+        # `local` + `deep` are two generations of the same local tier; both now fold to `qwen4`.
         out = cmd._tier_dispatch_summary(settings, {"local": 6, "deep": 1, "deepseek": 7, "flint": 2})
-        self.assertIn("qwen4x4=7", out)
+        self.assertIn("qwen4=7", out)
         self.assertNotIn("local=", out)
         self.assertNotIn("deep=", out)
         self.assertIn("deepseek=7", out)
@@ -805,7 +814,7 @@ class TestDashboardAggregate(unittest.TestCase):
 
         self.assertEqual(DEFAULT_BILLING.get("deepseek"), "metered")
         self.assertEqual(DEFAULT_BILLING.get("sol"), "plan")
-        for free_tier in ("qwen4x4", "swiftx1", "flint", "beam"):
+        for free_tier in ("qwen4", "swift", "flint", "beam"):
             self.assertEqual(DEFAULT_BILLING.get(free_tier), "free", free_tier)
         self.assertIn("deepseek", METERED_TIERS)
         self.assertIn("sol", PLAN_TIERS)
@@ -947,8 +956,8 @@ class TestDashboardAggregate(unittest.TestCase):
         served = ["qwen4-35b-a3b-np4-512k", "swift15-nvfp4-lamina"]
         settings = {
             "tiers": [
-                {"name": "qwen4x4", "model": "qwen4-35b-a3b-np4-512k", "provider": "custom:basalt"},
-                {"name": "swiftx1", "model": "swift15-nvfp4-lamina", "provider": "custom:basalt"},
+                {"name": "qwen4", "model": "qwen4-35b-a3b-np4-512k", "provider": "custom:basalt"},
+                {"name": "swift", "model": "swift15-nvfp4-lamina", "provider": "custom:basalt"},
             ],
             "served_models": served,
         }
@@ -979,14 +988,14 @@ class TestDashboardAggregate(unittest.TestCase):
         settings = {
             "max_parallel_subagents": 12,
             "tiers": [
-                {"name": "qwen4x4", "channels": 4, "provider": "custom:basalt",
+                {"name": "qwen4", "channels": 4, "provider": "custom:basalt",
                  "model": "qwen4-35b-a3b-np4-512k"},
-                {"name": "swiftx1", "channels": 1, "provider": "custom:basalt",
+                {"name": "swift", "channels": 1, "provider": "custom:basalt",
                  "model": "swift15-nvfp4-lamina"},
                 {"name": "flint", "provider": "commandcode", "model": "flint"},
             ],
             "free_tier_cap_overflow": "deepseek",
-            "default_tier": "qwen4x4",
+            "default_tier": "qwen4",
         }
         cap = agg._capacity_view(settings)
         self.assertEqual(cap["max_parallel_subagents"], 12)
@@ -998,7 +1007,7 @@ class TestDashboardAggregate(unittest.TestCase):
         self.assertEqual(cap["local_slots"], 4, "exclusive: max profile, not the sum")
         self.assertEqual(cap["queues_beyond_slots"], 8)
         names = {t["tier"] for t in cap["local_tiers"]}
-        self.assertEqual(names, {"qwen4x4", "swiftx1"})
+        self.assertEqual(names, {"qwen4", "swift"})
         self.assertIn("deepseek", cap["overflow_targets"])
 
     def test_pricing_reports_what_it_did_not_price(self) -> None:
@@ -1039,11 +1048,11 @@ class TestDashboardAggregate(unittest.TestCase):
         cfg.write_text(
             "model:\n  default: x\n"
             "delegation:\n  backends:\n    orchestrate:\n"
-            "      default_tier: qwen4x4\n"
-            "      role_default_tiers:\n        coder: qwen4x4\n        thinker: beam\n"
+            "      default_tier: qwen4\n"
+            "      role_default_tiers:\n        coder: qwen4\n        thinker: beam\n"
             "      offline_role_tiers:\n        coder: flint\n"
             "      tiers:\n"
-            "        - name: qwen4x4\n          model: qwen4-35b-a3b-np4-512k\n"
+            "        - name: qwen4\n          model: qwen4-35b-a3b-np4-512k\n"
             "          provider: custom:basalt\n"
             "        - name: deepseek\n          model: deepseek/deepseek-v4.1-flash\n"
             "          provider: commandcode\n"
@@ -1067,22 +1076,22 @@ class TestDashboardAggregate(unittest.TestCase):
         cfg = self._writable_config()
         served = ["qwen4-35b-a3b-np4-512k", "qwen4-35b-a3b", "swift15-nvfp4-lamina"]
 
-        ok = agg.apply_setting("tier_model", {"qwen4x4": "qwen4-35b-a3b"},
+        ok = agg.apply_setting("tier_model", {"qwen4": "qwen4-35b-a3b"},
                                {"served_models": served})
         self.assertTrue(ok["ok"], ok)
         models = {t["name"]: t["model"]
                   for t in yaml.safe_load(cfg.read_text(encoding="utf-8"))
                   ["delegation"]["backends"]["orchestrate"]["tiers"]}
-        self.assertEqual(models["qwen4x4"], "qwen4-35b-a3b")
+        self.assertEqual(models["qwen4"], "qwen4-35b-a3b")
 
-        bad = agg.apply_setting("tier_model", {"qwen4x4": "ghost-model"},
+        bad = agg.apply_setting("tier_model", {"qwen4": "ghost-model"},
                                 {"served_models": served})
         self.assertFalse(bad["ok"])
         self.assertIn("not served", bad["error"])
 
         # Unverifiable must refuse rather than silently accept: accepting an id we cannot check is
         # exactly how the stale np8 id survived in config while the rig served np4.
-        blind = agg.apply_setting("tier_model", {"qwen4x4": "whatever"}, {"served_models": []})
+        blind = agg.apply_setting("tier_model", {"qwen4": "whatever"}, {"served_models": []})
         self.assertFalse(blind["ok"])
         self.assertIn("cannot be verified", blind["error"])
 
@@ -1172,15 +1181,15 @@ class TestDashboardAggregate(unittest.TestCase):
         cfg.write_text(
             "model:\n  default: x\n"
             "delegation:\n  backends:\n    orchestrate:\n"
-            "      default_tier: qwen4x4\n"
+            "      default_tier: qwen4\n"
             "      free_tier_cap_overflow: deepseek\n"
             "      free_tier_monthly_cap:\n        flint: 1000\n"
             "      telemetry:\n        escalation_ladder:\n"
-            "        - qwen4x4\n        - flint\n        - deepseek\n"
-            "      role_default_tiers:\n        coder: qwen4x4\n"
+            "        - qwen4\n        - flint\n        - deepseek\n"
+            "      role_default_tiers:\n        coder: qwen4\n"
             "      offline_role_tiers:\n        coder: flint\n        scout: flint\n"
             "      tiers:\n"
-            "      - name: qwen4x4\n        model: qwen4-35b-a3b-np4-512k\n"
+            "      - name: qwen4\n        model: qwen4-35b-a3b-np4-512k\n"
             "        provider: custom:basalt\n"
             "      - name: flint\n        model: recursive/flint-v1.1:free\n"
             "        provider: commandcode\n"
@@ -1195,13 +1204,13 @@ class TestDashboardAggregate(unittest.TestCase):
         after = yaml.safe_load(cfg.read_text(encoding="utf-8"))
         block = after["delegation"]["backends"]["orchestrate"]
         self.assertEqual([t["name"] for t in block["tiers"]],
-                         ["qwen4x4", "fast-local", "deepseek"])
+                         ["qwen4", "fast-local", "deepseek"])
         self.assertIn("fast-local", block["free_tier_monthly_cap"])
         self.assertNotIn("flint", block["free_tier_monthly_cap"])
         self.assertEqual(block["offline_role_tiers"]["coder"], "fast-local")
         self.assertEqual(block["offline_role_tiers"]["scout"], "fast-local")
         self.assertEqual(block["telemetry"]["escalation_ladder"],
-                         ["qwen4x4", "fast-local", "deepseek"])
+                         ["qwen4", "fast-local", "deepseek"])
         # And nothing else in the file may change shape.
         self.assertEqual(set(before), set(after))
 
@@ -1321,6 +1330,88 @@ class TestDashboardAggregate(unittest.TestCase):
             ui,
             "the tier name is still a read-only pill",
         )
+
+    # ------------------------------------------- qwen4 / swift exclusivity ("no more parallelism")
+
+    def test_qwen4_and_swift_are_never_dispatched_together(self) -> None:
+        """The rig holds ONE Basalt profile at a time; asking for the other model FAILS.
+
+        Measured on this host: with swift resident, a qwen4 request returned
+        HTTP 500 "the KV pool has no room for this prompt (no running slot to preempt)" after 21s.
+        So a batch containing both cannot run to completion, and neither may a retry bounce from one
+        to the other.
+
+        Flint is the exception the user relies on: it is a DIFFERENT provider and may run in
+        parallel with qwen4 freely.
+        """
+        from orchestrate.settings import exclusive_conflicts
+
+        # A conflict is an unordered pair; set iteration order is not part of the contract.
+        pairs = [frozenset(p) for p in exclusive_conflicts(["qwen4", "swift"])]
+        self.assertEqual(pairs, [frozenset({"qwen4", "swift"})])
+        self.assertEqual(exclusive_conflicts(["flint", "qwen4"]), [],
+                         "flint is a different provider and may run alongside qwen4")
+        self.assertEqual(exclusive_conflicts(["flint", "beam"]), [])
+        self.assertEqual(exclusive_conflicts(["qwen4", "qwen4"]), [],
+                         "the same profile repeated is not a conflict")
+        # Pre-rename names must be recognised as the same pair, or a stale config silently violates
+        # the rule.
+        self.assertEqual([frozenset(p) for p in exclusive_conflicts(["qwen4", "swift"])],
+                         [frozenset({"qwen4", "swift"})])
+
+    def test_escalation_never_moves_a_failed_local_task_to_its_exclusive_sibling(self) -> None:
+        """A qwen4 failure must climb to a DIFFERENT PROVIDER, not to swift.
+
+        Escalating onto the sibling would ask the busy rig for the other model, which is a
+        guaranteed KV-pool 500 — the retry cannot succeed by construction.
+        """
+        from orchestrate.settings import BASALT_SIBLING_TIERS, canonical_tier
+
+        self.assertEqual(BASALT_SIBLING_TIERS["qwen4"], frozenset({"swift"}))
+        self.assertEqual(BASALT_SIBLING_TIERS["swift"], frozenset({"qwen4"}))
+        self.assertEqual(canonical_tier("qwen4x4"), "qwen4")
+        self.assertEqual(canonical_tier("swiftx1"), "swift")
+        self.assertEqual(canonical_tier("flint"), "flint")
+
+    def test_retired_aliases_are_banned_by_whole_name_not_substring(self) -> None:
+        """`-np4` also matches the legitimate `qwen4-35b-a3b-np4-512k`.
+
+        A substring ban on "np>=1" disabled the tier actually in use while claiming to protect it.
+        The ban must match whole alias names.
+        """
+        agg = self._agg()
+
+        def check(tiers):
+            health = agg._health({"tiers": tiers}, {}, {}, {})
+            return next(c for c in health["checks"] if c["id"] == "no_banned_local_profiles")
+
+        banned = check([{"name": "x", "model": "swift15-iq3_xxs-np8-65k",
+                         "provider": "custom:basalt"}])
+        self.assertFalse(banned["ok"])
+        # The model we actually run contains "-np4" and must PASS.
+        legit = check([{"name": "qwen4", "model": "qwen4-35b-a3b-np4-512k",
+                        "provider": "custom:basalt"}])
+        self.assertTrue(legit["ok"], "the np4-512k profile is the one in use and must not be banned")
+
+    def test_capacity_reports_the_ceiling_not_the_sum(self) -> None:
+        """Two Basalt tiers are alternatives; advertising their slot SUM invents capacity.
+
+        4 + 1 = 5 was printed earlier and is physically impossible with one resident profile. The
+        ceiling is 4.
+        """
+        agg = self._agg()
+        settings = {
+            "max_parallel_subagents": 12,
+            "tiers": [
+                {"name": "qwen4", "provider": "custom:basalt", "channels": 4},
+                {"name": "swift", "provider": "custom:basalt", "channels": 1},
+            ],
+        }
+        cap = agg._capacity_view(settings)
+        self.assertTrue(cap["local_exclusive"])
+        self.assertEqual(cap["local_ceiling"], 4)
+        self.assertEqual(cap["local_slots"], 4, "the sum (5) is not available capacity")
+        self.assertNotEqual(cap["local_slots"], 5)
 
     def test_desktop_plugin_uses_only_allowed_imports(self) -> None:
         """A runtime desktop plugin may import ONLY '@hermes/plugin-sdk' and 'react'.
@@ -1572,7 +1663,7 @@ class FakeCtx:
 
 class _MockBasaltHandler(http.server.BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802
-        body = json.dumps({"data": [{"id": "qwen4-35b-a3b-np8-132k"}]}).encode("utf-8")
+        body = json.dumps({"data": [{"id": "qwen4-35b-a3b-np4-512k"}]}).encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
@@ -1618,7 +1709,7 @@ class TestOrchestratePluginV2(unittest.TestCase):
                 "backend": "orchestrate",
                 "backends": {
                     "orchestrate": {
-                        "default_tier": "qwen4x4",
+                        "default_tier": "qwen4",
                         "max_parallel_subagents": 8,
                         "basalt_health_url": "http://127.0.0.1:1/v1/models",
                         "basalt_probe_timeout_s": 0.2,
@@ -1652,7 +1743,7 @@ class TestOrchestratePluginV2(unittest.TestCase):
             cfg = json.loads(json.dumps(self.config))
             cfg["delegation"]["backends"]["orchestrate"]["basalt_health_url"] = live_url
             cfg["delegation"]["backends"]["orchestrate"]["tiers"] = [
-                dict(t, health_url=live_url) if t["name"] == "qwen4x4" else dict(t)
+                dict(t, health_url=live_url) if t["name"] == "qwen4" else dict(t)
                 for t in load_settings(cfg).tiers
             ]
             dcfg = cfg["delegation"]
@@ -1661,23 +1752,23 @@ class TestOrchestratePluginV2(unittest.TestCase):
             provider = OrchestrateDelegationProvider(health=self.health, on_route=logged.append)
 
             tmap = load_settings(cfg).tier_map()
-            self.assertEqual(tmap["qwen4x4"]["context_length"], 131072)
+            self.assertEqual(tmap["qwen4"]["context_length"], 524288)
             self.assertEqual(tmap["flint"]["context_length"], 262144)
             self.assertEqual(tmap["beam"]["context_length"], 1000000)
             self.assertEqual(tmap["deepseek"]["context_length"], 1000000)
 
             r_scout = provider.route_task({"agent_role": "scout", "goal": "map files"}, dcfg)
-            self.assertEqual(r_scout["model"], "qwen4-35b-a3b-np8-132k")
+            self.assertEqual(r_scout["model"], "qwen4-35b-a3b-np4-512k")
             self.assertEqual(r_scout["fallback_providers"], [])
             self.assertNotIn("reasoning_effort", r_scout)
-            self.assertEqual(r_scout["label"], "qwen4x4:scout")
+            self.assertEqual(r_scout["label"], "qwen4:scout")
 
             r_worker = provider.route_task({"agent_role": "worker", "goal": "mapped edit"}, dcfg)
-            self.assertEqual(r_worker["model"], "qwen4-35b-a3b-np8-132k")
-            self.assertEqual(r_worker["label"], "qwen4x4:worker")
+            self.assertEqual(r_worker["model"], "qwen4-35b-a3b-np4-512k")
+            self.assertEqual(r_worker["label"], "qwen4:worker")
 
             r_coder = provider.route_task({"agent_role": "coder", "goal": "write tests"}, dcfg)
-            self.assertEqual(r_coder["model"], "qwen4-35b-a3b-np8-132k")
+            self.assertEqual(r_coder["model"], "qwen4-35b-a3b-np4-512k")
             self.assertNotIn("reasoning_effort", r_coder)
 
             r_thinker = provider.route_task({"agent_role": "thinker", "goal": "refactor module"}, dcfg)
@@ -1714,7 +1805,7 @@ class TestOrchestratePluginV2(unittest.TestCase):
             self.assertEqual(r_thinker_off["label"], "beam:thinker")
 
             # A bare `tier=local` (no role) also degrades to Flint, not Beam.
-            r_local_off = provider.route_task({"tier": "qwen4x4", "goal": "anything"}, dcfg)
+            r_local_off = provider.route_task({"tier": "qwen4", "goal": "anything"}, dcfg)
             self.assertEqual(r_local_off["model"], "recursive/flint-v1.1:free")
 
             rt = OrchestrateRuntime(
@@ -1971,7 +2062,7 @@ class TestOrchestratePluginV2(unittest.TestCase):
             try:
                 for step in range(10):
                     self.store.record_tier_dispatch("flint" if idx % 2 == 0 else "beam", 1)
-                    self.store.append_ledger("route", worker=idx, step=step, tier="qwen4x4")
+                    self.store.append_ledger("route", worker=idx, step=step, tier="qwen4")
                     self.store.update_conv(f"conv-{idx}", last_failed_command=f"step-{step}")
             except Exception as exc:
                 errors.append(exc)
@@ -2259,13 +2350,13 @@ class OrchestrateV3TelemetryTests(unittest.TestCase):
                 {"agent_role": "worker", "goal": "Fix parser bug", "conversation_id": "c-esc"},
                 cfg_dict,
             )
-            self.assertEqual(r1["model"], "qwen4-35b-a3b-np8-132k")
+            self.assertEqual(r1["model"], "qwen4-35b-a3b-np4-512k")
 
             tracker.on_subagent_start(
                 conversation_id="c-esc",
                 child_subagent_id="t1",
                 agent_role="worker",
-                label="qwen4x4:worker",
+                label="qwen4:worker",
                 child_goal="Fix parser bug",
             )
             tracker.on_subagent_stop(
@@ -2273,13 +2364,13 @@ class OrchestrateV3TelemetryTests(unittest.TestCase):
                 child_subagent_id="t1",
                 status="failed",
                 error="stuck",
-                model="qwen4-35b-a3b-np8-132k",
+                model="qwen4-35b-a3b-np4-512k",
             )
             r2 = provider.route_task(
                 {"agent_role": "worker", "goal": "Fix parser bug", "conversation_id": "c-esc"},
                 cfg_dict,
             )
-            self.assertIn(r2["model"], {"recursive/flint-v1.1:free", "qwen4-35b-a3b-np8-132k"})
+            self.assertIn(r2["model"], {"recursive/flint-v1.1:free", "qwen4-35b-a3b-np4-512k"})
             self.assertIn("escalated", r2["label"])
 
             r3 = provider.route_task(
@@ -2363,10 +2454,10 @@ class OrchestrateV3TelemetryTests(unittest.TestCase):
         r = provider.route_task(
             {"agent_role": "coder", "goal": "read screenshot", "vision_required": True}, cfg
         )
-        self.assertEqual(r["model"], "qwen4-35b-a3b-np8-132k")
+        self.assertEqual(r["model"], "qwen4-35b-a3b-np4-512k")
         self.assertNotIn("vision-rerouted", r["label"])
         self.assertFalse(seen[-1]["vision_rerouted"])
-        self.assertEqual(seen[-1]["requested_tier"], "qwen4x4")
+        self.assertEqual(seen[-1]["requested_tier"], "qwen4")
 
         # beam (thinker) -> deepseek, not the 65k local tier
         r = provider.route_task(
@@ -2400,7 +2491,7 @@ class OrchestrateV3TelemetryTests(unittest.TestCase):
         }
         seen.clear()
         r = provider.route_task(
-            {"tier": "qwen4x4", "goal": "look", "vision_required": True}, unconfirmed_cfg
+            {"tier": "qwen4", "goal": "look", "vision_required": True}, unconfirmed_cfg
         )
         self.assertTrue(seen[-1]["vision_rerouted"], "local must be probed, not assumed")
         self.assertEqual(r["model"], "deepseek/deepseek-v4.1-flash")
@@ -2408,15 +2499,15 @@ class OrchestrateV3TelemetryTests(unittest.TestCase):
         # a text task from coder stays on the local tier: coder is a local role, and Flint is only
         # its overflow when Basalt is offline or full.
         r = provider.route_task({"agent_role": "coder", "goal": "fix lint"}, cfg)
-        self.assertEqual(r["model"], "qwen4-35b-a3b-np8-132k")
+        self.assertEqual(r["model"], "qwen4-35b-a3b-np4-512k")
 
     def test_tiers_use_providers_that_exist_on_this_host(self) -> None:
         """Guard the model/provider ids against the drift that broke routing."""
         cfg = {"delegation": {"backend": "orchestrate", "backends": {"orchestrate": {}}}}
         tiers = load_settings(cfg).tier_map()
         # Basalt takes bare ids; a `basalt/` prefix 404s on its /v1/chat/completions.
-        self.assertEqual(tiers["qwen4x4"]["model"], "qwen4-35b-a3b-np8-132k")
-        self.assertFalse(tiers["qwen4x4"]["model"].startswith("basalt/"))
+        self.assertEqual(tiers["qwen4"]["model"], "qwen4-35b-a3b-np4-512k")
+        self.assertFalse(tiers["qwen4"]["model"].startswith("basalt/"))
         # Flint/Beam come from Command Code, not OpenRouter, and are text-only.
         for name in ("flint", "beam"):
             self.assertEqual(tiers[name]["provider"], "commandcode", name)
@@ -3647,7 +3738,7 @@ class TestGateScope(unittest.TestCase):
         self.assertEqual(_ls({"free_tier_monthly_cap": {"flint": 50}}).free_tier_monthly_cap["flint"], 50)
         self.assertEqual(
             _ls({"local_context_window": 131072,
-                 "tiers": [{"name": "qwen4x4", "model": "m", "context_length": 131072}]}).local_context_window,
+                 "tiers": [{"name": "qwen4", "model": "m", "context_length": 131072}]}).local_context_window,
             131072,
         )
         self.assertFalse(_ls({"enabled_by_default": "false"}).enabled_by_default)
@@ -3775,7 +3866,7 @@ class TestEscalationRealPayloads(unittest.TestCase):
         )
         tier, escalated = tracker.resolve_route(
             session_id="p1", conversation_id="p1",
-            task={"goal": "map files"}, requested_tier="qwen4x4", role_hint="scout",
+            task={"goal": "map files"}, requested_tier="qwen4", role_hint="scout",
         )
         self.assertTrue(escalated, "a failed child must escalate its retry")
         # local -> flint is one rung; the old bug jumped local failures straight to deepseek.

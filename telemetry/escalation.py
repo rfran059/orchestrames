@@ -8,7 +8,7 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
-from ..settings import BASALT_SIBLING_TIERS, ROLE_DEFAULT_TIERS
+from ..settings import BASALT_SIBLING_TIERS, ROLE_DEFAULT_TIERS, canonical_tier
 from .config import TelemetryConfig
 from .ledger import TelemetryLedger
 
@@ -178,10 +178,26 @@ class TaskEscalationTracker:
         """
         ladder = self._config.escalation_ladder
         tier = str(current_tier or "").strip().lower()
+        # Resolve a PRE-RENAME name first. A config or ledger written before the qwen4x4->qwen4
+        # rename still says the old word; without this it is an unknown tier and escalation refuses
+        # to move at all (returns None), so a failing local task is never retried anywhere.
+        tier = canonical_tier(tier)
         if tier not in ladder:
             role_tier = ROLE_DEFAULT_TIERS.get(tier)
             if role_tier:
-                tier = role_tier
+                tier = canonical_tier(role_tier)
+        if tier not in ladder:
+            # A sibling that is deliberately OFF the ladder. `swift` is not a rung — it is an
+            # alternative worker class, chosen rather than escalated into — but a FAILED swift task
+            # still has to go somewhere, and where it must NOT go is `qwen4` (same box, mutually
+            # exclusive, so the retry would 500 on the KV pool). Climb from the point its sibling
+            # sits on the ladder instead: swift -> flint -> beam -> deepseek.
+            for peer, sibs in BASALT_SIBLING_TIERS.items():
+                if tier not in sibs:
+                    continue
+                if peer in ladder:
+                    tier = peer
+                    break
         try:
             idx = ladder.index(tier)
         except ValueError:
