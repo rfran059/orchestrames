@@ -182,7 +182,10 @@ SOL_TIER = {
     "provider": "openai-codex",
     "context_length": 1050000,
     "supports_vision": False,
-    "paid": True,
+    # Codex Plus plan: consumes plan allowance (weekly + 5-hour caps), no monetary value.
+    "billing": "plan",
+    "allowance_unit": "plan",
+    "paid": True,  # retained for display back-compat; `billing` is authoritative
     "single_shot": True,
     "description": (
         "GPT 6.2 Sol via Codex OAuth (1.05M ctx). Single-shot judge only — sol_plan and sol_check. "
@@ -284,7 +287,16 @@ def read_settings() -> dict[str, Any]:
             "supports_vision": bool(t.get("supports_vision", False)),
             # Billed per request. Surfaced so the Config table can mark paid tiers and the split can
             # be computed from the tiers themselves rather than a hardcoded list.
-            "paid": bool(t.get("paid", False)),
+            # Authoritative: "free" | "metered" | "plan". `paid` is kept as the coarse boolean the
+            # existing UI already reads.
+            "billing": str(t.get("billing") or ("metered" if t.get("paid") else "free")),
+            "paid": str(t.get("billing") or "") != "free" or bool(t.get("paid", False)),
+            # Paid allowances are configured quotas, not derived: Command Code meters money,
+            # Codex Plus meters plan units, and neither resets monthly-only.
+            "allowance_unit": t.get("allowance_unit"),
+            "monthly_allowance": t.get("monthly_allowance"),
+            "weekly_allowance": t.get("weekly_allowance"),
+            "window_5h_allowance": t.get("window_5h_allowance"),
             "description": str(t.get("description") or ""),
         })
 
@@ -986,10 +998,33 @@ def _budget_view(budget: Mapping[str, Any], settings: Mapping[str, Any],
     today = time.strftime("%Y-%m-%d", time.gmtime())
     week = time.strftime("%Y-W%W", time.gmtime())
     overflow_events = sum(1 for ev in ledger if ev.get("cap_overflow"))
+    # Paid allowances. These are configured quotas, not inferred: Command Code meters in MONEY and
+    # Codex Plus meters in plan allowance, and neither resets monthly-only. Declared so the panel
+    # can show headroom instead of implying paid usage is unbounded.
+    paid_allowances = []
+    for tier_cfg in (settings.get("tiers") or []):
+        cls = str(tier_cfg.get("billing") or "")
+        if cls not in ("metered", "plan"):
+            continue
+        used = int(lifetime_map.get(str(tier_cfg.get("name")), 0) or 0)
+        paid_allowances.append({
+            "tier": str(tier_cfg.get("name")),
+            "billing": cls,
+            "unit": str(tier_cfg.get("allowance_unit") or ("usd" if cls == "metered" else "plan")),
+            "monthly_cap": tier_cfg.get("monthly_allowance"),
+            "weekly_cap": tier_cfg.get("weekly_allowance"),
+            "window_5h_cap": tier_cfg.get("window_5h_allowance"),
+            "used_dispatches": used,
+            "note": ("billed against a monthly API allowance with weekly and 5-hour windows"
+                     if cls == "metered"
+                     else "consumes plan allowance (weekly and 5-hour caps); no monetary value"),
+        })
+
     return {
         "month": month,
         "resets": _next_month_start(month),
         "tiers": tiers,
+        "paid_allowances": paid_allowances,
         "overflow_tier": settings.get("free_tier_cap_overflow"),
         "overflow_events": overflow_events,
         "sol_today": int(daily.get(today, 0) or 0),
@@ -1248,6 +1283,23 @@ def _health(settings: Mapping[str, Any], budget: Mapping[str, Any],
         fix=("The reservation path was not reached for those dispatches (pre-cap or a failed "
              "reserve). The cap now counts total dispatches, so new traffic self-corrects."))
 
+    # 13b. Billing classes must be explicit and known. A tier silently defaulting to "free" when it
+    #      actually bills is the failure that made paid usage look free in every report.
+    known_classes = {"free", "metered", "plan"}
+    bad_billing = [
+        f"{t.get('name')}:{t.get('billing') or 'unset'}"
+        for t in (settings.get("tiers") or [])
+        if str(t.get("billing") or "free") not in known_classes
+    ]
+    add("billing_classes_valid", "Every tier declares a known billing class",
+        not bad_billing,
+        ("unknown: " + ", ".join(bad_billing)) if bad_billing else "all declared",
+        why=("An unknown or missing billing class is treated as free, so metered or plan usage is "
+             "reported as costing nothing — the exact error that made paid work look free."),
+        fix="Set `billing` to free, metered or plan. free = no allowance; metered = billed in money; "
+            "plan = draws a subscription entitlement with no monetary value.",
+        action={"kind": "goto", "payload": {"view": "config"}})
+
     # 14a. Every tier named in the escalation ladder must still exist. The ladder is walked when a
     #      task fails, so a retired name there means the retry targets a tier that cannot route.
     ladder_names = [str(t).lower() for t in (settings.get("escalation_ladder") or [])]
@@ -1475,15 +1527,23 @@ def overview(basalt_online: bool | None = None) -> dict[str, Any]:
     for r in routes:
         tier_totals[r["tier"]] += r["dispatches"]
 
-    # Split by the tier's own `paid` flag where known. Single-shot rows (Sol's gate calls) are
-    # EXCLUDED from both sides: they are not dispatches, and including them in paid while excluding
-    # them from the total produced a negative free share (-13/27 at one point).
-    paid_names = {
-        str(t.get("name")) for t in (settings.get("tiers") or [])
-        if t.get("paid")
-    } | {"deepseek", "sol"}
-    dispatch_totals = {t: n for t, n in tier_totals.items() if t not in ("sol",)}
-    paid_dispatches = sum(n for t, n in dispatch_totals.items() if t in paid_names)
+    # THREE-way split by billing class. Collapsing "metered" (Command Code, real money against a
+    # monthly allowance) with "plan" (Codex Plus entitlement, no monetary value) reported plan usage
+    # as if it were spend, and reported both as if they were free before this.
+    billing_by_tier: dict[str, str] = {}
+    for t in (settings.get("tiers") or []):
+        name = str(t.get("name"))
+        billing_by_tier[name] = str(t.get("billing") or ("metered" if t.get("paid") else "free"))
+    billing_by_tier.setdefault("sol", "plan")
+
+    dispatch_totals = {t: n for t, n in tier_totals.items() if t != "sol"}
+    metered_dispatches = sum(
+        n for t, n in dispatch_totals.items() if billing_by_tier.get(t, "free") == "metered"
+    )
+    plan_dispatches = sum(
+        n for t, n in dispatch_totals.items() if billing_by_tier.get(t, "free") == "plan"
+    )
+    paid_dispatches = metered_dispatches + plan_dispatches
     free_dispatches = max(0, total_dispatches - paid_dispatches)
 
     basalt = {
@@ -1511,6 +1571,9 @@ def overview(basalt_online: bool | None = None) -> dict[str, Any]:
             "dispatches_by_tier": dict(tier_totals),
             "free_dispatches": free_dispatches,
             "paid_dispatches": paid_dispatches,
+            "metered_dispatches": metered_dispatches,
+            "plan_dispatches": plan_dispatches,
+            "billing_by_tier": billing_by_tier,
             "free_share_pct": round((free_dispatches / total_dispatches) * 100.0, 1)
             if total_dispatches else None,
             "basalt": basalt,

@@ -81,15 +81,38 @@ DEFAULT_TIERS: list[dict[str, Any]] = [
         "model": "deepseek/deepseek-v4.1-flash",
         "context_length": 1000000,
         "supports_vision": True,
-        "paid": True,
+        # Command Code is metered in MONEY against a $100/month API allowance, with weekly and
+        # 5-hour windows on top. Not "free", and not the same as a plan entitlement.
+        "billing": "metered",
+        "allowance_unit": "usd",
+        "monthly_allowance": 100,
     },
 ]
 
-# Tiers billed per request. Everything else is free (local Basalt, Flint, Beam). Used to separate
-# "what did the free tiers carry" from "what did this cost", which is the whole point of the split.
-# Deriving this from the tier flags means an added tier is metered automatically.
-PAID_TIERS: frozenset[str] = frozenset(
-    str(t["name"]) for t in DEFAULT_TIERS if t.get("paid")
+# --------------------------------------------------------------------------------------- billing
+# Three classes, because they are genuinely different and collapsing them misreports cost:
+#
+#   "free"      local Basalt, Flint, Beam. No allowance of any kind is consumed.
+#   "metered"   DeepSeek V4.1 Flash on Command Code. Counted in MONEY against a monthly API
+#               allowance, with weekly and 5-hour windows. Real spend.
+#   "plan"      GPT 6.2 Sol on the Codex Plus plan. Consumes the plan's allowance with weekly and
+#               5-hour caps, but has NO monetary value — it is an entitlement, not a purchase.
+#
+# A tier may declare `billing` explicitly; otherwise it defaults to "free". Kept as a mapping so the
+# split, the alerts and the Config table all read one source.
+BILLING_CLASSES: tuple[str, ...] = ("free", "metered", "plan")
+
+DEFAULT_BILLING: dict[str, str] = {
+    str(t["name"]): str(t.get("billing") or "free") for t in DEFAULT_TIERS
+}
+# Sol is the single-shot judge on the Codex Plus plan, and is not a dispatchable tier.
+DEFAULT_BILLING["sol"] = "plan"
+
+METERED_TIERS: frozenset[str] = frozenset(
+    name for name, cls in DEFAULT_BILLING.items() if cls == "metered"
+)
+PLAN_TIERS: frozenset[str] = frozenset(
+    name for name, cls in DEFAULT_BILLING.items() if cls == "plan"
 )
 
 # Provider prefix marking a tier as served by the local Basalt rig. Every Basalt tier shares ONE

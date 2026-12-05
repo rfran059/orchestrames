@@ -715,8 +715,8 @@ function OverviewView({ data, probe, onJump }) {
             note: `${data?.timeline?.length || 0} ledger events`,
           }),
           jsx(Stat, {
-            label: 'Free / local share', value: pct(o.free_share_pct),
-            note: `${num(o.free_dispatches)} free · ${num(o.paid_dispatches)} paid`,
+            label: 'Free share', value: pct(o.free_share_pct),
+            note: `${num(o.free_dispatches)} free · ${num(o.metered_dispatches)} metered · ${num(o.plan_dispatches)} plan`,
           }),
           jsx(Stat, {
             label: 'Basalt (local)', value: probe == null ? '…' : probe.online ? 'online' : 'offline',
@@ -1033,6 +1033,39 @@ function BudgetView({ data }) {
                 }, t.tier)
               ),
             }),
+      }),
+
+      // Paid allowances. Metred usage burns real money against a monthly API budget; plan usage
+      // burns an entitlement. Showing them together as "paid" was wrong -- and showing neither
+      // implied paid usage had no ceiling at all.
+      (b.paid_allowances || []).length > 0 && jsx(Card, {
+        title: 'Paid allowances',
+        desc: 'Command Code is metered in money against a monthly API allowance, and also has weekly and 5-hour windows. Codex Plus draws on a plan allowance with the same window shapes but no monetary value. Neither is free, and they are not the same kind of limit.',
+        children: jsx('div', { style: { display: 'flex', flexDirection: 'column', gap: '14px' },
+          children: (b.paid_allowances || []).map((a) =>
+            jsxs('div', {
+              style: { display: 'flex', flexDirection: 'column', gap: '6px' },
+              children: [
+                jsxs('div', { style: { display: 'flex', alignItems: 'baseline', gap: '10px', flexWrap: 'wrap' },
+                  children: [
+                    jsx('span', { style: { ...S.mono, fontWeight: 600, fontSize: '12px' }, children: a.tier }),
+                    jsx('span', { style: S.pill(a.billing === 'metered' ? C.warn : C.bad),
+                      children: a.billing }),
+                    jsx('span', { style: { fontSize: '11px', color: C.muted, flex: 1 }, children: a.note }),
+                    jsx('span', { style: { fontSize: '11px', color: C.muted, fontVariantNumeric: 'tabular-nums' },
+                      children: `${num(a.used_dispatches)} dispatch${a.used_dispatches === 1 ? '' : 'es'}` }),
+                  ] }),
+                jsxs('div', { style: { display: 'flex', gap: '16px', flexWrap: 'wrap', fontSize: '11px', color: C.muted },
+                  children: [
+                    a.monthly_cap != null && jsx('span', {
+                      children: `monthly: ${a.unit === 'usd' ? '$' : ''}${a.monthly_cap}${a.unit === 'usd' ? '' : ' plan units'}`,
+                    }),
+                    jsx('span', { children: a.weekly_cap != null ? `weekly: ${a.weekly_cap}` : 'weekly: capped by provider' }),
+                    jsx('span', { children: a.window_5h_cap != null ? `5-hour: ${a.window_5h_cap}` : '5-hour: capped by provider' }),
+                  ] }),
+              ],
+            }, a.tier)
+          ) }),
       }),
 
       jsx(DispatchesCard, { d: data?.dispatches }),
@@ -1397,8 +1430,9 @@ function ConfigView({ data, onSave }) {
                   }) }),
                   jsx('td', { style: S.td, children: jsxs('span', { style: { display: 'inline-flex', gap: '5px' },
                     children: [
-                      jsx('span', { style: S.pill(t.paid ? C.warn : C.ok),
-                        children: t.paid ? 'paid' : 'free' }),
+                      jsx('span', { style: S.pill(
+                        t.billing === 'metered' ? C.warn : t.billing === 'plan' ? C.bad : C.ok
+                      ), children: t.billing || (t.paid ? 'metered' : 'free') }),
                       t.single_shot && jsx('span', { style: { fontSize: '9.5px', color: C.muted }, children: 'judge' }),
                     ],
                   }) }),

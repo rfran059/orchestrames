@@ -756,6 +756,49 @@ class TestDashboardAggregate(unittest.TestCase):
         self.assertFalse(out["ok"])
         self.assertIn("unknown remedy", out["error"])
 
+    def test_billing_distinguishes_metered_from_plan_from_free(self) -> None:
+        """Three billing classes, because they are not interchangeable.
+
+        Command Code is billed in MONEY against a monthly API allowance. The Codex Plus plan draws
+        an entitlement with weekly and 5-hour caps and no monetary value. Local, Flint and Beam
+        consume nothing. Reporting metered and plan usage together as "paid", or either as free,
+        misstates cost — the plan in particular has no price to report.
+        """
+        from orchestrate.settings import DEFAULT_BILLING, METERED_TIERS, PLAN_TIERS
+
+        self.assertEqual(DEFAULT_BILLING.get("deepseek"), "metered")
+        self.assertEqual(DEFAULT_BILLING.get("sol"), "plan")
+        for free_tier in ("qwen4x4", "swiftx1", "flint", "beam"):
+            self.assertEqual(DEFAULT_BILLING.get(free_tier), "free", free_tier)
+        self.assertIn("deepseek", METERED_TIERS)
+        self.assertIn("sol", PLAN_TIERS)
+        self.assertFalse(METERED_TIERS & PLAN_TIERS, "a tier cannot be both")
+
+    def test_overview_split_reports_all_three_billing_classes(self) -> None:
+        """The dispatch split must account for every class and never call metered usage free."""
+        agg = self._agg()
+        o = agg.overview(basalt_online=False)["overview"]
+        for key in ("free_dispatches", "metered_dispatches", "plan_dispatches"):
+            self.assertIn(key, o)
+        self.assertEqual(
+            o["free_dispatches"] + o["metered_dispatches"] + o["plan_dispatches"],
+            o["dispatches_total"],
+            "the three classes must partition the dispatch total",
+        )
+        self.assertGreaterEqual(o["metered_dispatches"], 0)
+
+    def test_billing_health_check_catches_an_unknown_class(self) -> None:
+        """An unknown billing class must fail the invariant, not be silently treated as free."""
+        agg = self._agg()
+        settings = {"tiers": [{"name": "x", "billing": "barter"}]}
+        health = agg._health(settings, {}, [], {})
+        check = next(c for c in health["checks"] if c["id"] == "billing_classes_valid")
+        self.assertFalse(check["ok"])
+        self.assertIn("barter", check["detail"])
+
+        ok = agg._health({"tiers": [{"name": "x", "billing": "metered"}]}, {}, [], {})
+        self.assertTrue(next(c for c in ok["checks"] if c["id"] == "billing_classes_valid")["ok"])
+
     def test_desktop_plugin_uses_only_allowed_imports(self) -> None:
         """A runtime desktop plugin may import ONLY '@hermes/plugin-sdk' and 'react'.
 
