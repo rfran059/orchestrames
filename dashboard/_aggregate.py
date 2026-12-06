@@ -1602,7 +1602,8 @@ def _budget_view(budget: Mapping[str, Any], settings: Mapping[str, Any],
 
 
 def _health(settings: Mapping[str, Any], budget: Mapping[str, Any],
-            ledger: list[dict[str, Any]], state: Mapping[str, Any]) -> dict[str, Any]:
+            ledger: list[dict[str, Any]], state: Mapping[str, Any],
+            loaded_models: list[str] | None = None) -> dict[str, Any]:
     """Invariant checks. Each is a claim that MUST hold; a failure is a real defect, not a metric."""
     ladder = [str(t).lower() for t in (settings.get("escalation_ladder") or DEFAULT_LADDER)]
     caps = settings.get("free_tier_monthly_cap") or {}
@@ -1878,7 +1879,7 @@ def _health(settings: Mapping[str, Any], budget: Mapping[str, Any],
         ("targets: " + ", ".join(banned_hits)) if banned_hits
         else "no np>=1 profiles referenced",
         why=("np>=1 aliases are the retired multi-slot experiments. A tier pointing at one requests a "
-             "profile the rig does not run, so those dispatches fail instead of falling back."),
+             "profile the rig no longer runs, so those dispatches fail instead of falling back."),
         fix="Point the tier at a live alias — check /v1/models.",
         action={"kind": "goto", "payload": {"view": "config"}})
 
@@ -1904,8 +1905,10 @@ def _health(settings: Mapping[str, Any], budget: Mapping[str, Any],
          " / ".join(f"{t.get('name')}={int(t.get('channels') or 0)}" for t in local_tiers)
          if len(slot_list) > 1 else "single local tier"),
         why=("Both Basalt tiers load the same engine and only one model pack is resident at a time. "
-             "A dispatch to the non-resident model does not swap it — it fails with a KV-pool error."),
-        fix="Never schedule qwen4 and swift together. Flint may run in parallel with qwen4.")
+             "A dispatch to the non-resident model DOES swap it in, measured at ~20-25s per switch, "
+             "so mixing them is expensive rather than impossible: every alternation pays a reload."),
+        fix="Do not alternate qwen4 and swift in one batch; a reload per switch costs more than the "
+            "work. Flint may run in parallel.")
 
     # 13c. A tier's declared model must be one the provider actually serves. This is the failure that
     #      killed three subagents in 1.4s: config said qwen4-...-np8-512k while Basalt offered
@@ -1929,6 +1932,30 @@ def _health(settings: Mapping[str, Any], budget: Mapping[str, Any],
         why=("A tier pointing at a model id the server does not offer fails every dispatch assigned to "
              "it, immediately and with a 404, before the child does any work."),
         fix="Update the tier's model to one the server serves. Check /v1/models on the Basalt host.")
+
+    # 13b-1b. A RETIRED profile must not be RESIDENT. Those aliases are not merely absent: each
+    #         carries its own engine geometry, so loading one reconfigures the whole server.
+    #         `swift15-iq3_xxs-np8-65k` re-provisions it to 8 slots x 65k, after which the 1-slot
+    #         262k profiles 500 with "the KV pool has no room" until a request for one of them
+    #         swaps it back. Measured on this host. Checking the registry is not enough — the
+    #         damage is done by which profile is LOADED.
+    # NOTE: `served_models` is the REGISTRY (every alias the server will accept), not what is in
+    # memory. Flagging the registry would fire constantly on a healthy host — those aliases exist
+    # for the operator's own use. The danger is a retired profile being RESIDENT, so only the
+    # loaded entries count, and only when the probe could supply them.
+    resident_banned = [m for m in (loaded_models or []) if str(m).strip().lower() in
+                       BANNED_ALIASES_FOR_DASHBOARD]
+    add("no_banned_profile_resident", "No retired Basalt profile is loaded",
+        not resident_banned,
+        ("RESIDENT: " + ", ".join(resident_banned)) if resident_banned
+        else ("no retired profile resident" if loaded_models else "Basalt not reachable — not checked"),
+        advisory=not loaded_models,
+        why=("A retired alias carries its own engine geometry, so loading one does not just fail "
+             "that request — it reconfigures the server. np8-65k re-provisions it to 8 slots at "
+             "65k, and the 1-slot 262k profiles then return HTTP 500 'the KV pool has no room' "
+             "until a request for a live profile swaps it back."),
+        fix="Request one of the live profiles (qwen4/swift) to swap the engine back, and do not "
+            "call a retired alias.")
 
     # 14a. Every tier named in the escalation ladder must still exist. The ladder is walked when a
     #      task fails, so a retired name there means the retry targets a tier that cannot route.
@@ -2155,7 +2182,8 @@ def _alerts(health: Mapping[str, Any], budget: Mapping[str, Any],
 
 
 def overview(basalt_online: bool | None = None,
-             served_models: list[str] | None = None) -> dict[str, Any]:
+             served_models: list[str] | None = None,
+             loaded_models: list[str] | None = None) -> dict[str, Any]:
     """Everything the tab needs, in one payload. Each panel degrades independently.
 
     ``basalt_online`` is passed in rather than probed here: this function must not make a network
@@ -2237,7 +2265,7 @@ def overview(basalt_online: bool | None = None,
     # tier models against what the server actually offers.
     if served_models:
         settings = {**settings, "served_models": list(served_models)}
-    health_view = _health(settings, budget, ledger, state)
+    health_view = _health(settings, budget, ledger, state, loaded_models=loaded_models)
 
     return {
         "generated_at": _fmt_iso(time.time()),

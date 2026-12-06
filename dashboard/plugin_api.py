@@ -170,6 +170,7 @@ def overview() -> dict[str, Any]:
     # when the probe path raises -- that UnboundLocalError collapsed the whole payload to an error.
     online: bool | None = None
     served: list[str] = []
+    loaded: list[str] = []
     url = ""
     agg = None
     try:
@@ -183,6 +184,9 @@ def overview() -> dict[str, Any]:
             # Reachability alone is not enough: a server serving different model ids answers 200
             # and then 404s every dispatch, which is worse than being down.
             served = list(getattr(probe, "models", None) or ())
+            # A registered alias is not a resident profile. The health check needs to know which
+            # profile is actually LOADED, because a retired one reconfigures the engine.
+            loaded = list(getattr(probe, "loaded_models", None) or ())
     except Exception:
         # An unreachable or unparseable probe must not fail the whole page; `None` makes the
         # role cards state that intent is unknown rather than assert a wrong one.
@@ -201,7 +205,7 @@ def overview() -> dict[str, Any]:
                 "write_intent": {"supported": False, "reason": "aggregate failed"},
             }
     try:
-        return agg.overview(basalt_online=online, served_models=served)
+        return agg.overview(basalt_online=online, served_models=served, loaded_models=loaded)
     except Exception as exc:
         return {
             "error": f"{type(exc).__name__}: {exc}",

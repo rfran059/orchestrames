@@ -21,6 +21,11 @@ class ProbeResult:
     #: Model ids the server advertises. Reachability alone is not enough: a server serving a
     #: different model id answers 200 and then 404s every dispatch, which is worse than being down.
     models: tuple[str, ...] = ()
+    # Which of `models` is actually IN MEMORY. A registered alias is not a resident profile, and
+    # the difference matters: retired aliases carry their own engine geometry, so loading one
+    # reconfigures the server (np8-65k re-provisions it to 8 slots at 65k). Health must be able to
+    # say "a retired profile is RESIDENT" without firing on an alias that merely exists.
+    loaded_models: tuple[str, ...] = ()
 
 
 class BasaltHealthMonitor:
@@ -84,11 +89,17 @@ class BasaltHealthMonitor:
                 body = resp.read()
                 elapsed = int((time.monotonic() - start) * 1000)
                 models: tuple[str, ...] = ()
+                loaded_models: tuple[str, ...] = ()
                 try:
                     payload = json.loads(body.decode("utf-8", "replace"))
                     models = tuple(
                         str(m.get("id")) for m in (payload.get("data") or [])
                         if isinstance(m, dict) and m.get("id")
+                    )
+                    loaded_models = tuple(
+                        str(m.get("id")) for m in (payload.get("data") or [])
+                        if isinstance(m, dict) and m.get("id")
+                        and str(((m.get("status") or {}).get("value")) or "").lower() == "loaded"
                     )
                 except Exception:
                     models = ()
@@ -110,6 +121,7 @@ class BasaltHealthMonitor:
                     checked_at=time.monotonic(),
                     error="" if online else f"HTTP {code}",
                     models=models,
+                    loaded_models=loaded_models,
                 )
         except urllib.error.HTTPError as exc:
             elapsed = int((time.monotonic() - start) * 1000)

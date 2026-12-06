@@ -1915,6 +1915,36 @@ class TestDashboardAggregate(unittest.TestCase):
             ),
         )
 
+    def test_a_retired_alias_resident_is_flagged_but_a_registered_one_is_not(self) -> None:
+        """Registered is not resident, and the difference reconfigures the whole engine.
+
+        Measured on this host: requesting the retired `swift15-iq3_xxs-np8-65k` re-provisions Basalt
+        from 1 slot x 262,144 to 8 slots x 65,536, after which the live 262k profiles return HTTP 500
+        "the KV pool has no room" until a request for one of them swaps it back. Flagging the whole
+        REGISTRY would cry wolf on a healthy host — those aliases are the operator's to keep — so
+        only the loaded profile counts.
+        """
+        agg = self._agg()
+        settings = {"tiers": [], "escalation_ladder": ["qwen4"]}
+
+        healthy = agg._health(settings, {}, [], {}, loaded_models=["qwen4-35b-a3b-256k"])
+        check = next(c for c in healthy["checks"] if c["id"] == "no_banned_profile_resident")
+        self.assertTrue(check["ok"], "a registered-but-not-loaded alias must not be flagged")
+
+        poisoned = agg._health(
+            settings, {}, [], {}, loaded_models=["swift15-iq3_xxs-np8-65k"],
+        )
+        check = next(c for c in poisoned["checks"] if c["id"] == "no_banned_profile_resident")
+        self.assertFalse(check["ok"], "a RESIDENT retired profile must be flagged")
+        self.assertIn("swift15-iq3_xxs-np8-65k", check["detail"])
+        # It also has to say what to do, not merely that something is wrong.
+        self.assertIn("swap", (check.get("fix") or "").lower())
+
+        # No probe data at all is ADVISORY, not a failure — we genuinely cannot tell.
+        unknown = agg._health(settings, {}, [], {}, loaded_models=None)
+        check = next(c for c in unknown["checks"] if c["id"] == "no_banned_profile_resident")
+        self.assertTrue(check.get("advisory"))
+
     def test_desktop_plugin_uses_only_allowed_imports(self) -> None:
         """A runtime desktop plugin may import ONLY '@hermes/plugin-sdk' and 'react'.
 

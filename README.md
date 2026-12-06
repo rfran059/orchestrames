@@ -31,11 +31,16 @@ additive, and **each runs ONE task at a time** — the concurrent local ceiling 
 5. Dispatch must not target both in the same batch, and a second simultaneous call to whichever is
 resident does not queue: it fails on the KV pool.
 
-A request for the non-resident model does not swap it — it **fails**. Measured on this host with
-swift resident, a qwen4 request returned
-`HTTP 500 "the KV pool has no room for this prompt (no running slot to preempt)"` after 21 seconds.
-That is why escalation steps *over* the sibling: retrying a failed qwen4 task on swift would ask the
-busy rig for the other profile and fail by construction.
+A request for the non-resident model **does swap it in** — re-measured on this host, `swift ->
+qwen4 -> swift` all returned `HTTP 200` at 24.8s / 19.9s / 24.5s. What makes it dangerous is not
+that it fails but that it **reconfigures the engine from the profile it loads**: asking for the
+retired `swift15-iq3_xxs-np8-65k` re-provisions it to **8 slots x 65k**, after which the 1-slot
+262k profiles 500 with `"the KV pool has no room"` until a request for one of them swaps it back.
+That is why the retired aliases are banned and why dispatch must not alternate qwen4/swift: every
+switch is a ~20-25s reload of the whole engine.
+
+Escalation still steps *over* the sibling — retrying a failed qwen4 task on swift pays a reload for
+a task that just failed on the same hardware.
 
 **Flint and Beam are different providers and may always run in parallel.** Multiple flint + qwen4
 children is the intended shape: flint is qwen4's equivalent-intelligence peer, not a rung above it.
