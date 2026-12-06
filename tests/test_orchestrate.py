@@ -5564,5 +5564,84 @@ class AuditFollowUpTests(unittest.TestCase):
                              "a trailing comment must not produce a duplicate section header")
 
 
+
+class ConfigRenderHarnessTests(unittest.TestCase):
+    """The Config tab render harness must measure the REAL plugin file.
+
+    History: the harness held an INLINED COPY of desktop/plugin.js, so it rendered a stale build.
+    That is why a control block added to ConfigView changed nothing in the output and why a blank tab
+    once passed verification — the harness was answering a question about a different file. It now
+    loads the real source, and these tests lock both halves of that down.
+    """
+
+    @staticmethod
+    def _harness() -> pathlib.Path:
+        return pathlib.Path(__file__).resolve().parent / "render_config.cjs"
+
+    def test_the_harness_does_not_embed_a_copy_of_the_plugin(self) -> None:
+        """An inlined copy silently measures a stale build. Fail if one reappears."""
+        src = self._harness().read_text(encoding="utf-8")
+        self.assertIn("desktop/plugin.js", src,
+                      "the harness must reference the real plugin file")
+        self.assertEqual(len(re.findall(r"function\s+ConfigView", src)), 0,
+                         "the harness must not define ConfigView; that means an inlined copy is back")
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_the_harness_renders_the_real_controls(self) -> None:
+        """Lock the counts so a control that stops rendering is caught.
+
+        The aux block contributes six rows of (1 select + 1 input + 1 button). The stale-copy numbers
+        were 36/16/2/37; the real file renders 42/22/2/43.
+        """
+        repo = pathlib.Path(__file__).resolve().parent.parent
+        proc = subprocess.run(["node", "tests/render_config.cjs"], cwd=str(repo),
+                              capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, f"harness failed: {proc.stderr[-600:]}")
+        line = [ln for ln in proc.stdout.strip().splitlines() if ln.startswith("{")]
+        self.assertTrue(line, f"no JSON from harness: {proc.stdout[-400:]}")
+        counts = json.loads(line[-1])
+
+        self.assertGreaterEqual(counts["inputs"], 42, "aux inputs are not rendering")
+        self.assertGreaterEqual(counts["selects"], 22, "aux selects are not rendering")
+        self.assertGreaterEqual(counts["buttons"], 43, "aux buttons are not rendering")
+        self.assertEqual(counts["textareas"], 2, "textarea count changed unexpectedly")
+        self.assertFalse(counts["leaks"], "undefined/NaN leaked into the rendered markup")
+        for section in ("Routing", "Guardrails", "Telemetry"):
+            self.assertIn(section, counts["sections"], f"missing section: {section}")
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_the_counts_actually_track_the_plugin_file(self) -> None:
+        """Prove the harness FOLLOWS desktop/plugin.js instead of a snapshot.
+
+        Injecting a button into the real file must move the count by one, and restoring it must put
+        the count back. Without this, the counts above could still be measuring a copy that merely
+        happens to be current today.
+        """
+        repo = pathlib.Path(__file__).resolve().parent.parent
+        plugin = repo / "desktop" / "plugin.js"
+        original = plugin.read_text(encoding="utf-8")
+        anchor = "children: 'Auxiliary routes' }),"
+        if anchor not in original:
+            self.skipTest("anchor text moved; update this probe")
+
+        def counts() -> dict:
+            proc = subprocess.run(["node", "tests/render_config.cjs"], cwd=str(repo),
+                                  capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr[-400:])
+            line = [ln for ln in proc.stdout.strip().splitlines() if ln.startswith("{")]
+            return json.loads(line[-1])
+
+        base = counts()
+        try:
+            plugin.write_text(original.replace(
+                anchor, anchor + " jsx('button', { children: 'PROBE' }),", 1), encoding="utf-8")
+            bumped = counts()
+        finally:
+            plugin.write_text(original, encoding="utf-8")
+        self.assertEqual(bumped["buttons"], base["buttons"] + 1,
+                         "the harness did not follow an edit to desktop/plugin.js")
+        self.assertEqual(counts()["buttons"], base["buttons"], "restoring the file must restore counts")
+
+
 if __name__ == "__main__":
     unittest.main()
