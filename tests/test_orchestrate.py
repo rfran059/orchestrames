@@ -2274,6 +2274,47 @@ class TestDashboardAggregate(unittest.TestCase):
             self.assertNotIn("reserved this month", text,
                              "the dispatch reservation must not be presented as the request total")
 
+    def test_the_gate_predicate_and_the_detectors_cannot_disagree(self) -> None:
+        """The pre-tool gate and the commit/push detectors must make ONE decision.
+
+        They did not. `is_commit_or_push` ran its own regex over the raw string while
+        `is_git_commit`/`is_git_push` had learned about grouping, `--exec` payloads and
+        commit-creating subcommands. Every fix to a detector therefore widened the gap: after the
+        grouping fix, `(git commit -m x)` was DETECTED and still NOT GATED, and `git cherry-pick` was
+        gated by nothing at all. The gate now delegates, so the two cannot drift again.
+        """
+        root = str(Path(__file__).resolve().parent.parent)
+        if root not in sys.path:
+            sys.path.insert(0, root)
+        from orchestrate.rules import is_commit_or_push, is_git_commit, is_git_push
+        from orchestrate.settings import load_settings
+
+        settings = load_settings({})
+        pat, wrapper = settings.commit_command_pattern, settings.shell_wrapper_pattern
+
+        must_gate = [
+            "git commit -m x", "(git commit -m x)", "{ git commit -m x; }",
+            "if true; then git commit -m x; fi", "command git commit -m x",
+            "(command git commit -m x)", "echo hi\ngit commit -m x",
+            "git cherry-pick abc", "git revert HEAD", "git merge feat",
+            "git pull origin main", 'git rebase --exec "git commit --amend" HEAD~3',
+            "git push --all", "git push origin main",
+        ]
+        must_not_gate = [
+            "git status", "git log", "npm test", "git merge --abort",
+            "git cherry-pick -n abc", "git revert --no-commit HEAD", "git pull --ff-only",
+        ]
+        for cmd in must_gate + must_not_gate:
+            self.assertEqual(
+                is_commit_or_push(cmd, pat, wrapper),
+                is_git_commit(cmd, wrapper) or is_git_push(cmd, wrapper),
+                f"gate and detectors disagree on {cmd!r}",
+            )
+        for cmd in must_gate:
+            self.assertTrue(is_commit_or_push(cmd, pat, wrapper), f"not gated: {cmd!r}")
+        for cmd in must_not_gate:
+            self.assertFalse(is_commit_or_push(cmd, pat, wrapper), f"wrongly gated: {cmd!r}")
+
     def test_shell_grouping_cannot_hide_a_git_command_from_the_gate(self) -> None:
         """A single pair of brackets switched the release gate off entirely.
 

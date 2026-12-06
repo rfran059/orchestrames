@@ -100,13 +100,25 @@ def _unwrap_shell(command: str, wrapper_pattern: str) -> str:
 
 
 def is_commit_or_push(command: str, pattern: str, wrapper_pattern: str = "") -> bool:
+    """The pre-tool gate's predicate: does this command commit or push?
+
+    This is the ONLY thing between the agent and an ungated commit, so it must not re-implement the
+    decision. It once ran its own regex over the raw string while `is_git_commit`/`is_git_push` had
+    learned about grouping, `--exec` payloads and commit-creating subcommands — so `(git commit -m x)`
+    was detected but never gated, and `git cherry-pick` was gated by nothing at all.
+
+    `pattern` is no longer used to decide. It is kept in the signature because callers and tests pass
+    it; delegation to the two detectors is the single source of truth.
+    """
     if not command:
         return False
-    cmd = _unwrap_shell(command, wrapper_pattern)
     try:
-        return bool(re.search(pattern, cmd))
+        return bool(
+            is_git_commit(command, wrapper_pattern) or is_git_push(command, wrapper_pattern)
+        )
     except re.error:
-        return False
+        # A broken user-supplied pattern must fail CLOSED for a gate this consequential.
+        return True
 
 
 #: Shell constructs that wrap a command WITHOUT changing it: a subshell, a brace group, or an
