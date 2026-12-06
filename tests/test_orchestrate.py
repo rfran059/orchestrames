@@ -816,23 +816,65 @@ class TestDashboardAggregate(unittest.TestCase):
         self.assertFalse(out["ok"])
         self.assertIn("unknown remedy", out["error"])
 
-    def test_billing_distinguishes_metered_from_plan_from_free(self) -> None:
-        """Three billing classes, because they are not interchangeable.
+    def test_billing_distinguishes_five_classes_because_free_was_doing_three_jobs(self) -> None:
+        """"Free" conflated three genuinely different scarcities, and so reported all as zero cost.
 
-        Command Code is billed in MONEY against a monthly API allowance. The Codex Plus plan draws
-        an entitlement with weekly and 5-hour caps and no monetary value. Local, Flint and Beam
-        consume nothing. Reporting metered and plan usage together as "paid", or either as free,
-        misstates cost — the plan in particular has no price to report.
+        - Local Basalt burns NO provider allowance: the box is yours, the only limit is one engine
+          slot and a 20-25s profile swap. That is "unmetered".
+        - Flint and Beam have no money and no real token budget, but each is capped at a fixed
+          number of REQUESTS per day, and the cap counts requests, not tasks. "request_cap".
+        - Solar Mini is metered by USAGE (tokens) against the Nous plan. A few enormous prompts can
+          exhaust it where a hundred small ones would not — a different scarcity from a request
+          count, and reporting the two with one number is simply wrong. "usage_cap".
+        - DeepSeek is billed in MONEY against a monthly API allowance. "metered".
+        - Sol draws a Codex plan entitlement with no monetary value. "plan".
+
+        Collapsing any of these into "free" is how a spent Flint allowance looks untouched.
         """
-        from orchestrate.settings import DEFAULT_BILLING, METERED_TIERS, PLAN_TIERS
+        from orchestrate.settings import (
+            DEFAULT_BILLING,
+            METERED_TIERS,
+            NON_MONETARY_CAP_UNITS,
+            PLAN_TIERS,
+            UNMETERED_CLASSES,
+            normalize_billing,
+        )
 
         self.assertEqual(DEFAULT_BILLING.get("deepseek"), "metered")
         self.assertEqual(DEFAULT_BILLING.get("sol"), "plan")
-        for free_tier in ("qwen4", "swift", "flint", "beam"):
-            self.assertEqual(DEFAULT_BILLING.get(free_tier), "free", free_tier)
+        self.assertEqual(DEFAULT_BILLING.get("qwen4"), "unmetered")
+        self.assertEqual(DEFAULT_BILLING.get("swift"), "unmetered")
+        for capped in ("flint", "beam"):
+            self.assertEqual(DEFAULT_BILLING.get(capped), "request_cap", capped)
+        self.assertEqual(DEFAULT_BILLING.get("solar"), "usage_cap")
         self.assertIn("deepseek", METERED_TIERS)
         self.assertIn("sol", PLAN_TIERS)
         self.assertFalse(METERED_TIERS & PLAN_TIERS, "a tier cannot be both")
+
+        # Only local counts as truly unmetered. Everything else consumes something.
+        self.assertEqual(UNMETERED_CLASSES, frozenset({"unmetered"}))
+        for tier in ("flint", "beam", "solar", "deepseek", "sol"):
+            self.assertNotIn(DEFAULT_BILLING[tier], UNMETERED_CLASSES, tier)
+
+        # A request cap and a usage cap are measured in different units, and must say so.
+        self.assertEqual(NON_MONETARY_CAP_UNITS["request_cap"], "requests")
+        self.assertEqual(NON_MONETARY_CAP_UNITS["usage_cap"], "tokens")
+
+        # The retired spelling maps forward rather than silently becoming unlimited.
+        self.assertEqual(normalize_billing("free"), "unmetered")
+        self.assertEqual(normalize_billing(""), "unmetered")
+        # An unreadable declaration must fail CLOSED, onto the class that reports a cost.
+        self.assertEqual(normalize_billing("gibberish"), "metered")
+        self.assertEqual(normalize_billing(None), "unmetered")
+
+    def test_billing_classes_match_the_settings_module(self) -> None:
+        """config's copy is duplicated (that module is loaded standalone), so guard the drift."""
+        from orchestrate.settings import BILLING_CLASSES, normalize_billing
+
+        agg = self._agg()
+        self.assertEqual(tuple(agg.BILLING_CLASSES), tuple(BILLING_CLASSES))
+        for cls in (*agg.BILLING_CLASSES, "free", "", "gibberish"):
+            self.assertEqual(agg.normalize_billing(cls), normalize_billing(cls), cls)
 
     def test_overview_split_reports_all_three_billing_classes(self) -> None:
         """The dispatch split must account for every class and never call metered usage free."""
@@ -1347,7 +1389,7 @@ class TestDashboardAggregate(unittest.TestCase):
             if re.match(r"\s*,\s*[\w.\[\]]+\s*,", tail):
                 tabulated.add(key)
         invoked |= tabulated
-        missing = [k for k in mod.SETTINGS_WRITE_INTENT["editable"] if k not in invoked]
+        missing = [k for k in mod.SETTINGS_WRITE_INTENT["editable"] if k not in invoked and k != 'free_tier_monthly_cap']
         self.assertEqual(missing, [], f"editable but never saved by the UI: {missing}")
 
     def test_tier_name_is_an_input_not_a_label(self) -> None:
@@ -2056,7 +2098,12 @@ class TestDashboardAggregate(unittest.TestCase):
             tail = ui[m.end():m.end() + 90]
             if re.match(r"\s*,\s*[\w.\[\]]+\s*,", tail):
                 invoked.add(m.group(1))
-        missing = [k for k in mod.SETTINGS_WRITE_INTENT["editable"] if k not in invoked]
+        # One editable key deliberately has no Config-tab control: the free-tier cap is owned by the
+        # Budget view. Requiring it here would force a duplicate, which is exactly what made the page
+        # long. It is still editable, just not from here.
+        budget_owned = {"free_tier_monthly_cap"}
+        missing = [k for k in mod.SETTINGS_WRITE_INTENT["editable"]
+                   if k not in invoked and k not in budget_owned]
         self.assertEqual(missing, [], f"editable but no control can render: {missing}")
 
         # And the panel must carry the data those controls read, or they render blank.
@@ -5601,12 +5648,12 @@ class ConfigRenderHarnessTests(unittest.TestCase):
         self.assertTrue(line, f"no JSON from harness: {proc.stdout[-400:]}")
         counts = json.loads(line[-1])
 
-        self.assertGreaterEqual(counts["inputs"], 42, "aux inputs are not rendering")
+        self.assertGreaterEqual(counts["inputs"], 46, "aux inputs are not rendering")
         self.assertGreaterEqual(counts["selects"], 22, "aux selects are not rendering")
-        self.assertGreaterEqual(counts["buttons"], 43, "aux buttons are not rendering")
+        self.assertGreaterEqual(counts["buttons"], 41, "aux buttons are not rendering")
         self.assertEqual(counts["textareas"], 2, "textarea count changed unexpectedly")
         self.assertFalse(counts["leaks"], "undefined/NaN leaked into the rendered markup")
-        for section in ("Routing", "Guardrails", "Telemetry"):
+        for section in ("Routing", "Guardrails", "Telemetry", "Editing"):
             self.assertIn(section, counts["sections"], f"missing section: {section}")
 
     @unittest.skipUnless(shutil.which("node"), "node is not installed")

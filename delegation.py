@@ -21,6 +21,7 @@ from .settings import (
     canonical_tier,
     exclusive_conflicts,
     load_settings,
+    normalize_billing,
 )
 
 try:
@@ -624,7 +625,9 @@ class OrchestrateDelegationProvider(DelegationProvider):
         declaration the tier is treated as free, matching `DEFAULT_BILLING`.
         """
         cfg = tiers.get(name) or {}
-        return str(cfg.get("billing") or "free").strip().lower() == "metered"
+        # normalize_billing maps the retired "free" spelling AND treats an unknown class as metered,
+        # so a typo in a tier's billing declaration cannot make paid work look free.
+        return normalize_billing(cfg.get("billing")) == "metered"
 
     def _next_overflow_tier(
         self,

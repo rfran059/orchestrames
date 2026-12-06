@@ -28,6 +28,7 @@ DEFAULT_TIERS: list[dict[str, Any]] = [
         "api_key": "no-key-required",
         "context_length": 262144,
         "health_url": "http://127.0.0.1:8081/v1/models",
+        "billing": "unmetered",
         "supports_vision": True,
         "fallback_providers": [],
     },
@@ -44,6 +45,7 @@ DEFAULT_TIERS: list[dict[str, Any]] = [
         "api_key": "no-key-required",
         "context_length": 262144,
         "health_url": "http://127.0.0.1:8081/v1/models",
+        "billing": "unmetered",
         "supports_vision": True,
         "fallback_providers": [],
     },
@@ -57,6 +59,7 @@ DEFAULT_TIERS: list[dict[str, Any]] = [
         "provider": "commandcode",
         "model": "recursive/flint-v1.1:free",
         "context_length": 262144,
+        "billing": "request_cap",
         "supports_vision": False,
         "fallback_providers": [],
     },
@@ -70,6 +73,7 @@ DEFAULT_TIERS: list[dict[str, Any]] = [
         "provider": "nous",
         "model": "upstage/solar-mini-4-5:free",
         "context_length": 524288,
+        "billing": "usage_cap",
         "supports_vision": False,
         "fallback_providers": [],
     },
@@ -83,6 +87,7 @@ DEFAULT_TIERS: list[dict[str, Any]] = [
         "provider": "commandcode",
         "model": "reflection/beam-contributor:free",
         "context_length": 1000000,
+        "billing": "request_cap",
         "supports_vision": False,
         "fallback_providers": [],
     },
@@ -105,20 +110,65 @@ DEFAULT_TIERS: list[dict[str, Any]] = [
 ]
 
 # --------------------------------------------------------------------------------------- billing
-# Three classes, because they are genuinely different and collapsing them misreports cost:
+# Five classes, because "free" was doing three different jobs and reporting all of them as costing
+# nothing is how a spent allowance looks untouched:
 #
-#   "free"      local Basalt, Flint, Beam. No allowance of any kind is consumed.
-#   "metered"   DeepSeek V4.1 Flash on Command Code. Counted in MONEY against a monthly API
-#               allowance, with weekly and 5-hour windows. Real spend.
-#   "plan"      GPT 6.2 Sol on the Codex Plus plan. Consumes the plan's allowance with weekly and
-#               5-hour caps, but has NO monetary value — it is an entitlement, not a purchase.
+#   "unmetered"  Local Basalt (qwen4, swift). Served by the box you already own. No provider
+#                allowance of ANY kind is consumed — no request quota, no token quota. The only
+#                limit is physical: one engine slot and a 20-25s cost to swap profiles.
 #
-# A tier may declare `billing` explicitly; otherwise it defaults to "free". Kept as a mapping so the
-# split, the alerts and the Config table all read one source.
-BILLING_CLASSES: tuple[str, ...] = ("free", "metered", "plan")
+#   "request_cap" Flint and Beam. No money and no meaningful token budget, but each is capped at a
+#                fixed number of REQUESTS per window (1000/day), and the cap counts REQUESTS, not
+#                tasks — a chatty child that greps and reads for 100 turns spends 100 of them. This
+#                is the class that disciplines how much you fan out, and it is the reason a big
+#                context is not a reason to pick Beam for ordinary work.
+#
+#   "usage_cap"  Solar Mini 4.5 on Nous. A token/usage allowance, not a request count: the provider
+#                meters volume, so a few enormous prompts can exhaust it while a hundred small ones
+#                would not. It is a DIFFERENT scarcity from request_cap and the two must not be
+#                reported with the same number.
+#
+#   "metered"    DeepSeek V4.1 Flash on Command Code. Counted in MONEY against a monthly API
+#                allowance, with weekly and 5-hour windows. Real spend.
+#
+#   "plan"       GPT 6.2 Sol on the Codex Plus plan. Consumes the plan's allowance with weekly and
+#                5-hour caps, but has NO monetary value — it is an entitlement, not a purchase.
+#
+# A tier may declare `billing` explicitly. Kept as a mapping so the split, the alerts and the Config
+# table all read one source. The old three-class model ("free"/"metered"/"plan") survives as a
+# read-time alias because every persisted record and shipped doc used it.
+BILLING_CLASSES: tuple[str, ...] = ("unmetered", "request_cap", "usage_cap", "metered", "plan")
+
+# Retired spellings mapped forward on read. "free" was the worst offender: it meant both "costs
+# nothing at all" and "costs nothing but is capped", so a report built on it could not tell a spent
+# Flint allowance from an untouchable local box.
+BILLING_ALIASES: dict[str, str] = {"free": "unmetered"}
+
+# Classes that consume NO allowance at all. Only this set may be treated as truly unlimited.
+UNMETERED_CLASSES: frozenset[str] = frozenset({"unmetered"})
+
+# Classes that ARE capped but not in money, keyed to the unit each one's cap is expressed in.
+NON_MONETARY_CAP_UNITS: dict[str, str] = {
+    "request_cap": "requests",
+    "usage_cap": "tokens",
+}
+
+
+def normalize_billing(value: Any) -> str:
+    """Map any persisted or configured billing class onto a known one.
+
+    Unknown values return "metered" rather than falling back to an unlimited class: an unrecognised
+    billing declaration must never report itself as free, which is the exact error that made paid
+    work look free in every report before the classes existed.
+    """
+    cls = str(value or "").strip().lower()
+    if not cls:
+        return "unmetered"
+    cls = BILLING_ALIASES.get(cls, cls)
+    return cls if cls in BILLING_CLASSES else "metered"
 
 DEFAULT_BILLING: dict[str, str] = {
-    str(t["name"]): str(t.get("billing") or "free") for t in DEFAULT_TIERS
+    str(t["name"]): normalize_billing(t.get("billing") or "unmetered") for t in DEFAULT_TIERS
 }
 # Sol is the single-shot judge on the Codex Plus plan, and is not a dispatchable tier.
 DEFAULT_BILLING["sol"] = "plan"

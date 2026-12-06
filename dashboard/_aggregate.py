@@ -23,6 +23,27 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
+# Billing classes, mirrored from `orchestrate.settings`. DUPLICATED rather than imported: this module
+# is loaded standalone by the test suite (spec_from_file_location, no package parent), so a relative
+# import fails there — and the same is true for every other constant in this file. Keep the two lists
+# in step; `test_billing_classes_match_the_settings_module` fails if they drift.
+BILLING_CLASSES: tuple[str, ...] = ("unmetered", "request_cap", "usage_cap", "metered", "plan")
+BILLING_ALIASES: dict[str, str] = {"free": "unmetered"}
+UNMETERED_CLASSES: frozenset[str] = frozenset({"unmetered"})
+
+
+def normalize_billing(value: Any) -> str:
+    """Map a persisted or configured billing class onto a known one.
+
+    Unknown values return "metered" rather than an unlimited class: an unrecognised billing
+    declaration must never report itself as free, which is the error that made paid work look free.
+    """
+    cls = str(value or "").strip().lower()
+    if not cls:
+        return "unmetered"
+    cls = BILLING_ALIASES.get(cls, cls)
+    return cls if cls in BILLING_CLASSES else "metered"
+
 #: Advertised to the frontend so it can render edit affordances without guessing.
 #:
 #: Writes go through exactly one function, `apply_setting`, which validates against the CURRENT
@@ -427,8 +448,11 @@ def read_settings() -> dict[str, Any]:
             # be computed from the tiers themselves rather than a hardcoded list.
             # Authoritative: "free" | "metered" | "plan". `paid` is kept as the coarse boolean the
             # existing UI already reads.
-            "billing": str(t.get("billing") or ("metered" if t.get("paid") else "free")),
-            "paid": str(t.get("billing") or "") != "free" or bool(t.get("paid", False)),
+            "billing": normalize_billing(t.get("billing") or ("metered" if t.get("paid") else "unmetered")),
+            # Anything that consumes ANY allowance is "paid" in the coarse sense the old boolean
+            # meant. Only unmetered tiers are truly free to use.
+            "paid": normalize_billing(t.get("billing")) not in UNMETERED_CLASSES
+                    or bool(t.get("paid", False)),
             # Paid allowances are configured quotas, not derived: Command Code meters money,
             # Codex Plus meters plan units, and neither resets monthly-only.
             # Concurrent-request capacity the provider actually serves. Basalt's engine has
@@ -2166,19 +2190,21 @@ def _health(settings: Mapping[str, Any], budget: Mapping[str, Any],
 
     # 13b. Billing classes must be explicit and known. A tier silently defaulting to "free" when it
     #      actually bills is the failure that made paid usage look free in every report.
-    known_classes = {"free", "metered", "plan"}
+    known_classes = set(BILLING_CLASSES)
     bad_billing = [
         f"{t.get('name')}:{t.get('billing') or 'unset'}"
         for t in (settings.get("tiers") or [])
-        if str(t.get("billing") or "free") not in known_classes
+        if str(t.get("billing") or "unmetered").strip().lower() not in known_classes
     ]
     add("billing_classes_valid", "Every tier declares a known billing class",
         not bad_billing,
         ("unknown: " + ", ".join(bad_billing)) if bad_billing else "all declared",
         why=("An unknown or missing billing class is treated as free, so metered or plan usage is "
              "reported as costing nothing — the exact error that made paid work look free."),
-        fix="Set `billing` to free, metered or plan. free = no allowance; metered = billed in money; "
-            "plan = draws a subscription entitlement with no monetary value.",
+        fix="Set `billing` to unmetered, request_cap, usage_cap, metered or plan. unmetered = no "
+            "provider allowance at all (local); request_cap = a fixed request quota; usage_cap = a "
+            "token/usage quota; metered = billed in money; plan = a subscription entitlement with no "
+            "monetary value.",
         action={"kind": "goto", "payload": {"view": "config"}})
 
     # 13b-2. No tier may point at a retired profile. Matched as WHOLE alias names: the legitimate
@@ -2682,12 +2708,13 @@ def overview(basalt_online: bool | None = None,
     billing_by_tier: dict[str, str] = {}
     for t in (settings.get("tiers") or []):
         name = str(t.get("name"))
-        billing_by_tier[name] = str(t.get("billing") or ("metered" if t.get("paid") else "free"))
+        billing_by_tier[name] = normalize_billing(
+            t.get("billing") or ("metered" if t.get("paid") else "unmetered"))
     billing_by_tier.setdefault("sol", "plan")
 
     dispatch_totals = {t: n for t, n in tier_totals.items() if t != "sol"}
     metered_dispatches = sum(
-        n for t, n in dispatch_totals.items() if billing_by_tier.get(t, "free") == "metered"
+        n for t, n in dispatch_totals.items() if billing_by_tier.get(t, "unmetered") == "metered"
     )
     # PLAN WORK IS THE JUDGE. Sol never emits a `route` event, so summing dispatched tiers reported
     # plan=0 even with 20 gate calls in the ledger — a "0 where we know there is activity" number,
