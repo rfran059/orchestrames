@@ -2202,6 +2202,39 @@ class TestDashboardAggregate(unittest.TestCase):
         status = stores[0].quota_status("flint", cap)
         self.assertEqual(status["used"], cap)
 
+    def test_config_tab_renders_controls_instead_of_empty_sections(self) -> None:
+        """Static analysis cannot prove rendering; this ACTUALLY renders the view.
+
+        The blank-Config bug passed every structural check: the key strings were present, the jsxs
+        children were in props, and the guard was green — because `jsxs(type, props, key)` had been
+        handed the children array in the key slot. Only executing the component finds that class of
+        defect, so this renders ConfigView to static markup and counts what appears.
+
+        Skipped when the desktop app's node_modules is absent (CI without the Electron workspace).
+        """
+        root = Path(__file__).resolve().parent.parent
+        harness = root / "tests" / "render_config.cjs"
+        node = shutil.which("node")
+        nm = Path(r"C:\Users\rbf70\AppData\Local\hermes\hermes-agent\web\node_modules")
+        if not harness.exists() or not node or not nm.exists():
+            self.skipTest("node / react workspace unavailable")
+
+        env = dict(os.environ, HERMES_NODE_MODULES=str(nm))
+        proc = subprocess.run([node, str(harness)], capture_output=True, text=True,
+                              timeout=120, env=env)
+        self.assertEqual(proc.returncode, 0,
+                         f"render failed: {proc.stdout.strip()} {proc.stderr[-400:]}")
+        result = json.loads(proc.stdout.strip())
+
+        self.assertGreater(result["inputs"], 0, "no input control rendered")
+        self.assertGreater(result["selects"], 0, "no select rendered")
+        self.assertGreater(result["buttons"], 0, "no button rendered")
+        # The three sections that were shipped empty must actually contain controls.
+        for section in ("Routing", "Guardrails", "Telemetry"):
+            self.assertIn(section, result["sections"], f"{section} section did not render")
+        # A control bound to a field the payload lacks renders as "undefined".
+        self.assertFalse(result["leaks"], "a control rendered undefined/NaN — payload field missing")
+
     def test_desktop_plugin_uses_only_allowed_imports(self) -> None:
         """A runtime desktop plugin may import ONLY '@hermes/plugin-sdk' and 'react'.
 
