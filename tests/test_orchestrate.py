@@ -1567,6 +1567,42 @@ class TestDashboardAggregate(unittest.TestCase):
         self.assertFalse([k for k in rows if k[0] == "gone"],
                          "a tier the config no longer declares is still hidden")
 
+    def test_every_configured_tier_appears_in_routes_even_with_no_traffic(self) -> None:
+        """Routes is the inventory of where work CAN go, not a log of what already went.
+
+        A newly added or repointed tier was invisible until its first dispatch, which made it
+        impossible to confirm a config change had taken effect — exactly what happened after qwen4
+        moved to qwen4-35b-a3b-256k: the tier was live and correct, and absent from the table.
+        """
+        agg = self._agg()
+        settings = {
+            "tiers": [
+                {"name": "qwen4", "model": "qwen4-35b-a3b-256k", "provider": "custom:basalt"},
+                {"name": "swift", "model": "swift15-nvfp4-lamina-256k", "provider": "custom:basalt"},
+                {"name": "flint", "model": "recursive/flint-v1.1:free", "provider": "commandcode"},
+            ],
+        }
+        # One dispatch, to flint only.
+        ledger = [{"event": "route", "ts": 1000.0, "tier": "flint",
+                   "model": "recursive/flint-v1.1:free", "label": "flint:scout"}]
+        rows = {(r["tier"], r["model"]): r for r in agg._route_rows(ledger, settings)}
+
+        self.assertIn(("flint", "recursive/flint-v1.1:free"), rows)
+        self.assertEqual(rows[("flint", "recursive/flint-v1.1:free")]["dispatches"], 1)
+
+        # Unused but configured tiers must be present, at zero, marked as having no traffic.
+        for name, model in (("qwen4", "qwen4-35b-a3b-256k"),
+                            ("swift", "swift15-nvfp4-lamina-256k")):
+            self.assertIn((name, model), rows, f"{name} is configured and must be listed")
+            row = rows[(name, model)]
+            self.assertEqual(row["dispatches"], 0)
+            self.assertIs(row["has_traffic"], False)
+            self.assertTrue(row["model_current"])
+            self.assertIsNone(row["last_used"])
+
+        # And a configured tier must not be duplicated by the zero-fill.
+        self.assertEqual(len([k for k in rows if k[0] == "flint"]), 1)
+
     def test_desktop_plugin_uses_only_allowed_imports(self) -> None:
         """A runtime desktop plugin may import ONLY '@hermes/plugin-sdk' and 'react'.
 

@@ -1030,7 +1030,50 @@ def _route_rows(ledger: Iterable[Mapping[str, Any]],
                 None if settings is None else _tier_model(settings, row["tier"]) == row["model"]
             ),
         })
-    out.sort(key=lambda r: (-r["dispatches"], r["tier"]))
+    # Every CONFIGURED tier appears, even with zero dispatches. Routes is the inventory of where work
+    # CAN go, so a tier that has not been used yet is missing information, not noise: a newly added
+    # or newly repointed tier was invisible until its first dispatch, which made it impossible to
+    # confirm the config took effect. Zero rows carry `has_traffic: false`.
+    if settings is not None:
+        seen = {(r["tier"], r["model"]) for r in out}
+        for tier_cfg in (settings.get("tiers") or []):
+            name = str(tier_cfg.get("name") or "")
+            model = str(tier_cfg.get("model") or "")
+            if not name or (name, model) in seen:
+                continue
+            # A tier already represented must not gain an empty duplicate.
+            if any(r["tier"] == name and r["model"] == model for r in out):
+                continue
+            # Sol's row is built from GATE events by `_sol_route_row` and appended AFTER this
+            # function returns, so it can never be seen here. Skip it here and let the caller
+            # synthesise a zero-traffic judge row when there are no gate calls at all.
+            if name == "sol":
+                continue
+            out.append({
+                "tier": name,
+                "model": model,
+                "model_current": True,
+                "dispatches": 0,
+                "reroutes": 0,
+                "vision_reroutes": 0,
+                "overflows": 0,
+                "escalations": 0,
+                "last_used": None,
+                "top_label": "",
+                "has_traffic": False,
+            })
+
+    for r in out:
+        r.setdefault("has_traffic", bool(r.get("dispatches")))
+
+    # Live routes first, then by traffic. A zero-traffic row must never outrank a used one, but it
+    # should still sort above another tier's historical rows so the current picture reads top-down.
+    out.sort(key=lambda r: (
+        1 if r.get("model_current") is False else 0,
+        1 if not r.get("has_traffic") else 0,
+        -int(r.get("dispatches") or 0),
+        r["tier"],
+    ))
     return out
 
 
@@ -1968,7 +2011,21 @@ def overview(basalt_online: bool | None = None,
     # Sol never appears in a `route` event; its row is derived from gate calls so the judge is
     # visible in the same table as the workers, clearly marked as single-shot.
     sol_row = _sol_route_row(ledger)
+    if sol_row is None and any(str(t.get("name")) == "sol" for t in (settings.get("tiers") or [])):
+        # Configured but never called: still list it, at zero, so the table shows every route the
+        # config declares rather than only the ones that happen to have traffic.
+        sol_cfg = next(t for t in settings["tiers"] if str(t.get("name")) == "sol")
+        sol_row = {
+            "tier": "sol", "model": str(sol_cfg.get("model") or ""),
+            "dispatches": 0, "reroutes": 0, "vision_reroutes": 0, "overflows": 0,
+            "escalations": 0, "last_used": None, "top_label": "",
+            "single_shot": True, "counted_from": "gate_calls", "has_traffic": False,
+            "model_current": True,
+        }
     if sol_row is not None:
+        # `has_traffic` is derived here rather than inside _route_rows, because the judge row is
+        # appended after that function returns and would otherwise never be marked.
+        sol_row["has_traffic"] = bool(sol_row.get("dispatches"))
         routes = routes + [sol_row]
     # Sol's row counts gate calls, not dispatches. Summing it in inflated the dispatch total and the
     # free/paid split by every judge call, so single-shot rows are excluded here and reported apart.
