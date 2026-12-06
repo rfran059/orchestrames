@@ -2301,8 +2301,27 @@ class TestDashboardAggregate(unittest.TestCase):
             "if true; then git commit -m x; fi",
             "command git commit -m x",
             "(command git commit -m x)",
+            # Subcommands that CREATE a commit without the word "commit".
+            "git cherry-pick abc123",
+            "git revert HEAD",
+            "git am patch.mbox",
+            "git merge feature",
+            "git pull origin main",
+            "(git cherry-pick abc123)",
         ):
             self.assertTrue(is_git_commit(cmd, W), f"commit hidden by grouping: {cmd}")
+
+        # Every spelling that deliberately does NOT commit must stay allowed, or the gate is noise.
+        for cmd in (
+            "git cherry-pick -n abc123",
+            "git cherry-pick --no-commit abc123",
+            "git revert --no-commit HEAD",
+            "git merge --no-commit feature",
+            "git merge --no-ff feature",
+            "git merge --abort",
+            "git pull --ff-only",
+        ):
+            self.assertFalse(is_git_commit(cmd, W), f"non-committing form flagged: {cmd}")
         self.assertFalse(is_git_commit("git status", W), "a non-commit must not be flagged")
 
         for cmd in (

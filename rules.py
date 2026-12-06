@@ -156,6 +156,22 @@ def is_git_commit(command: str, wrapper_pattern: str = "") -> bool:
         if is_git_commit(payload, wrapper_pattern):
             return True
     cmd = _strip_shell_grouping(_unwrap_shell(command, wrapper_pattern))
+    # Subcommands that CREATE a commit without the word "commit": `git cherry-pick`,
+    # `git revert`, `git am`, and the merge-producing forms of `merge`/`pull`. Each has a documented
+    # way to NOT commit, and those spellings are excluded rather than refused — `git cherry-pick -n`
+    # stages without committing and must not trip a gate meant for commits.
+    if re.search(
+        r"(?i)(?:^|[;&|\n]\s*)\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*"
+        r"(?:(?:\S*/)?git(?:\.exe)?)\s+(?:cherry-pick|revert|am)\b[^\n]*",
+        cmd,
+    ) and not re.search(r"(?i)(?:^|\s)(?:-n|--no-commit)\b", cmd):
+        return True
+    if re.search(
+        r"(?i)(?:^|[;&|\n]\s*)\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*"
+        r"(?:(?:\S*/)?git(?:\.exe)?)\s+(?:merge|pull)\b[^\n]*",
+        cmd,
+    ) and not re.search(r"(?i)(?:^|\s)(?:--no-commit|--squash|--no-ff|--ff-only|--abort)\b", cmd):
+        return True
     return bool(
         re.search(
             r"(?i)(?:^|[;&|\n]\s*)\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*"
