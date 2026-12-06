@@ -2319,6 +2319,14 @@ class TestDashboardAggregate(unittest.TestCase):
         # A legitimate push must still pass, or the gate is merely broken.
         self.assertIsNone(push_authorization_problem("git push origin main", repo, sha))
 
+        # `git rebase --exec` runs a full shell command per commit: the payload is the operation.
+        self.assertTrue(is_git_commit('git rebase --exec "git commit --amend" HEAD~3', W),
+                        "a commit inside rebase --exec is still a commit")
+        self.assertTrue(is_git_push('git rebase --exec "git push --force" origin', W),
+                        "a push inside rebase --exec is still a push")
+        self.assertFalse(is_git_commit('git rebase --exec "npm test" HEAD~3', W),
+                         "an unrelated --exec payload must not be flagged")
+
     def test_desktop_plugin_uses_only_allowed_imports(self) -> None:
         """A runtime desktop plugin may import ONLY '@hermes/plugin-sdk' and 'react'.
 

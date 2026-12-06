@@ -132,9 +132,29 @@ def _strip_shell_grouping(command: str) -> str:
     return text
 
 
+#: `git rebase --exec "<payload>"` runs the payload once per commit in the range. The payload is a
+#: full shell command, so `git rebase --exec "git commit --amend" HEAD~3` commits without the word
+#: "commit" ever sitting at a segment start.
+_EXEC_PAYLOAD = re.compile(r"""(?i)--exec(?:=|\s+)(?:"([^"]*)"|'([^']*)'|(\S+))""")
+
+
+def _exec_payloads(command: str) -> list[str]:
+    """Shell payloads git will execute on our behalf (`rebase --exec`)."""
+    out = []
+    for m in _EXEC_PAYLOAD.finditer(command or ""):
+        payload = next((g for g in m.groups() if g), "")
+        if payload:
+            out.append(payload)
+    return out
+
+
 def is_git_commit(command: str, wrapper_pattern: str = "") -> bool:
     if not command:
         return False
+    # A payload handed to `git rebase --exec` is a command in its own right.
+    for payload in _exec_payloads(command):
+        if is_git_commit(payload, wrapper_pattern):
+            return True
     cmd = _strip_shell_grouping(_unwrap_shell(command, wrapper_pattern))
     return bool(
         re.search(
@@ -150,6 +170,9 @@ def is_git_commit(command: str, wrapper_pattern: str = "") -> bool:
 def is_git_push(command: str, wrapper_pattern: str = "") -> bool:
     if not command:
         return False
+    for payload in _exec_payloads(command):
+        if is_git_push(payload, wrapper_pattern):
+            return True
     cmd = _strip_shell_grouping(_unwrap_shell(command, wrapper_pattern))
     return bool(
         re.search(
