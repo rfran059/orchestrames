@@ -1986,7 +1986,7 @@ function ConfigView({ data, onSave }) {
                 jsx('div', { style: S.statLabel, children: 'Routing' }),
 
                 // primary label — what the Sol/primary tier is CALLED in this UI
-                jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: '8px' } }, [
+                jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: '8px' } , children: [
                   jsx('span', { style: { ...S.mono, width: '150px', flexShrink: 0 }, children: 'primary label' }),
                   jsx('input', {
                     type: 'text',
@@ -2001,10 +2001,10 @@ function ConfigView({ data, onSave }) {
                       opacity: draft.primary_label == null ? 0.45 : 1 },
                     children: saving === 'telemetry.primary_label' ? '…' : 'save',
                   }),
-                ]),
+                ]}),
 
                 // Basalt probe: the URL every dispatch gates on, and how long it may block for.
-                jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: '8px' } }, [
+                jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: '8px' } , children: [
                   jsx('span', { style: { ...S.mono, width: '150px', flexShrink: 0 }, children: 'basalt health url' }),
                   jsx('input', {
                     type: 'text',
@@ -2019,9 +2019,9 @@ function ConfigView({ data, onSave }) {
                       opacity: draft.health_url == null ? 0.45 : 1 },
                     children: saving === 'basalt_health_url' ? '…' : 'save',
                   }),
-                ]),
+                ]}),
 
-                jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: '8px' } }, [
+                jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: '8px' } , children: [
                   jsx('span', { style: { ...S.mono, width: '150px', flexShrink: 0 }, children: 'probe timeout (s)' }),
                   jsx('input', {
                     type: 'number', min: 0.05, max: 10, step: 0.05,
@@ -2038,11 +2038,11 @@ function ConfigView({ data, onSave }) {
                   }),
                   jsx('span', { style: { fontSize: '10px', color: C.muted },
                     children: 'every dispatch blocks up to this long' }),
-                ]),
+                ]}),
 
                 // The Basalt-OFFLINE fallback. Refused if it names a Basalt tier — that would route
                 // onto the thing that just failed.
-                jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: '8px' } }, [
+                jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: '8px' } , children: [
                   jsx('span', { style: { ...S.mono, width: '150px', flexShrink: 0 }, children: 'local offline →' }),
                   jsx('select', {
                     value: draft.local_offline ?? (c.local_offline_tier || ''),
@@ -2060,12 +2060,12 @@ function ConfigView({ data, onSave }) {
                   }),
                   jsx('span', { style: { fontSize: '10px', color: C.muted },
                     children: 'Basalt tiers are hidden on purpose' }),
-                ]),
+                ]}),
 
                 jsx('div', { style: { ...S.statLabel, marginTop: '4px' }, children: 'Guardrails' }),
 
                 // Probe TTL: how long a healthy/unhealthy verdict is reused before re-probing.
-                jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: '8px' } }, [
+                jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: '8px' } , children: [
                   jsx('span', { style: { ...S.mono, width: '150px', flexShrink: 0 }, children: 'probe ttl (s)' }),
                   jsx('input', {
                     type: 'number', min: 0, max: 3600, step: 1,
@@ -2082,9 +2082,9 @@ function ConfigView({ data, onSave }) {
                   }),
                   jsx('span', { style: { fontSize: '10px', color: C.muted },
                     children: '0 = re-probe every call' }),
-                ]),
+                ]}),
 
-                jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: '8px' } }, [
+                jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: '8px' } , children: [
                   jsx('span', { style: { ...S.mono, width: '150px', flexShrink: 0 }, children: 'ctx len in route' }),
                   jsx('input', {
                     type: 'checkbox',
@@ -2100,7 +2100,7 @@ function ConfigView({ data, onSave }) {
                   }),
                   jsx('span', { style: { fontSize: '10px', color: C.muted },
                     children: 'sends context_length with each route' }),
-                ]),
+                ]}),
 
                 jsx('div', { style: { ...S.statLabel, marginTop: '4px' }, children: 'Telemetry' }),
 
@@ -2118,7 +2118,7 @@ function ConfigView({ data, onSave }) {
                   jsxs('div', {
                     style: { display: 'flex', alignItems: 'center', gap: '8px' },
                     key,
-                  }, [
+                    children: [
                     jsx('span', { style: { ...S.mono, width: '150px', flexShrink: 0 }, children: label }),
                     jsx('input', {
                       type: 'number', min, max, step,
@@ -2133,7 +2133,8 @@ function ConfigView({ data, onSave }) {
                         opacity: draft[key] == null ? 0.45 : 1 },
                       children: saving === key ? '…' : 'save',
                     }),
-                  ])),
+                    ],
+                  })),
 
                 // Comma-separated pattern lists. Metred-vs-free is decided by these regexes, so a
                 // typo silently moves a model between billing classes.
@@ -2144,7 +2145,7 @@ function ConfigView({ data, onSave }) {
                   jsxs('div', {
                     style: { display: 'flex', alignItems: 'center', gap: '8px' },
                     key,
-                  }, [
+                    children: [
                     jsx('span', { style: { ...S.mono, width: '150px', flexShrink: 0 }, children: label }),
                     jsx('input', {
                       type: 'text',
@@ -2159,7 +2160,8 @@ function ConfigView({ data, onSave }) {
                         opacity: draft[key] == null ? 0.45 : 1 },
                       children: saving === key ? '…' : 'save',
                     }),
-                  ])),
+                    ],
+                  })),
 
                 // Tool allowlists, one tool per line. These decide what a child may call at all.
                 ...[
@@ -2169,7 +2171,7 @@ function ConfigView({ data, onSave }) {
                   jsxs('div', {
                     style: { display: 'flex', alignItems: 'flex-start', gap: '8px' },
                     key,
-                  }, [
+                    children: [
                     jsx('span', { style: { ...S.mono, width: '150px', flexShrink: 0 }, children: label }),
                     jsx('textarea', {
                       rows: 3,
@@ -2184,10 +2186,11 @@ function ConfigView({ data, onSave }) {
                         opacity: draft[key] == null ? 0.45 : 1 },
                       children: saving === key ? '…' : 'save',
                     }),
-                  ])),
+                    ],
+                  })),
 
                 // Compaction ratios. soft must stay under hard or the pair means nothing.
-                jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: '8px' } }, [
+                jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: '8px' } , children: [
                   jsx('span', { style: { ...S.mono, width: '150px', flexShrink: 0 }, children: 'soft / hard compact' }),
                   jsx('input', {
                     type: 'number', min: 0, max: 1, step: 0.01,
@@ -2215,11 +2218,11 @@ function ConfigView({ data, onSave }) {
                       opacity: draft.hard == null ? 0.45 : 1 },
                     children: saving === 'telemetry.hard_compact_ratio' ? '…' : 'save hard',
                   }),
-                ]),
+                ]}),
 
                 // Loop guard + escalation, the two switches that decide whether a stuck run retries
                 // forever or hands off.
-                jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } }, [
+                jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } , children: [
                   jsx('span', { style: { ...S.mono, width: '150px', flexShrink: 0 }, children: 'loop guard' }),
                   jsx('input', {
                     type: 'checkbox',
@@ -2235,9 +2238,9 @@ function ConfigView({ data, onSave }) {
                   }),
                   jsx('span', { style: { fontSize: '10px', color: C.muted },
                     children: 'blocks the next identical failing call' }),
-                ]),
+                ]}),
 
-                jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } }, [
+                jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } , children: [
                   jsx('span', { style: { ...S.mono, width: '150px', flexShrink: 0 }, children: 'task escalation' }),
                   jsx('input', {
                     type: 'checkbox',
@@ -2253,7 +2256,7 @@ function ConfigView({ data, onSave }) {
                   }),
                   jsx('span', { style: { fontSize: '10px', color: C.muted },
                     children: 'promotes a failed task one rung on retry' }),
-                ]),
+                ]}),
               ],
             }),
 

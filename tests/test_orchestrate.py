@@ -1997,6 +1997,123 @@ class TestDashboardAggregate(unittest.TestCase):
         # A legitimate push through a wrapper must still be allowed, or the gate is merely broken.
         self.assertIsNone(push_authorization_problem("bash -c 'git push origin main'", repo, sha))
 
+    def test_config_view_actually_renders_its_controls(self) -> None:
+        """Mentioning a key is not the same as RENDERING a control for it.
+
+        Every one of these shipped broken the same way: `jsxs(type, props, key)` takes the KEY as
+        its third argument, so passing the children array there produced an element with no content.
+        The section headings rendered and everything under them was blank — and the existing guard
+        passed, because it only checked that the key string appeared in a save() call.
+        """
+        root = str(Path(__file__).resolve().parent.parent)
+        if root not in sys.path:
+            sys.path.insert(0, root)
+        from orchestrate.dashboard import _aggregate as mod
+
+        ui = (Path(root) / "desktop" / "plugin.js").read_text(encoding="utf-8")
+
+        # jsxs must never be called with a bare array as the third argument: that is the KEY slot.
+        # Scan the balanced braces after the type instead of a fixed pattern, because the props
+        # object spans many lines and a naive regex silently matched nothing (verified by
+        # reinjecting the bug: it still passed).
+        # `jsxs(type, props, key)` takes the KEY as its third argument, so children MUST travel in
+        # props. Passing the array third put it in el.key and left props.children undefined — the
+        # element rendered with no content. Verified against the real react/jsx-runtime:
+        #   jsxs('div', {id:'x'}, ['CHILD'])  ->  el.key === 'CHILD', el.props.children === undefined
+        def _jsxs_without_children(text: str) -> list[int]:
+            out = []
+            for m in re.finditer(r"jsxs\(\s*'([a-z]+)'\s*,", text):
+                i = m.end()
+                while i < len(text) and text[i] != "{":
+                    i += 1
+                depth, j = 0, i
+                while j < len(text):
+                    if text[j] == "{":
+                        depth += 1
+                    elif text[j] == "}":
+                        depth -= 1
+                        if depth == 0:
+                            break
+                    j += 1
+                # Word boundary, not a substring: renaming the key to XCHILDREN must not satisfy
+                # this check (verified by reinjecting exactly that and watching it pass).
+                if not re.search(r"(?<![A-Za-z_])children\s*:", text[i:j + 1]):
+                    out.append(text[:m.start()].count("\n") + 1)
+            return out
+
+        bad = _jsxs_without_children(ui)
+        self.assertEqual(bad, [], f"jsxs() with no children in props (renders nothing): lines {bad}")
+
+        # Each editable key must reach either a literal save() or a table row that supplies the
+        # current value, so a control can be drawn from real config data.
+        invoked = set(re.findall(r"save\(\s*'([^']+)'", ui))
+        for m in re.finditer(r"\[\s*'([a-z_]+(?:\.[a-z_]+)*)'\s*,\s*'([^']+)'", ui):
+            tail = ui[m.end():m.end() + 90]
+            if re.match(r"\s*,\s*[\w.\[\]]+\s*,", tail):
+                invoked.add(m.group(1))
+        missing = [k for k in mod.SETTINGS_WRITE_INTENT["editable"] if k not in invoked]
+        self.assertEqual(missing, [], f"editable but no control can render: {missing}")
+
+        # And the panel must carry the data those controls read, or they render blank.
+        payload = agg_overview_keys = mod.overview(basalt_online=False)["config"]
+        self.assertIn("telemetry", payload, "controls need the telemetry map")
+        self.assertIn("basalt_health_url", payload)
+        self.assertIn("basalt_probe_timeout_s", payload)
+        self.assertIn("local_offline_tier", payload)
+        self.assertIn("edit_tools", payload)
+        self.assertIn("shell_tools", payload)
+
+    def test_push_requires_the_tree_that_was_committed(self) -> None:
+        """The push path compared branch SHAs only, so a post-commit edit rode an old approval.
+
+        `commit` bound `push_approved_sha` and nothing recorded what the tree looked like. A file
+        edited between commit and push was therefore authorised by a release that never saw it.
+        """
+        root = str(Path(__file__).resolve().parent.parent)
+        if root not in sys.path:
+            sys.path.insert(0, root)
+        from orchestrate import runtime as rt_mod
+
+        src = (Path(root) / "runtime.py").read_text(encoding="utf-8")
+        # The commit hook must RECORD a fingerprint, and the push path must COMPARE one.
+        self.assertIn("push_approved_fingerprint", src)
+        self.assertRegex(src, r"push_approved_fingerprint=committed_fp")
+        self.assertRegex(src, r"live_fp\s*!=\s*approved_fp")
+        self.assertIn("push_tree_changed", src)
+
+    def test_a_short_approval_sha_cannot_authorize_a_push(self) -> None:
+        """`head.startswith(approved)` accepted a one-character approval.
+
+        Any commit beginning with that character passed, so the SHA binding proved almost nothing.
+        A shorter genuine prefix is still legitimate, so the floor is 7 and the direction is strict.
+        """
+        root = str(Path(__file__).resolve().parent.parent)
+        if root not in sys.path:
+            sys.path.insert(0, root)
+        from orchestrate import rules
+
+        repo = self.tmp / "shafloor"
+        repo.mkdir()
+
+        def git(*args):
+            return subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True, text=True)
+
+        git("init", "-q", "-b", "main")
+        git("config", "user.email", "t@t.t")
+        git("config", "user.name", "t")
+        (repo / "a.py").write_text("x = 1\n", encoding="utf-8")
+        git("add", "-A")
+        git("commit", "-qm", "one")
+        head = git("rev-parse", "HEAD").stdout.strip()
+
+        self.assertIsNone(rules.push_authorization_problem("git push origin main", str(repo), head))
+        self.assertIsNone(rules.push_authorization_problem("git push origin main", str(repo), head[:7]))
+        # Too short to identify a commit.
+        self.assertIsNotNone(rules.push_authorization_problem("git push origin main", str(repo), head[:4]))
+        self.assertIsNotNone(rules.push_authorization_problem("git push origin main", str(repo), head[:1]))
+        # Not this commit.
+        self.assertIsNotNone(rules.push_authorization_problem("git push origin main", str(repo), head + "ffff"))
+
     def test_desktop_plugin_uses_only_allowed_imports(self) -> None:
         """A runtime desktop plugin may import ONLY '@hermes/plugin-sdk' and 'react'.
 

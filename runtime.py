@@ -249,6 +249,26 @@ class OrchestrateRuntime:
                     conv_id=conv_id,
                 )
                 return {"action": "block", "message": f"Blocked by orchestrate release gate: {problem}"}
+
+            # The tree must still be the one that was committed. A file edited between commit and
+            # push used to ride an old approval: the push path compared branch SHAs only, so the
+            # reviewed content and the pushed content could differ.
+            approved_fp = str(conv.get("push_approved_fingerprint") or "")
+            if approved_fp:
+                _, live_fp = gitstate.compute_diff_fingerprint(repo_hint)
+                if live_fp and live_fp != approved_fp:
+                    msg = (
+                        "Blocked by orchestrate release gate: the working tree changed AFTER the "
+                        "released commit, so what would be pushed is not what was reviewed. Commit "
+                        "the change and release it with sol_check."
+                    )
+                    self.store.append_ledger(
+                        "block", reason="push_tree_changed", tool="terminal",
+                        command=cmd[:160], conv_id=conv_id,
+                    )
+                    self.store.update_conv(conv_id, push_approved_sha=None,
+                                           push_approved_fingerprint=None)
+                    return {"action": "block", "message": msg}
             return None
 
         release_fp = conv.get("release_fingerprint")
@@ -322,10 +342,16 @@ class OrchestrateRuntime:
                 repo_hint = conv.get("release_repo_path")
                 sha = gitstate.rev_parse_head(repo_hint)
                 if sha:
+                    # Remember what the tree looked like when it was COMMITTED, so the push can
+                    # confirm nothing changed afterwards. Without this, a file edited between commit
+                    # and push rode an approval for a tree nobody reviewed — the push path only
+                    # compared branch SHAs.
+                    _, committed_fp = gitstate.compute_diff_fingerprint(repo_hint)
                     self.store.update_conv(
                         conv_id,
                         committed_after_release=True,
                         push_approved_sha=sha,
+                        push_approved_fingerprint=committed_fp,
                         release_verdict=None,
                         release_fingerprint=None,
                     )

@@ -238,9 +238,11 @@ def push_authorization_problem(command: str, repo_hint: str | None, approved_sha
             head = gitstate.rev_parse_head(repo_hint)
             if not head:
                 return "the released repository has no HEAD commit to verify against the release"
-        # approved_sha is a full SHA recorded after commit; accept a prefix of it (short SHAs are
-        # legitimate) but never accept a value that merely shares a prefix going the other way.
-        if not (head == approved_sha or head.startswith(approved_sha)):
+        # approved_sha must be a prefix of the ACTUAL head, minimum 7 chars. The old check was
+        # `head.startswith(approved_sha)`, which accepted a one-character approval. Comparing the
+        # other way too would be worse: `real_head + "ffff"` is not the pushed commit, and accepting
+        # it authorizes a SHA the release never saw.
+        if len(approved_sha) < 7 or not head.startswith(approved_sha):
             return (
                 f"the released commit is {approved_sha[:12]}, but "
                 f"{'`' + branch + '` points at ' if branch else 'HEAD is '}{head[:12]}. "
