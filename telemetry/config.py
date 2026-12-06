@@ -58,9 +58,9 @@ class TelemetryConfig:
 
     # Ordered delegation tiers from cheapest -> strongest for task-level escalation.
     # Never includes Sol (Sol stays strictly single-shot via sol_plan / sol_check).
-        # swiftx1 IS on the ladder so a task routed there can still escalate, but it is a SIBLING of
-    # qwen4x4 (same box, bigger window) and `next_tier` steps over it: a failure climbs provider,
-    # not window.
+    # flint and swift are NOT rungs. flint is an equal-intelligence ALTERNATIVE to qwen4 (offline
+    # fallback / light parallelism), and swift is the same local box. `next_tier` climbs provider-
+    # side, so a local failure lands on beam.
     # Failure climbs PROVIDER, not profile. qwen4 and swift are the same box and mutually exclusive
     # (one profile resident at a time), so escalating a failed qwen4 task onto swift would spend the
     # retry on the very hardware that just failed — and, because the rig is busy, the second call

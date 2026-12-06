@@ -1431,7 +1431,7 @@ BANNED_ALIASES_FOR_DASHBOARD: frozenset[str] = frozenset({
 def _capacity_view(settings: Mapping[str, Any]) -> dict[str, Any]:
     """How much parallel work can actually run, and where it goes when the local rig is full.
 
-    THE LOCAL PROFILE IS EXCLUSIVE. Basalt loads ONE model pack at a time, so `qwen4` (4 slots) and
+    THE LOCAL PROFILE IS EXCLUSIVE. Basalt loads ONE model pack at a time, so `qwen4` (1 slot) and
     `swift` (1 slot) are alternatives, not additive: the local ceiling is 4 OR 1 depending on which
     profile is resident, never 5. Summing channels across Basalt tiers overstated capacity and was
     the wording that told the user "5 run at once locally" when 4 is the most the rig can do.

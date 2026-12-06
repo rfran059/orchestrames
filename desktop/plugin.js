@@ -2261,7 +2261,7 @@ function ConfigView({ data, onSave }) {
             }),
 
             // Capacity, stated as the hardware behaves. Basalt loads ONE profile at a time, so
-            // qwen4 (4 slots) and swift (1 slot) are alternatives — never additive, and never both
+            // qwen4 and swift are one slot each, resident one at a time — alternatives, not additive
             // in flight. Flint is a different provider and may run alongside qwen4 freely.
             cap && jsxs('div', {
               style: { display: 'flex', flexDirection: 'column', gap: '5px',

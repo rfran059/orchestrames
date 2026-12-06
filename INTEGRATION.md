@@ -1,15 +1,15 @@
-# orchestrate v3.0: Integration Guide (5-Tier Routing + Gates + Telemetry & Desktop Chip)
+# orchestrate v3.1: Integration Guide (6-Tier Routing + Gates + Telemetry & Desktop Chip)
 
 This document is for whoever installs and verifies the v3 plugin in Hermes Agent (Windows / Linux / macOS).
 
-## 1. 5-Tier Architecture & Verified Context Windows
+## 1. 6-Tier Architecture & Verified Context Windows
 
 All models run on Hermes's native default **medium** thinking (no `reasoning_effort` flags set).
 
 | Tier | Role (`agent_role`) | Model ID | Context Window | Behavior |
 |---|---|---|---|---|
-| **0: Local** | `scout`, `worker` | `qwen4-35b-a3b-np4-512k` | `524,288` (×4 slots, shared pool) | Read-only research, explicitly mapped edits. Image input only when the resident model supports it (probed live, not assumed). Auto-probed at `http://127.0.0.1:8081/v1/models`. `channels` must equal the engine's `max-running`. |
-| **1: Free Coder** | `coder` (+ `worker`, `scout` when Basalt offline) | `recursive/flint-v1.1:free` | `262,144` | Multi-turn coding loops, tests, lint/build fixes, simple bugs. **Also the default home for Basalt's work when Basalt is down** — same intelligence class, 4x the context. **Text only** |
+| **0: Local** | `scout`, `worker`, `coder` | `qwen4-35b-a3b-256k` | `262,144` (1 slot) | Read-only research, explicitly mapped edits, ordinary coding. `swift15-nvfp4-lamina-256k` is the same box and the same 262,144 — an alternative worker (smarter, slower), resident ONE at a time. Image input from whichever profile is live. Auto-probed at `http://127.0.0.1:8081/v1/models`. `channels` must equal the engine's `max-running`. |
+| **1: Free Fallback** | `scout`, `worker`, `coder` (only when Basalt is offline or full) | `recursive/flint-v1.1:free` | `262,144` | The local model's equal-intelligence ALTERNATIVE, never its superior: same 262,144 context, and its 1000/month cap counts API REQUESTS. **Text only** |
 | **2: Free Thinker** | `thinker` only | `reflection/beam-contributor:free` | `1,000,000` | **Reserved** for work the small models cannot hold: long-context synthesis, multi-file refactors, cross-module reasoning. Not a bigger box for cheap work. **Text only** |
 | **3: Paid Core** | Main session + `specialist`, `reviewer` | `deepseek/deepseek-v4.1-flash` | `1,000,000` | Orchestrator, hardest thinking before Sol, vision/UI, escalations, adversarial review |
 | **4: Gate Judge** | `sol_plan`, `sol_check` | `gpt-6.2-sol` | `1,050,000` | Single-shot budgeted plan, deadlock, and fingerprinted release gates (DeepSeek fallback when budget spent **or the plan's Sol quota is exhausted**) |
@@ -24,7 +24,7 @@ Parallel subagents are capped at **8** (`delegation.max_concurrent_children: 8` 
 1. **Raw Token & Cache Telemetry Ledger (`telemetry/ledger.py`)**: Tracks `in_new`, `cache_read`, `cache_write`, `out`, `reasoning`, subagent task pass rates, `% non-Sol`, and `% local/free (non-Sol & non-DeepSeek)` across Session and rolling 24h windows. Persists counters-only (never prompts or tool payloads) to size-rotated `telemetry.jsonl`.
 2. **Cache-Aware Compaction (`telemetry/compaction.py`)**: Registers `ContextEngine` `orchestrate_cache_aware` wrapping Hermes's built-in `ContextCompressor`. Defers soft-threshold compaction (`0.72`) while the prompt cache is warm (`< 300s`), while still compacting immediately at the hard ceiling (`0.88`) or once TTL cools.
 3. **Quality-Preserving Loop Guard (`telemetry/loop_guard.py`)**: Blocks repeated identical failing tool calls (`3x`) and `A -> B -> A -> B` failing oscillations without ever downgrading the orchestrator model.
-4. **Task-Level-Only Escalation (`telemetry/escalation.py`)**: Wired directly into `OrchestrateDelegationProvider.route_task()`. Only promotes failed delegated tasks up `local -> flint -> beam -> deepseek` on retry (never triggers on single tool failures, never auto-escalates to Sol).
+4. **Task-Level-Only Escalation (`telemetry/escalation.py`)**: Wired directly into `OrchestrateDelegationProvider.route_task()`. Only promotes failed delegated tasks up `qwen4 -> beam -> deepseek` on retry (flint is not a rung: it is an alternative to qwen4, so a failure climbs provider-side) (never triggers on single tool failures, never auto-escalates to Sol).
 5. **CLI & Desktop Observability (`telemetry/commands.py`, `telemetry/bridge.py`, `desktop/plugin.js`)**: Adds `/tokens [session|24h|reset]` and `/orchestrate tokens`, REST routes (`GET /api/plugins/orchestrate/telemetry`, `POST /api/plugins/orchestrate/reset`), throttled live `telemetry.updated` broadcasts, and a zero-build ESM Desktop status-bar chip.
 
 ## 3. File Inventory
@@ -33,7 +33,7 @@ Parallel subagents are capped at **8** (`delegation.max_concurrent_children: 8` 
 |---|---|
 | `plugin.yaml` | Manifest declaring exact `provides_tools` (4) and `provides_hooks` (11) |
 | `__init__.py` | `register(ctx)` wiring delegation, telemetry, compaction, health monitor, aux tasks, tools, hooks, `/orchestrate`, `/tokens`, skill |
-| `settings.py` | 5-tier defaults, exact model IDs, verified context lengths, offline reroute maps |
+| `settings.py` | 6-tier defaults, exact model IDs, verified context lengths, offline reroute maps |
 | `health.py` | Fast, thread-safe, TTL-cached HTTP health probe for Basalt |
 | `schemas.py` | Tool schemas and structured JSON verdict schemas |
 | `delegation.py` | `OrchestrateDelegationProvider` (live Basalt probe, offline auto-reroute, task-level escalation, blocks Sol) |
@@ -46,7 +46,7 @@ Parallel subagents are capped at **8** (`delegation.max_concurrent_children: 8` 
 | `telemetry/*` | `config.py`, `ledger.py`, `loop_guard.py`, `compaction.py`, `escalation.py`, `bridge.py`, `commands.py`, `__init__.py` |
 | `desktop/plugin.js` | Zero-build ESM status-bar chip + hover/click popover for Hermes Desktop |
 | `dashboard/manifest.json` + `dashboard/plugin_api.py` | The REST backend the chip actually talks to (`/api/plugins/orchestrate/{telemetry,reset}`); `PluginContext` has no `register_routes`, so this file — not `bridge.register_routes` — is what mounts on this host |
-| `skills/orchestrate/SKILL.md` | Full 5-tier + v3 guardrails playbook |
+| `skills/orchestrate/SKILL.md` | Full 6-tier + v3 guardrails playbook |
 | `config.example.yaml` | Ready-to-merge Windows Hermes config |
 | `tests/test_orchestrate.py` | Offline unit test suite covering v2 + v3 features (stdlib only) |
 
@@ -81,7 +81,7 @@ hermes plugins doctor   "<plugins>/orchestrate" --ci
 |---|---|---|
 | Command Code provider | `custom:command_code` | `commandcode` (`custom:command_code` does not exist) |
 | DeepSeek model id | `CommandCode/deepseek/deepseek-v4.1-flash` | `deepseek/deepseek-v4.1-flash` (the prefixed id returns HTTP 400) |
-| Basalt model id | `qwen4-35b-a3b-np4-512k` | must match an id in `/v1/models` exactly (a `basalt/` prefix 404s) |
+| Basalt model id | `qwen4-35b-a3b-256k` / `swift15-nvfp4-lamina-256k` | must match an id in `/v1/models` exactly (a `basalt/` prefix 404s) |
 | Flint / Beam provider | `openrouter` | `commandcode` |
 | Flint / Beam images | (not stated) | **Text-only** — no image input |
 | Sol | `OPENAI_API_KEY` | `openai-codex` OAuth (`gpt-6.2-sol` is not in the Command Code plan) |

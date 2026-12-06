@@ -37,7 +37,7 @@ class TaskEscalationTracker:
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
     @staticmethod
-    def _tier_from_label(label: str | None, fallback: str = "qwen4x4") -> str:
+    def _tier_from_label(label: str | None, fallback: str = "qwen4") -> str:
         if not label:
             return fallback
         head = str(label).split("(", 1)[0].split(":", 1)[0].strip().lower()
@@ -70,7 +70,7 @@ class TaskEscalationTracker:
         label = str(self._pick(kwargs, "label", "route_label", "child_role", "agent_role") or role or "subagent")
         tier = str(
             self._pick(kwargs, "tier")
-            or self._tier_from_label(label, fallback="qwen4x4")
+            or self._tier_from_label(label, fallback="qwen4")
         )
         goal = str(self._pick(kwargs, "child_goal", "goal") or "")
         if not child_id:
@@ -137,7 +137,7 @@ class TaskEscalationTracker:
                     self._pick(kwargs, "tier")
                     or self._tier_from_label(route_label, fallback="")
                     or role
-                    or "qwen4x4"
+                    or "qwen4"
                 )
                 fp = self.fingerprint(
                     self._pick(kwargs, "child_goal", "goal"),
@@ -171,10 +171,9 @@ class TaskEscalationTracker:
         that role's default tier first. It must never fall through to the END of the ladder, which
         would silently jump a local failure straight to the most expensive tier.
 
-        SIBLING tiers are skipped. ``qwen4x4`` (128k, 4 channels) and ``swiftx1`` (256k, 1 channel)
-        are the same local box; one escalates to the other for a bigger WINDOW, never because the
-        first failed. Retrying a crashed local model on the other local model would burn a slot on the
-        same hardware that just failed, so a failure climbs to ``flint``.
+        SIBLING tiers are skipped. ``qwen4`` and ``swift`` are two 262,144-context profiles on the
+        SAME local box; neither is a bigger window for the other, and a failure of one is not fixed
+        by the other — it climbs PROVIDER-side to ``beam`` instead.
         """
         ladder = self._config.escalation_ladder
         tier = str(current_tier or "").strip().lower()

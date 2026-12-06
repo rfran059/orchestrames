@@ -346,8 +346,8 @@ def build_turn_context(
         local_line = (
             f"Local Basalt: OFFLINE ({settings.basalt_health_url} not responding) — "
             f"skip local; by DEFAULT Basalt's work (read-only research, mapped edits) runs on free "
-            f"Flint (`scout`/`worker`/`coder`, 262k) — same intelligence class, 4x the context. "
-            "Beam (`thinker`, 1M) is reserved for long-context synthesis and multi-file reasoning. "
+            "Flint (`scout`/`worker`/`coder`, 262k) — an ALTERNATIVE to qwen4 at the same intelligence "
+            "class. Beam (`thinker`, 1M) is reserved for long-context synthesis and multi-file reasoning. "
             "Check /orchestrate probe for the routes actually in force; `offline_role_tiers` can override."
         )
 

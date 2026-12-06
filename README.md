@@ -1,6 +1,6 @@
 # orchestrames
 
-A 5-tier routing, gating and telemetry plugin for [Hermes Agent](https://hermes-agent.nousresearch.com/docs).
+A 6-tier routing, gating and telemetry plugin for [Hermes Agent](https://hermes-agent.nousresearch.com/docs).
 
 It splits model work across a ladder that starts cheap and local, and only escalates when a task
 genuinely needs a bigger model — plus a single optional judge gate before commits, and raw token
@@ -24,12 +24,12 @@ local (Qwen-class, free)  ->  flint (small, 262k, free)  ->  beam (large, 1M, fr
 **The ladder runs low intelligence first.** The whole point is that cheap work stays cheap. Beam is
 not a bigger box for research — it is reserved for work the small models structurally cannot hold.
 
-### qwen4 OR swift — never both
+### qwen4 OR swift — one resident at a time
 
-**Basalt loads one model pack at a time.** These two tiers are therefore **mutually exclusive**, not
-additive, and **each runs ONE task at a time** — the concurrent local ceiling is **1**, not 4 and not
-5. Dispatch must not target both in the same batch, and a second simultaneous call to whichever is
-resident does not queue: it fails on the KV pool.
+**Basalt holds one model pack resident at a time.** These two tiers are therefore alternatives, not
+additive, and **each runs ONE task at a time** — the concurrent local ceiling is **1**. Dispatch must
+not alternate them in one batch: each switch is a ~20-25s reload, and a second simultaneous call to
+whichever is resident queues behind that single slot rather than running in parallel.
 
 A request for the non-resident model **does swap it in** — re-measured on this host, `swift ->
 qwen4 -> swift` all returned `HTTP 200` at 24.8s / 19.9s / 24.5s. What makes it dangerous is not
@@ -60,7 +60,7 @@ endpoint is down, so an image task lands on `deepseek` instead of failing.
 
 Basalt is probed live at `http://127.0.0.1:8081/v1/models` before every turn and before every local
 dispatch. When it is down, Basalt's work does **not** escalate: by default `scout` and `worker`
-reroute to **Flint**, the same intelligence class with 4× the context. Beam's task class is
+reroute to **Flint**, the same intelligence class and the same 262,144 context. Beam's task class is
 unaffected. The map is configurable (`offline_role_tiers`) and `/orchestrate probe` always reports
 the routes actually in force.
 
@@ -162,7 +162,7 @@ the host-specific provider/endpoint corrections, and the smoke test.
 Standard library only, no network, no API keys:
 
 ```bash
-python -m unittest discover -s tests -q     # 52 tests
+python -m unittest discover -s tests -q     # 153 tests
 ```
 
 ## Layout

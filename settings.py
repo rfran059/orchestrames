@@ -11,7 +11,7 @@ from typing import Any
 #    COMMANDCODE_API_KEY). There is no `custom:command_code` entry, and the vendor-prefixed
 #    `CommandCode/...` ids are rejected by the endpoint with 400 "not supported".
 #  * Basalt is the named custom provider `custom:basalt` and takes BARE model ids
-#    (`swift15-iq3_xxs-np8-65k`); a `basalt/` prefix 404s.
+#    (`qwen4-35b-a3b-256k`); a `basalt/` prefix 404s.
 #  * Recursive Flint 1.1 and Reflection Beam 1.0 Contributor are served by Command Code
 #    (not OpenRouter) and are text-only — see `VISION_CAPABLE_TIERS`.
 DEFAULT_TIERS: list[dict[str, Any]] = [
@@ -128,7 +128,7 @@ BASALT_PROVIDER = "custom:basalt"
 # climbs to a different provider instead of the other local model.
 #
 # MORE IMPORTANTLY, THEY ARE MUTUALLY EXCLUSIVE AT RUNTIME. The rig holds exactly ONE profile at a
-# time: issuing a request for the non-resident model does not swap, it fails. Measured directly on
+# time: issuing a request for the non-resident model DOES swap it in, at ~20-25s per switch.
 # this host — with swift resident, a qwen4 request returned
 #   HTTP 500 "the KV pool has no room for this prompt (no running slot to preempt)"
 # after 21 seconds. So dispatch must never target both at once, and a retry must never bounce from
@@ -201,7 +201,7 @@ VISION_CAPABLE_TIERS: tuple[str, ...] = ("qwen4", "swift", "deepseek")
 
 # Vision-capable tier a text-only tier falls back to when a task carries images. DeepSeek is
 # preferred (1M ctx, so a Beam-sized task keeps its window). Basalt tiers may map to each other so a
-# 256k image task is not down-scoped to 128k when Swift is online.
+# 256k image task is not down-scoped to a smaller window when Swift is online.
 VISION_FALLBACK_TIER: dict[str, str] = {
     # Cheapest vision-capable destination first. deepseek (Flash) is the paid fallback and the only
     # vision-capable paid tier — a reroute must never pick a costlier model on its own.

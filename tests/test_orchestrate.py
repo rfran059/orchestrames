@@ -2114,6 +2114,52 @@ class TestDashboardAggregate(unittest.TestCase):
         # Not this commit.
         self.assertIsNotNone(rules.push_authorization_problem("git push origin main", str(repo), head + "ffff"))
 
+    def test_no_shipped_text_asserts_something_we_disproved(self) -> None:
+        """Docs drift silently; only a mechanical scan keeps them honest.
+
+        Every claim below HAS been wrong here at least once, and each was repeated across README,
+        INTEGRATION.md, the playbook, the config template and the banner copy. Prose is verified by
+        no other test, so a stale sentence ships forever.
+        """
+        root = Path(__file__).resolve().parent.parent
+        docs = ["README.md", "INTEGRATION.md", "skills/orchestrate/SKILL.md", "config.example.yaml"]
+
+        banned = [
+            (r"does not swap it", "the profiles DO swap, ~20-25s per switch"),
+            (r"4x the context", "flint has the SAME 262,144 context"),
+            (r"4.u00d7 the context", "flint has the SAME 262,144 context"),
+            (r"\b4 slots\b", "each local tier has 1 channel"),
+            (r"\b8 lanes\b", "Basalt runs ONE profile at a time"),
+            (r"\b5-tier\b", "there are six tiers"),
+            # A test count in prose goes stale every time a test is added, so assert there IS a count
+            # rather than pinning it — and check it against the real number at the end of this test.
+            (r"qwen4-35b-a3b-np4-512k", "that profile is retired"),
+            (r"no running slot to preempt", "that 500 came from a different engine config"),
+        ]
+        problems = []
+        for rel in docs:
+            path = root / rel
+            if not path.exists():
+                continue
+            text = path.read_text(encoding="utf-8", errors="replace")
+            for pat, why in banned:
+                for m in re.finditer(pat, text):
+                    line = text[:m.start()].count("\n") + 1
+                    problems.append(f"{rel}:{line} {pat!r} -- {why}")
+        self.assertEqual(problems, [], "stale claim shipped in docs:\n  " + "\n  ".join(problems[:12]))
+
+        # The test count in README must be the real one. Pin it mechanically instead of trusting a
+        # human to bump it: a stale "N tests" is a small lie that makes the whole document suspect.
+        readme = (root / "README.md").read_text(encoding="utf-8")
+        quoted = re.search(r"#\s*(\d+)\s+tests", readme)
+        self.assertIsNotNone(quoted, "README should quote the suite size")
+        collected = len(unittest.defaultTestLoader.loadTestsFromName(
+            "tests.test_orchestrate")._tests) if False else None
+        loader_suite = unittest.defaultTestLoader.discover(str(Path(root) / "tests"))
+        actual = loader_suite.countTestCases()
+        self.assertEqual(int(quoted.group(1)), actual,
+                         f"README says {quoted.group(1)} tests, suite has {actual}")
+
     def test_desktop_plugin_uses_only_allowed_imports(self) -> None:
         """A runtime desktop plugin may import ONLY '@hermes/plugin-sdk' and 'react'.
 

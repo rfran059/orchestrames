@@ -1,6 +1,6 @@
 ---
 name: orchestrate
-description: 5-tier orchestration playbook (v3) — DeepSeek orchestrator/specialist/reviewer, live-probed 8-lane local Basalt, free Flint 1.1 (262k) & Beam 1.0 Contributor (1M), budgeted GPT 6.2 Sol gates, plus cache-aware compaction, loop guard, task-level escalation, and /tokens telemetry.
+description: 6-tier orchestration playbook (v3) — DeepSeek orchestrator/specialist/reviewer, live-probed single-slot local Basalt (qwen4/swift), free Flint 1.1 (262k) as an equal-intelligence alternative & Beam 1.0 Contributor (1M), budgeted GPT 6.2 Sol gates, plus cache-aware compaction, loop guard, task-level escalation, and /tokens telemetry.
 ---
 
 # Orchestrate Playbook (v3 — 5-Tier Stack + Guardrails)
@@ -35,7 +35,7 @@ The Flint 1.1 and Beam 1.0 Contributor APIs **do not accept image input**. Never
 
 Before every turn and before any local (`qwen4`/`swift`) dispatch, the plugin probes `http://127.0.0.1:8081/v1/models`:
 - **When Basalt is ONLINE:** `scout`, `worker`, and `coder` all run locally (up to 8 assigned, but ONE slot, so they queue). Scout/worker get read-only research and explicitly mapped edits; coder takes ordinary multi-turn coding, tests, and lint/build fixes. Flint is the local model's OVERFLOW, not a specialty tier — it carries this same work only when Basalt is offline or full. Hand open-ended architecture and cross-module reasoning to `thinker` (Beam).
-- **When Basalt is OFFLINE:** Basalt-class roles land on **Flint** (`scout`/`worker`/`coder`, 262k ctx), the same intelligence class as the local model with 4x the context. Keep **Beam** (`thinker`, 1M) for what genuinely needs it: long-context synthesis, multi-file refactors, cross-module reasoning. Never route cheap research or mapped edits to Beam. `offline_role_tiers` can override this map; run `/orchestrate probe` to see the routes actually in force.
+- **When Basalt is OFFLINE:** Basalt-class roles land on **Flint** (`scout`/`worker`/`coder`, 262k ctx), the same intelligence class and the same context as the local model. Keep **Beam** (`thinker`, 1M) for what genuinely needs it: long-context synthesis, multi-file refactors, cross-module reasoning. Never route cheap research or mapped edits to Beam. `offline_role_tiers` can override this map; run `/orchestrate probe` to see the routes actually in force.
 
 ## What this plugin cannot do (read before trusting the gate)
 

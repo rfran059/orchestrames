@@ -199,7 +199,7 @@ class OrchestrateCommand:
         """Per-tier lifetime dispatch counts, named from the CONFIGURED ladder.
 
         The counter was hardcoded as `local/flint/beam/deepseek`, so once the local tiers were
-        renamed to qwen4x4/swiftx1 every local dispatch vanished from this line and `local` reported
+        renamed (local -> qwen4/qwen4x4, and later to qwen4) every local dispatch vanished and 0 was reported
         0 forever. Retired names are folded into their current tier so historical counts are not
         lost, and only tiers with traffic are listed to keep the line short.
         """
@@ -232,7 +232,7 @@ class OrchestrateCommand:
         """How many channels the local engine serves for this tier.
 
         Not `max_parallel_subagents`: that is how many children the AGENT may run, not how many
-        slots the engine has. Conflating them reported a 4-slot Basalt as 8 lanes.
+        slots the engine has. Conflating them reported the assigned-child cap as local parallelism.
 
         A single-channel tier reports 1. Otherwise the tier's own `channels`/`slots` key wins, then
         the tier-name convention (``qwen4`` -> 4), then the configured `qwen4_channels`.
