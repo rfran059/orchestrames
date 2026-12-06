@@ -186,6 +186,14 @@ class TaskEscalationTracker:
             role_tier = ROLE_DEFAULT_TIERS.get(tier)
             if role_tier:
                 tier = canonical_tier(role_tier)
+        if tier == "flint" and "flint" not in ladder:
+            # flint is the OFFLINE / parallelism ALTERNATIVE to the local tiers, not a rung. A task
+            # that fails there still has to be retried somewhere, and the honest place is the next
+            # rung ABOVE the local tier it stands in for — beam — not another local model.
+            # Without this, `flint` was an unknown tier and next_tier() returned None, so a failed
+            # flint task was never retried at all.
+            after_local = [r for r in ladder if r != "qwen4" and r != "swift"]
+            return after_local[0] if after_local else None
         if tier not in ladder:
             # A sibling that is deliberately OFF the ladder. `swift` is not a rung — it is an
             # alternative worker class, chosen rather than escalated into — but a FAILED swift task

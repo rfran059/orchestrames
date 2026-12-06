@@ -35,9 +35,16 @@ def _month_key(now: dt.datetime | None = None) -> str:
     """Key for the billing cycle containing *now*, e.g. ``2026-12``.
 
     The key is still a month (the per-month counters are keyed that way), but the cycle it names runs
-    from the reset day, not from the 1st.
+    from the reset day, not from the 1st — so a date BEFORE the reset day belongs to the PREVIOUS
+    month's cycle. Keying it as the calendar month put 1-3 December in bucket ``2026-12`` while the
+    dashboard counted the same dispatch in the cycle starting ``2026-11-04``: the reservation counter
+    and the ledger disagreed about which cycle a request belonged to, and `max()` mixed the two.
     """
     now = now or _utc_now()
+    if now.day < BILLING_RESET_DAY:
+        # Roll back into the cycle that began last month.
+        prev = now.replace(day=1) - dt.timedelta(days=1)
+        return prev.strftime("%Y-%m")
     return now.strftime("%Y-%m")
 
 
@@ -69,18 +76,21 @@ def _next_month_start(now: dt.datetime | None = None) -> str:
 
 
 def _month_start_after(month_key: str) -> str:
-    """The first day of the month AFTER ``month_key`` (``YYYY-MM``).
+    """The RESET DAY of the month AFTER ``month_key`` (``YYYY-MM``).
 
     ``resets`` used to be computed from *now* even when an explicit ``month`` was supplied, so a
     caller asking about ``2027-01`` was told it resets on 2027-01-01 — a date already gone.
+
+    It also returned the 1st. Every provider here resets on the 4th, so the label was three days
+    early and would have told an operator they had headroom they did not have.
     """
     try:
         year, month = (int(p) for p in str(month_key).split("-")[:2])
     except (TypeError, ValueError):
         return _next_month_start()
     if month == 12:
-        return f"{year + 1:04d}-01-01"
-    return f"{year:04d}-{month + 1:02d}-01"
+        return f"{year + 1:04d}-01-{BILLING_RESET_DAY:02d}"
+    return f"{year:04d}-{month + 1:02d}-{BILLING_RESET_DAY:02d}"
 
 
 #: Public alias: the reset date is useful to commands and to status output.

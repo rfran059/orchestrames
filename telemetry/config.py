@@ -65,7 +65,9 @@ class TelemetryConfig:
     # (one profile resident at a time), so escalating a failed qwen4 task onto swift would spend the
     # retry on the very hardware that just failed — and, because the rig is busy, the second call
     # 500s on the KV pool. Swift is therefore reachable by CHOOSING it, never by escalating into it.
-    escalation_ladder: tuple[str, ...] = ("qwen4", "flint", "beam", "deepseek")
+    # flint is NOT a rung. It is an ALTERNATIVE to qwen4 of the same intelligence class (offline fallback, or light parallelism while Basalt holds its one slot), so promoting a
+    # failed task INTO it would just re-run the same class of model on a metered tier.
+    escalation_ladder: tuple[str, ...] = ("qwen4", "beam", "deepseek")
 
     # Cache-aware compaction timing guard (ContextEngine).
     context_engine_name: str = "orchestrate_cache_aware"

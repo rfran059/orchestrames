@@ -449,13 +449,14 @@ class TestDashboardAggregate(unittest.TestCase):
         # qwen4 -> flint. The sibling rule still holds even though swift is no longer ON the ladder:
         # the pair must never bounce a retry onto the other profile, because the rig only holds one
         # at a time and the other request 500s.
-        self.assertEqual(tracker.next_tier("qwen4"), "flint")
-        self.assertEqual(tracker.next_tier("swift"), "flint",
+        self.assertEqual(tracker.next_tier("qwen4"), "beam")
+        self.assertEqual(tracker.next_tier("swift"), "beam",
                          "a swift failure must climb to a DIFFERENT provider, never to qwen4")
-        self.assertEqual(tracker.next_tier("flint"), "beam")
+        self.assertEqual(tracker.next_tier("flint"), "beam",
+                         "flint is an ALTERNATIVE to qwen4, never a rung: it climbs provider-side")
         # Legacy names still resolve, so a config written before the rename keeps working.
-        self.assertEqual(tracker.next_tier("qwen4"), "flint")
-        self.assertEqual(tracker.next_tier("swift"), "flint")
+        self.assertEqual(tracker.next_tier("qwen4x4"), "beam")
+        self.assertEqual(tracker.next_tier("swiftx1"), "beam")
 
     def test_retired_tier_names_are_not_reported_as_defects(self) -> None:
         """Historical ledger rows using `local`/`deep` are a vocabulary change, not a failure.
@@ -1825,6 +1826,54 @@ class TestDashboardAggregate(unittest.TestCase):
         self.assertIsNone(pricing.fetch_summary(api_key=""))
         self.assertIsNone(pricing.fetch_summary(api_key="k", api_base="http://127.0.0.1:9"))
 
+    def test_flint_is_an_alternative_never_the_main_routing(self) -> None:
+        """flint is a peer of qwen4, not a rung and not a default.
+
+        Its cap is 1000 API REQUESTS a month and that counts every tool call a child makes, so
+        treating flint as a normal target burned 243 of them on one audit batch Basalt would have
+        done for free. It exists for two cases only: Basalt is offline, or light parallelism while
+        Basalt holds its one resident slot.
+        """
+        root = str(Path(__file__).resolve().parent.parent)
+        if root not in sys.path:
+            sys.path.insert(0, root)
+        from orchestrate.settings import ROLE_DEFAULT_TIERS, OFFLINE_ROLE_TIERS
+        from orchestrate.telemetry.config import TelemetryConfig
+        from orchestrate.telemetry.escalation import TaskEscalationTracker
+
+        cfg = TelemetryConfig()
+        self.assertNotIn("flint", cfg.escalation_ladder,
+                         "flint must not be a rung: a failed task should climb provider-side")
+        self.assertNotIn("flint", set(ROLE_DEFAULT_TIERS.values()),
+                         "no role may default to flint; it is the OFFLINE alternative")
+
+        tracker = TaskEscalationTracker(cfg, None)
+        self.assertEqual(tracker.next_tier("flint"), "beam",
+                         "a failed flint task must still be retried, and not on a local sibling")
+        for local in ("qwen4", "swift"):
+            self.assertNotEqual(tracker.next_tier(local), "flint",
+                                f"a {local} failure must climb providers, not to flint")
+
+    def test_specialist_and_reviewer_fall_to_beam_not_flint(self) -> None:
+        """Basalt going down must not downgrade the strongest roles to the weakest free tier.
+
+        They are already on deepseek, so an offline fallback that lands them on flint is not a
+        fallback — it is a quality cliff on exactly the work that needs the most reasoning.
+        """
+        root = str(Path(__file__).resolve().parent.parent)
+        if root not in sys.path:
+            sys.path.insert(0, root)
+        from orchestrate.settings import OFFLINE_ROLE_TIERS
+
+        for role in ("specialist", "reviewer"):
+            self.assertEqual(OFFLINE_ROLE_TIERS.get(role), "beam",
+                             f"{role} must fall to beam when Basalt is down, never flint")
+        # thinker is already beam; scout/worker/coder are the Basalt-class roles that legitimately
+        # fall to flint.
+        self.assertEqual(OFFLINE_ROLE_TIERS.get("thinker"), "beam")
+        for role in ("scout", "worker", "coder"):
+            self.assertEqual(OFFLINE_ROLE_TIERS.get(role), "flint")
+
     def test_desktop_plugin_uses_only_allowed_imports(self) -> None:
         """A runtime desktop plugin may import ONLY '@hermes/plugin-sdk' and 'react'.
 
@@ -2782,7 +2831,8 @@ class OrchestrateV3TelemetryTests(unittest.TestCase):
                 {"agent_role": "worker", "goal": "Fix parser bug", "conversation_id": "c-esc"},
                 cfg_dict,
             )
-            self.assertIn(r2["model"], {"recursive/flint-v1.1:free", "qwen4-35b-a3b-256k"})
+            # qwen4 -> beam: flint is NOT a rung, so an escalated retry must not land on it.
+            self.assertEqual(r2["model"], "reflection/beam-contributor:free")
             self.assertIn("escalated", r2["label"])
 
             r3 = provider.route_task(
@@ -4163,8 +4213,10 @@ class TestGateScope(unittest.TestCase):
         st.get_conv("c1")  # must not raise
 
         st2 = OrchestrateStore(data_dir=str(self.tmp / "monstate"))
-        self.assertEqual(st2.quota_status("flint", 10, month="2027-01")["resets"], "2027-02-01")
-        self.assertEqual(st2.quota_status("flint", 10, month="2027-12")["resets"], "2028-01-01")
+        # Every provider here resets on the 4th, not the 1st. Asserting the 1st made the label three
+        # days early, telling an operator they had headroom they did not have.
+        self.assertEqual(st2.quota_status("flint", 10, month="2027-01")["resets"], "2027-02-04")
+        self.assertEqual(st2.quota_status("flint", 10, month="2027-12")["resets"], "2028-01-04")
 
         # --- health: a malformed url is offline, not an exception ------------------------
         mon = BasaltHealthMonitor()
@@ -4281,8 +4333,9 @@ class TestEscalationRealPayloads(unittest.TestCase):
             task={"goal": "map files"}, requested_tier="qwen4", role_hint="scout",
         )
         self.assertTrue(escalated, "a failed child must escalate its retry")
-        # local -> flint is one rung; the old bug jumped local failures straight to deepseek.
-        self.assertEqual(tier, "flint")
+        # qwen4 -> beam is one rung now. flint is an ALTERNATIVE to qwen4, not a rung, so promoting
+        # a failed local task INTO it would re-run the same intelligence class on a metered tier.
+        self.assertEqual(tier, "beam")
 
     def test_unknown_tier_does_not_jump_to_the_top(self) -> None:
         from orchestrate.telemetry import TaskEscalationTracker, TelemetryConfig, TelemetryLedger
@@ -4292,7 +4345,7 @@ class TestEscalationRealPayloads(unittest.TestCase):
         self.addCleanup(ledger.close)
         tracker = TaskEscalationTracker(cfg, ledger)
         # A bare role name must resolve through its default tier, never the ladder's end.
-        self.assertEqual(tracker.next_tier("scout"), "flint")
+        self.assertEqual(tracker.next_tier("scout"), "beam")
         self.assertIsNone(tracker.next_tier("deepseek"))
 
 

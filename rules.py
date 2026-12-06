@@ -347,8 +347,9 @@ def build_turn_context(
             f"local ({', '.join(settings.basalt_tier_names()) or 'qwen4'}: scout/worker/coder — "
             f"research, mapped edits, ordinary coding, Qwen-class, "
             f"{settings.local_context_window // 1024}k, vision) -> "
-            "flint (the local model's OVERFLOW, same intelligence class: taken when Basalt is "
-            "offline or full; coding/tests/lint/simple bugs, 262k, free) -> "
+            "flint (NOT a rung: an ALTERNATIVE to qwen4 at the same intelligence class, used only "
+            "when Basalt is offline or for light parallelism — 262k, free, and its 1000/month "
+            "cap counts REQUESTS) -> "
             "beam (thinker ONLY: long-context synthesis, multi-file refactors, cross-module "
             "reasoning, 1M, free) -> "
             "deepseek (you + specialist/reviewer: hard thinking/vision/escalation, 1M) -> "
@@ -441,10 +442,12 @@ def build_turn_context(
     # was "very little tasks have been handed off to any subagents". This states the trigger.
     if not unlocked:
         lines.append(
-            "LOCAL FIRST: a `qwen4`/`swift` child is free and takes the same brief as `flint`. The "
-            "free tiers are capped at 1000 API REQUESTS a month, and that counts every tool call a "
-            "child makes, not every task you delegate — so spending flint on a grep sweep can burn "
-            "a hundred of them. Use flint only when Basalt is offline, full, or genuinely too small."
+            "LOCAL FIRST: a `qwen4`/`swift` child is free and takes the same brief as `flint`. flint "
+            "is NOT a better tier — it is an ALTERNATIVE to qwen4 at the same intelligence class, "
+            "for exactly two cases: Basalt is offline, or light parallelism while Basalt holds its "
+            "one resident slot. Its 1000/month cap counts API REQUESTS, and that counts every tool "
+            "call a child makes, not every task you delegate: one grep sweep can burn a hundred. "
+            "Never make it the main routing."
         )
         lines.append(
             "DELEGATE BY DEFAULT: if the work needs >=3 sequential tool calls, touches >=2 files, or "

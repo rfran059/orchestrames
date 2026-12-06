@@ -221,8 +221,19 @@ class OrchestrateDelegationProvider(DelegationProvider):
     ) -> str:
         if agent_role and agent_role in settings.offline_role_tiers:
             candidate = settings.offline_role_tiers[agent_role]
-            if candidate in tiers:
+            # "Basalt is down" must not reroute onto another Basalt tier: they share the endpoint,
+            # so the reroute would land on the thing that just failed.
+            if candidate in tiers and not settings.is_basalt_tier(candidate):
                 return candidate
+        # A role whose default tier is NOT Basalt does not need an offline fallback at all —
+        # `specialist`/`reviewer` are already on deepseek. Falling through to local_offline_tier
+        # silently DOWNGRADED them to flint whenever Basalt was down, and it did so for every task
+        # that explicitly asked for a Basalt tier too: a vision-hard architecture task landed on the
+        # weakest free model with no notice.
+        if agent_role:
+            intended = settings.role_default_tiers.get(agent_role)
+            if intended and intended in tiers and not settings.is_basalt_tier(intended):
+                return intended
         if settings.local_offline_tier in tiers and not settings.is_basalt_tier(
             settings.local_offline_tier
         ):
@@ -397,6 +408,13 @@ class OrchestrateDelegationProvider(DelegationProvider):
             if fallback:
                 chosen_tier = fallback
                 vision_reroute = True
+            else:
+                # The pre-cap path RAISES here. Silently continuing sent a vision task to a text-only
+                # tier with no image, so the child answered blind and its output looked authoritative.
+                raise DelegationRouteError(
+                    f"Task requires vision but the overflow tier `{chosen_tier}` cannot accept "
+                    "images and no vision-capable fallback is configured."
+                )
 
         tier_cfg = tiers[chosen_tier]
 

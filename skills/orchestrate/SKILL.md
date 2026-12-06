@@ -16,7 +16,7 @@ Save paid API spend by pushing work down the ladder—while keeping every model 
 |---|---|---|---|---|
 | **0 (Local)** | `scout` | `qwen4-35b-a3b-256k` | 262,144 (1 slot) | **Read-only** parallel repo research, `file:line` mapping, grep sweeps. No heavy reasoning |
 | **0 (Local)** | `worker` | `qwen4-35b-a3b-256k` | 262,144 (1 slot) | **Explicitly mapped, mechanical edits** on disjoint files from a concrete diff/spec. No open-ended debugging |
-| **1 (Free)** | `coder` | `recursive/flint-v1.1:free` | 262,144 | Multi-turn coding loops, test writing, lint/build fixes, straightforward bugs, tool-heavy execution. **Also takes `scout`/`worker` work whenever Basalt is offline** — same intelligence class, 4x the context. **Text only** |
+| **1 (Free)** | `coder` | `qwen4-35b-a3b-256k` | 262,144 | Multi-turn coding loops, test writing, lint/build fixes, straightforward bugs, tool-heavy execution. **Also routed to flint whenever Basalt is offline** — same intelligence class. **Text only** on flint |
 | **2 (Free)** | `thinker` | `reflection/beam-contributor:free` | 1,000,000 | **Reserved for work the small models cannot hold:** long-context synthesis, multi-file refactors, cross-module reasoning, debugging that spans modules. Routine debugging stays on Flint. Not a bigger box for cheap work. **Text only** |
 | **3 (Paid)** | `specialist` / `reviewer` / you | `deepseek/deepseek-v4.1-flash` | 1,000,000 | Hardest thinking before Sol, complex cross-file architecture, UI/image tasks, escalations, independent adversarial review |
 | **4 (Gate)** | `sol_plan` / `sol_check` | `gpt-6.2-sol` | 1,050,000 | Single-shot, budgeted high-risk plan, deadlock diagnosis, and fingerprinted release gates. Cannot edit files |
@@ -35,7 +35,7 @@ The Flint 1.1 and Beam 1.0 Contributor APIs **do not accept image input**. Never
 
 Before every turn and before any local (`qwen4`/`swift`) dispatch, the plugin probes `http://127.0.0.1:8081/v1/models`:
 - **When Basalt is ONLINE:** `scout`, `worker`, and `coder` all run locally (up to 8 assigned, but ONE slot, so they queue). Scout/worker get read-only research and explicitly mapped edits; coder takes ordinary multi-turn coding, tests, and lint/build fixes. Flint is the local model's OVERFLOW, not a specialty tier — it carries this same work only when Basalt is offline or full. Hand open-ended architecture and cross-module reasoning to `thinker` (Beam).
-- **When Basalt is OFFLINE:** Basalt's work does not escalate — by default it lands on **Flint** (`scout`/`worker`/`coder`, 262k ctx), the same intelligence class as the local model with 4x the context. Keep **Beam** (`thinker`, 1M) for what genuinely needs it: long-context synthesis, multi-file refactors, cross-module reasoning. Never route cheap research or mapped edits to Beam. `offline_role_tiers` can override this map; run `/orchestrate probe` to see the routes actually in force.
+- **When Basalt is OFFLINE:** Basalt-class roles land on **Flint** (`scout`/`worker`/`coder`, 262k ctx), the same intelligence class as the local model with 4x the context. Keep **Beam** (`thinker`, 1M) for what genuinely needs it: long-context synthesis, multi-file refactors, cross-module reasoning. Never route cheap research or mapped edits to Beam. `offline_role_tiers` can override this map; run `/orchestrate probe` to see the routes actually in force.
 
 ## What this plugin cannot do (read before trusting the gate)
 
@@ -47,7 +47,7 @@ Before every turn and before any local (`qwen4`/`swift`) dispatch, the plugin pr
 ## v3 Automatic Guardrails & Telemetry
 
 - **Loop Guard:** If you or a subagent repeats the exact same failing tool call 3 times (or oscillates `A -> B -> A -> B` with failures), the plugin blocks the next identical call so you stop burning tokens and change strategy. It never downgrades your model.
-- **Task-Level Escalation:** When a delegated subagent fails, times out, or exhausts turns, retrying that same task automatically promotes it one rung up `qwen4 -> flint -> beam -> deepseek` (`swift` is skipped: same local box, so a failure is not fixed by the other local model) (never to Sol). Single transient tool errors inside a child do not trigger escalation.
+- **Task-Level Escalation:** When a delegated subagent fails, times out, or exhausts turns, retrying that same task automatically promotes it one rung up `qwen4 -> beam -> deepseek` (flint is NOT a rung — it is an alternative to qwen4, so a failure climbs PROVIDER-side, never into the same intelligence class) (`swift` is skipped: same local box, so a failure is not fixed by the other local model) (never to Sol). Single transient tool errors inside a child do not trigger escalation.
 - **Cache-Aware Compaction:** While your prompt cache is warm (`< 5 min`), soft-threshold compaction (`72%`) is deferred to avoid busting cached prefix tokens; hard-ceiling compaction (`88%`) still runs safely.
 - **Token Spread Observability:** Check live token spread (`% non-Sol`, `% local/free`, cache hit rate, compactions, loop blocks, escalations) via `/tokens`, `/tokens 24h`, `/orchestrate tokens`, `orchestrate_status`, or the Hermes Desktop right status-bar chip.
 

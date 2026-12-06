@@ -212,10 +212,14 @@ VISION_FALLBACK_TIER: dict[str, str] = {
 }
 
 # Default tier for each team role when Basalt is ONLINE.
-# Ladder, cheapest/lowest-intelligence first: qwen4 (Qwen-class) -> flint (small, 262k)
-# -> beam (larger, 1M) -> deepseek. Flint is the SAME intelligence class as Qwen4 and carries no
-# specialty of its own: it is where local work goes when Basalt is unavailable or full. `coder` is
-# therefore a LOCAL role like scout and worker — not a Flint role.
+# ROLE DEFAULTS ARE LOCAL. `flint` is deliberately NOT a role default and NOT a ladder rung: it is
+# an ALTERNATIVE to qwen4 of the same intelligence class, not a better tier to reach for.
+#
+# Why this matters: flint is capped at 1000 API REQUESTS a month, and that cap counts every tool
+# call a child makes, not every task delegated. Routing work to flint because it has more context
+# burned 243 of those 1000 on a single audit batch that Basalt would have done for free. So flint
+# exists for exactly two reasons — Basalt is offline, or light PARALLELISM while Basalt holds its
+# one resident slot — and never as the main routing.
 ROLE_DEFAULT_TIERS: dict[str, str] = {
     "scout": "qwen4",         # read-only codebase research & file:line mapping (flint when offline)
     "worker": "qwen4",        # explicitly mapped, disjoint-file mechanical edits (flint when offline)
@@ -226,17 +230,22 @@ ROLE_DEFAULT_TIERS: dict[str, str] = {
 }
 
 # Automatic reroute map used when Basalt is OFFLINE.
-# FLINT, not Beam: every Basalt-class role (research, mapped edits, ordinary coding) is the same
-# intelligence class, and flint gives it 4x the context. Beam stays for thinker-class work.
+#
+# specialist/reviewer drop to BEAM, not flint. They are the strongest non-Sol roles; sending the
+# hardest thinking in the system to the same 262k free tier as a grep sweep is a quality cliff, and
+# it is the difference between "Basalt is down" costing a little time or costing the answer.
+# thinker is already on beam, so it does not move.
 DEFAULT_FREE_TIER_MONTHLY_CAP: dict[str, int] = {"flint": 1000, "beam": 1000}
 
 OFFLINE_ROLE_TIERS: dict[str, str] = {
     "scout": "flint",         # 262k is ample for research; same class as the model it replaces
     "worker": "flint",        # mapped mechanical edits: never needed 1M or Beam's extra reasoning
     "coder": "flint",         # Flint is the local model's overflow, so coding follows Basalt down
-    "thinker": "beam",        # stays on Beam: this is the tier that actually benefits from it
-    # specialist/reviewer deliberately absent: they are already on the paid tier and Basalt going
-    # offline does not change their target.
+    "thinker": "beam",        # already Beam; Basalt going offline does not change it
+    # specialist/reviewer fall to BEAM, never flint: they are the strongest roles below Sol, and
+    # dropping them to the weakest free tier is a quality cliff, not a fallback.
+    "specialist": "beam",
+    "reviewer": "beam",
 }
 
 DEFAULT_EDIT_TOOLS: list[str] = [

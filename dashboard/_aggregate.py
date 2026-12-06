@@ -442,7 +442,7 @@ def read_settings() -> dict[str, Any]:
         "max_parallel_subagents": backend.get("max_parallel_subagents"),
         "local_context_window": backend.get("local_context_window"),
         "sol_budget_per_day": (backend.get("sol_budget") or {}).get("per_day"),
-        "sol_budget_per_week": (backend.get("sol_budget") or {}).get("per_day"),
+        "sol_budget_per_week": (backend.get("sol_budget") or {}).get("per_week"),
         "free_tier_monthly_cap": caps,
         "free_tier_cap_overflow": str(backend.get("free_tier_cap_overflow") or ""),
         "offline_role_tiers": offline,
