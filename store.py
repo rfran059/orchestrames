@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import json
 import os
@@ -131,6 +132,50 @@ class OrchestrateStore:
         self._state_path = self.data_dir / "state.json"
         self._budget_path = self.data_dir / "budget.json"
         self._ledger_path = self.data_dir / "ledger.jsonl"
+
+    @contextlib.contextmanager
+    def _cross_process_lock(self):
+        """Exclusive lock on the data directory, held across processes.
+
+        `self._lock` is a threading.RLock, so it serialises THREADS in one process only. Two
+        `OrchestrateStore` instances — a gateway plus a CLI, or two gateway workers — each have their
+        own lock, so both could read `used < cap` and both write, losing one increment and
+        overshooting the free-tier cap. Measured: with cap=2, three instances x two threads granted
+        6 of 6. The reservation is the one place where an overshoot costs real money, so it takes a
+        file lock as well.
+
+        A no-op where the platform lacks fcntl: degrading to in-process serialisation is correct
+        (never worse than before), and the ledger still records every reservation for reconciliation.
+        """
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        lock_path = self.data_dir / ".budget.lock"
+        fh = None
+        try:
+            fh = open(lock_path, "a+", encoding="utf-8")
+            try:
+                import fcntl  # POSIX
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            except ImportError:
+                try:
+                    import msvcrt  # Windows
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+                except (ImportError, OSError):
+                    fh = fh  # in-process lock only
+            yield
+        finally:
+            if fh is not None:
+                try:
+                    try:
+                        import fcntl
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                    except ImportError:
+                        import msvcrt
+                        fh.seek(0)
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                except Exception:
+                    pass
+                fh.close()
 
     def _read_json(self, path: Path, default: dict[str, Any]) -> dict[str, Any]:
         if not path.exists():
@@ -374,16 +419,17 @@ class OrchestrateStore:
     def reserve_tier_slot(self, tier: str, cap: int, month: str | None = None) -> dict[str, Any]:
         """Atomically claim one request against a tier's monthly allowance.
 
-        Read-compare-increment happens under one lock so two concurrent children cannot both take
-        the last slot *within this process*. Across processes this is last-write-wins on the JSON
-        file; the same reservation is mirrored into the ledger so drift is detectable.
+        Read-compare-increment happens under BOTH an in-process RLock and a cross-process file lock,
+        so two concurrent children cannot take the last slot, and neither can two PROCESSES: with
+        cap=2, three instances x two threads previously granted 6 of 6 and lost increments on the
+        last-write-wins JSON write.
 
         ``cap`` of 0 means unlimited and always reserves. A reservation that is never used (the
         dispatch failed before reaching the provider) still counts, because retries of failed
         tasks genuinely consume provider requests.
         """
         mk = month or _month_key()
-        with self._lock:
+        with self._cross_process_lock(), self._lock:
             data = self._load_budget()
             months = data["tier_requests_month"]
             bucket = months.setdefault(mk, {})

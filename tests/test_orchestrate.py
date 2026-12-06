@@ -2160,6 +2160,44 @@ class TestDashboardAggregate(unittest.TestCase):
         self.assertEqual(int(quoted.group(1)), actual,
                          f"README says {quoted.group(1)} tests, suite has {actual}")
 
+    def test_cap_holds_across_store_instances(self) -> None:
+        """The cap was enforced per-instance only, so two stores could both claim the last slot.
+
+        `self._lock` is an RLock: it serialises threads in ONE process. The gateway plus a CLI, or
+        two gateway workers, each hold their own store and their own lock, so both could read
+        `used < cap` and both write — last-write-wins on the JSON, one increment lost. Measured
+        before the fix: cap=2, three instances x two threads granted 6 of 6.
+        """
+        root = str(Path(__file__).resolve().parent.parent)
+        if root not in sys.path:
+            sys.path.insert(0, root)
+        from orchestrate.store import OrchestrateStore
+
+        data = str(self.tmp / "capcross")
+        cap = 2
+        stores = [OrchestrateStore(data_dir=data) for _ in range(3)]
+        granted: list[bool] = []
+        guard = threading.Lock()
+
+        def worker(st):
+            res = st.reserve_tier_slot("flint", cap)
+            with guard:
+                granted.append(bool(res.get("granted")))
+
+        threads = [threading.Thread(target=worker, args=(st,))
+                   for st in stores for _ in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        self.assertEqual(sum(granted), cap,
+                         f"granted {sum(granted)} of {len(granted)} against a cap of {cap}")
+        # And the stored counter must agree with what was granted, not with whichever write landed
+        # last.
+        status = stores[0].quota_status("flint", cap)
+        self.assertEqual(status["used"], cap)
+
     def test_desktop_plugin_uses_only_allowed_imports(self) -> None:
         """A runtime desktop plugin may import ONLY '@hermes/plugin-sdk' and 'react'.
 
