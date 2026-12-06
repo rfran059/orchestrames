@@ -109,10 +109,33 @@ def is_commit_or_push(command: str, pattern: str, wrapper_pattern: str = "") -> 
         return False
 
 
+#: Shell constructs that wrap a command WITHOUT changing it: a subshell, a brace group, or an
+#: `if/then` clause. Stripping these is what stops `(git commit -m x)` from being invisible to the
+#: gate merely because a parenthesis precedes it. Command-string inspection is advisory by design,
+#: but a single pair of brackets must not be enough to switch the whole control off.
+_GROUP_CLAUSE = r"(?i)\b(?:if|elif|while|until)\b[^;\n]*\b(?:then|do)\b|\b(?:else|then|do|fi|done|esac)\b"
+
+
+def _strip_shell_grouping(command: str) -> str:
+    """Remove subshell / brace-group / if-clause wrappers around the matched command."""
+    text = command
+    # Leading subshell or brace opener, and a trailing closer.
+    text = re.sub(r"(?m)^(\s*)[({]\s*", r"\1", text)
+    text = re.sub(r"(?m)\s*[)}]\s*$", "", text)
+    # `if true; then <cmd>; fi` -> `; <cmd>; `, likewise while/until/else.
+    text = re.sub(_GROUP_CLAUSE, "; ", text)
+    # Pass-through prefixes: `command git ...`, `builtin git ...`, `exec git ...`.
+    text = re.sub(r"(?:^|[;&|\n])(\s*)(?:command|builtin|exec)\s+", r"\1", text)
+    # Any remaining bracket at a segment boundary.
+    text = re.sub(r"(?:^|[;&|\n])\s*[({]\s*", "; ", text)
+    text = re.sub(r"\s*[)}]\s*(?:$|[;&|\n])", "; ", text)
+    return text
+
+
 def is_git_commit(command: str, wrapper_pattern: str = "") -> bool:
     if not command:
         return False
-    cmd = _unwrap_shell(command, wrapper_pattern)
+    cmd = _strip_shell_grouping(_unwrap_shell(command, wrapper_pattern))
     return bool(
         re.search(
             r"(?i)(?:^|[;&|\n]\s*)\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*"
@@ -127,7 +150,7 @@ def is_git_commit(command: str, wrapper_pattern: str = "") -> bool:
 def is_git_push(command: str, wrapper_pattern: str = "") -> bool:
     if not command:
         return False
-    cmd = _unwrap_shell(command, wrapper_pattern)
+    cmd = _strip_shell_grouping(_unwrap_shell(command, wrapper_pattern))
     return bool(
         re.search(
             r"(?i)(?:^|[;&|\n]\s*)\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*"
@@ -155,7 +178,7 @@ def push_authorization_problem(command: str, repo_hint: str | None, approved_sha
     different object (a refspec colon, `--all`, a force, a delete) or that cannot be resolved to a
     local branch is refused with a reason rather than approved on a guess.
     """
-    cmd = _unwrap_shell(command, r"(?i)^\s*(?:ba|z|fi|k|da)?sh(?:\.exe)?\s+-[a-z]*c\s+(.+)$")
+    cmd = _strip_shell_grouping(_unwrap_shell(command, r"(?i)^\s*(?:ba|z|fi|k|da)?sh(?:\.exe)?\s+-[a-z]*c\s+(.+)$"))
     for segment in re.split(r"[;&|]+", cmd):
         if "push" not in segment:
             continue

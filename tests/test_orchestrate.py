@@ -2274,6 +2274,51 @@ class TestDashboardAggregate(unittest.TestCase):
             self.assertNotIn("reserved this month", text,
                              "the dispatch reservation must not be presented as the request total")
 
+    def test_shell_grouping_cannot_hide_a_git_command_from_the_gate(self) -> None:
+        """A single pair of brackets switched the release gate off entirely.
+
+        `(git commit -m x)`, `{ git commit -m x; }` and `if true; then git commit -m x; fi` were not
+        recognised as commits at all, so a high-lane commit could be made with no sol_check verdict
+        and no fingerprint — by wrapping it in syntax every shell accepts. Likewise `(git push --all)`
+        was *detected* as a push but authorized, because only the detector stripped the grouping.
+
+        The gate is advisory against a cooperative agent, but it must not be defeated by parentheses.
+        """
+        root = str(Path(__file__).resolve().parent.parent)
+        if root not in sys.path:
+            sys.path.insert(0, root)
+        from orchestrate.rules import is_git_commit, is_git_push, push_authorization_problem
+        from orchestrate.settings import SHELL_WRAPPER_PATTERN as W
+
+        repo = str(Path(__file__).resolve().parent.parent)
+        sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo,
+                             capture_output=True, text=True).stdout.strip()
+
+        for cmd in (
+            "git commit -m x",
+            "(git commit -m x)",
+            "{ git commit -m x; }",
+            "if true; then git commit -m x; fi",
+            "command git commit -m x",
+            "(command git commit -m x)",
+        ):
+            self.assertTrue(is_git_commit(cmd, W), f"commit hidden by grouping: {cmd}")
+        self.assertFalse(is_git_commit("git status", W), "a non-commit must not be flagged")
+
+        for cmd in (
+            "(git push --all)",
+            "{ git push --all; }",
+            "if true; then git push --all; fi",
+            "command git push --force",
+            "(command git push --all)",
+        ):
+            self.assertTrue(is_git_push(cmd, W), f"push hidden by grouping: {cmd}")
+            self.assertIsNotNone(push_authorization_problem(cmd, repo, sha),
+                                 f"unsafe push authorized through grouping: {cmd}")
+
+        # A legitimate push must still pass, or the gate is merely broken.
+        self.assertIsNone(push_authorization_problem("git push origin main", repo, sha))
+
     def test_desktop_plugin_uses_only_allowed_imports(self) -> None:
         """A runtime desktop plugin may import ONLY '@hermes/plugin-sdk' and 'react'.
 
