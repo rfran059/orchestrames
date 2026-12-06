@@ -242,6 +242,10 @@ class OrchestrateStore:
             "release_repo_path": None,
             "committed_after_release": False,
             "stop_count": 0,
+            # Consecutive 'stop' verdicts keyed by repo fingerprint, so the limit counts THIS change
+            # rather than the conversation's lifetime. A lifetime counter could never fall, so every
+            # later verdict looked like thrashing one change.
+            "stop_count_by_change": {},
             "consecutive_failures": 0,
             "last_failed_command": "",
             "escalated_to_deepseek": False,

@@ -404,7 +404,8 @@ def build_turn_context(
 
     if stops >= 2:
         lines.append(
-            f"STOP LIMIT: sol_check returned 'stop' {stops} times on this change. Ask the user before another cycle."
+            f"STOP LIMIT: sol_check returned 'stop' {stops} times on the current change (reset by a "
+            "release verdict or by editing a file). Ask the user before another cycle."
         )
 
     if fails >= settings.local_fail_threshold + settings.deepseek_fail_threshold:
@@ -416,6 +417,18 @@ def build_turn_context(
         lines.append(
             f"ESCALATION ({fails} consecutive test/build failures): "
             "Stop retrying on local/Flint/Beam; delegate to agent_role=specialist (tier=deepseek) with exact error output and prior attempts."
+        )
+
+    # PRESCRIPTIVE, not descriptive. The ladder above names the tiers but never says when to spend
+    # one, so the banner read as a capability list and nothing was ever handed off — the complaint
+    # was "very little tasks have been handed off to any subagents". This states the trigger.
+    if not unlocked:
+        lines.append(
+            "DELEGATE BY DEFAULT: if the work needs >=3 sequential tool calls, touches >=2 files, or "
+            "is a search/read/measure you could describe in one sentence, hand it to a subagent in "
+            "the SAME turn you notice it — do not do it inline and do not wait to be asked. Keep only "
+            "irreversible steps, design decisions, and anything needing the user's own context. One "
+            "delegate_task call with several tasks beats N serial round trips."
         )
 
     lines.append("Load skill 'orchestrate:orchestrate' via skill_view if you need the full playbook and brief format.")

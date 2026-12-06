@@ -39,6 +39,27 @@ Otherwise return verdict='stop' with concrete, actionable findings and a concise
 """
 
 
+def next_stop_count(conv: dict[str, Any], fingerprint: str) -> tuple[int, dict[str, int]]:
+    """Consecutive 'stop' verdicts for THIS change, plus the map to persist.
+
+    The limit is advertised as "on this change", so it has to be keyed by change. A
+    conversation-lifetime counter only reset on a release verdict, which meant that after eleven
+    unrelated stops in a long session every later verdict looked like it was thrashing one change
+    and the number could never fall however much honest work was done.
+    """
+    prev = dict(conv.get("stop_count_by_change") or {})
+    prev_fp = str(conv.get("release_fingerprint") or "")
+    count = int(prev.get(fingerprint, 0)) + 1
+    counts = {fingerprint: count}
+    if prev and prev_fp != fingerprint:
+        # Keep the last finished change's count alongside this one, not the whole history.
+        for key, value in prev.items():
+            if key != fingerprint:
+                counts[key] = value
+                break
+    return count, counts
+
+
 def _truncate(text: str | None, limit: int) -> str:
     s = str(text or "")
     if len(s) <= limit:
@@ -344,16 +365,18 @@ class GateHandlers:
                 release_repo_path=snap.repo_root,
                 committed_after_release=False,
                 stop_count=0,
+                stop_count_by_change={},
             )
             stop_count = 0
         else:
-            stop_count = int(conv.get("stop_count", 0)) + 1
+            stop_count, new_counts = next_stop_count(conv, snap.fingerprint)
             self.store.update_conv(
                 conv_id,
                 release_verdict="stop",
                 release_fingerprint=None,
                 release_repo_path=snap.repo_root,
                 stop_count=stop_count,
+                stop_count_by_change=new_counts,
             )
 
         budget_after = self.store.budget_status(settings.sol_budget_per_day, settings.sol_budget_per_week)

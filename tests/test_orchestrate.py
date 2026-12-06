@@ -1657,6 +1657,35 @@ class TestDashboardAggregate(unittest.TestCase):
         run_only = [dict(ledger[0], verdict="run")]
         self.assertEqual(agg._sol_route_row(run_only)["last_stop_reason"], "")
 
+    def test_stop_limit_counts_one_change_not_the_conversation(self) -> None:
+        """The banner promised "on this change"; the counter was the conversation's lifetime.
+
+        It only reset on a release verdict, so after eleven unrelated stops in one long session
+        every later verdict looked like it was thrashing a single change, and the count could never
+        fall however much honest editing was done. Calls the REAL function gates.py uses.
+        """
+        root = str(Path(__file__).resolve().parent.parent)
+        if root not in sys.path:
+            sys.path.insert(0, root)
+        from orchestrate.gates import next_stop_count
+
+        conv = {"stop_count_by_change": {}, "release_fingerprint": ""}
+        n1, conv["stop_count_by_change"] = next_stop_count(conv, "aaa")
+        n2, conv["stop_count_by_change"] = next_stop_count(conv, "aaa")
+        self.assertEqual((n1, n2), (1, 2), "the same change accumulates")
+
+        # Editing a file changes the fingerprint: the count must start over.
+        n3, conv["stop_count_by_change"] = next_stop_count(conv, "bbb")
+        self.assertEqual(n3, 1, "a new change starts a fresh count")
+        self.assertEqual(conv["stop_count_by_change"].get("aaa"), 2,
+                         "the previous change keeps its own count")
+
+        # A legacy conversation with no map must not crash or inherit a lifetime count.
+        legacy = {"stop_count": 11, "release_fingerprint": None}
+        n4, counts = next_stop_count(legacy, "ccc")
+        self.assertEqual(n4, 1, "an existing lifetime counter must not leak into a new change")
+        self.assertEqual(counts, {"ccc": 1})
+
     def test_desktop_plugin_uses_only_allowed_imports(self) -> None:
         """A runtime desktop plugin may import ONLY '@hermes/plugin-sdk' and 'react'.
 
