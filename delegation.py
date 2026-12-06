@@ -213,6 +213,24 @@ class OrchestrateDelegationProvider(DelegationProvider):
             continue
         return False
 
+    @staticmethod
+    def _avoidable_free_spend(
+        *, tier: str, requested_tier: str, basalt_offline: bool
+    ) -> bool:
+        """True when a metered free tier was chosen although the local rig was healthy.
+
+        flint and beam are capped at 1000 API REQUESTS a month, counted per tool call, so choosing
+        one while qwen4 could have taken the work is the failure mode that drained 243 requests on a
+        single audit batch. It is legitimate only for light parallelism, so this classifies rather
+        than blocks: a Basalt-offline reroute is never avoidable, and explicitly asking for flint is
+        a deliberate parallelism choice.
+        """
+        if basalt_offline:
+            return False
+        if tier not in ("flint", "beam"):
+            return False
+        return requested_tier in ("qwen4", "swift")
+
     def _pick_offline_tier(
         self,
         agent_role: str | None,
@@ -418,6 +436,14 @@ class OrchestrateDelegationProvider(DelegationProvider):
 
         tier_cfg = tiers[chosen_tier]
 
+        # LOCAL FIRST, as a signal rather than a reminder. A free tier chosen while Basalt is up is
+        # only ever justified by light parallelism; anything else means work that could have been
+        # free is being charged to a 1000-request monthly cap. Surfacing it on the route is how a
+        # pattern of that becomes visible instead of quietly draining the month.
+        avoidable_free_spend = self._avoidable_free_spend(
+            tier=chosen_tier, requested_tier=requested_tier, basalt_offline=basalt_offline_reroute,
+        )
+
         route: dict[str, Any] = {}
         allowed_keys = _BASE_ROUTE_KEYS + (
             ("context_length",) if settings.pass_context_length_in_route else ()
@@ -437,6 +463,9 @@ class OrchestrateDelegationProvider(DelegationProvider):
             tags.append("basalt-offline")
         if vision_reroute:
             tags.append("vision-rerouted")
+        if avoidable_free_spend:
+            tags.append("free-tier-despite-basalt")
+            route["avoidable_free_spend"] = True
         if cap_overflow:
             tags.append("cap-overflow")
         label = f"{suffix}({','.join(tags)})" if tags else suffix

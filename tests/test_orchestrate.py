@@ -1874,6 +1874,47 @@ class TestDashboardAggregate(unittest.TestCase):
         for role in ("scout", "worker", "coder"):
             self.assertEqual(OFFLINE_ROLE_TIERS.get(role), "flint")
 
+    def test_free_tier_taken_while_basalt_is_up_is_flagged(self) -> None:
+        """Documents a rule, but the router should SAY when it sees it broken.
+
+        After flint stopped being a default, the remaining way to overspend is choosing a free tier
+        while the local rig is healthy. That is legitimate only for light parallelism, so it is
+        tagged rather than blocked — but a silent tag is how 243 requests disappeared unnoticed.
+        """
+        root = str(Path(__file__).resolve().parent.parent)
+        if root not in sys.path:
+            sys.path.insert(0, root)
+        from orchestrate.delegation import OrchestrateDelegationProvider
+
+        # Drive the predicate directly: the route path needs a live probe and a real config, and
+        # what is under test is the classification, not the plumbing around it.
+        prov = OrchestrateDelegationProvider()
+        tier = "flint"
+        self.assertTrue(
+            prov._avoidable_free_spend(
+                tier="flint", requested_tier="qwen4", basalt_offline=False,
+            ),
+            "flint chosen for a qwen4 task while Basalt is up must be flagged",
+        )
+        # A Basalt-offline reroute is exactly why flint exists, so it is NOT avoidable spend.
+        self.assertFalse(
+            prov._avoidable_free_spend(
+                tier="flint", requested_tier="qwen4", basalt_offline=True,
+            ),
+        )
+        # Asking for flint explicitly is a deliberate choice about parallelism.
+        self.assertFalse(
+            prov._avoidable_free_spend(
+                tier="flint", requested_tier="flint", basalt_offline=False,
+            ),
+        )
+        # A paid tier is never "free spend".
+        self.assertFalse(
+            prov._avoidable_free_spend(
+                tier="deepseek", requested_tier="qwen4", basalt_offline=False,
+            ),
+        )
+
     def test_desktop_plugin_uses_only_allowed_imports(self) -> None:
         """A runtime desktop plugin may import ONLY '@hermes/plugin-sdk' and 'react'.
 
