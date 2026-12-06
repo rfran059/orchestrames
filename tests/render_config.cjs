@@ -91,6 +91,9 @@ const data =
             {name:'flint',provider:'commandcode'},{name:'beam',provider:'commandcode'},
             {name:'deepseek',provider:'commandcode'},{name:'sol',provider:'openai-codex'}],
     free_tier_monthly_cap: {flint: 1000, beam: 1000},
+    // flint/beam are per DAY, so the cap column must say so. Without this the harness could
+    // never catch a 'Monthly cap' label on a daily-capped tier.
+    free_tier_cap_period: {flint: 'day', beam: 'day', solar: 'month'},
     offline_role_tiers: {scout:'flint',worker:'flint',coder:'beam',thinker:'beam',specialist:'beam',reviewer:'beam'},
     role_default_tiers: {scout:'qwen4',worker:'qwen4',coder:'qwen4',thinker:'beam',specialist:'deepseek',reviewer:'deepseek'},
     escalation: {local_fail_threshold: 2, deepseek_fail_threshold: 2},

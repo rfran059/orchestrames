@@ -5643,5 +5643,53 @@ class ConfigRenderHarnessTests(unittest.TestCase):
         self.assertEqual(counts()["buttons"], base["buttons"], "restoring the file must restore counts")
 
 
+
+class ConfigViewDefectTests(unittest.TestCase):
+    """Three real defects in desktop/plugin.js's ConfigView, found by auditing the TRUE file.
+
+    All three were invisible to the old harness (a stale inlined copy whose stub jsx also accepted a
+    key as a positional child, so it could not reproduce either React key defect).
+    """
+
+    @staticmethod
+    def _src() -> str:
+        return (pathlib.Path(__file__).resolve().parent.parent
+                / "desktop" / "plugin.js").read_text(encoding="utf-8")
+
+    def test_no_key_is_passed_inside_a_props_object(self) -> None:
+        """`jsxs(tag, {key, children})` puts the key in PROPS, where React ignores it.
+
+        React 19 warns ("A props object containing a key prop is being spread into JSX") and every
+        row in those mapped lists ends up with no usable key. The helper contract here is
+        jsx(tag, props, key) / jsxs(tag, props, key) — the key is the THIRD argument.
+        """
+        src = self._src()
+        offenders = [m.start() for m in re.finditer(r"\n\s+key,\n\s+children:", src)]
+        self.assertEqual(offenders, [],
+                         "a `key,` shorthand inside a props object: pass it as the third argument instead")
+
+    def test_multi_child_literal_arrays_use_jsxs(self) -> None:
+        """`jsx` with a literal children ARRAY warns on every element; `jsxs` is the variant for that.
+
+        React's `jsx` marks no static children as validated, so the array's elements each warn even
+        when they carry keys. jsxs exists precisely for a static list.
+        """
+        src = self._src()
+        self.assertEqual(len(re.findall(r"\bjsx\('(?:div|select|span)', \{\s*[^}]*?\n\s+children: \[", src)), 0,
+                         "a single-child jsx() was given a literal children array; use jsxs()")
+
+    def test_the_cap_label_names_the_per_tier_window(self) -> None:
+        """The cap column said "Monthly cap" while flint/beam are capped PER DAY.
+
+        The payload carries `free_tier_cap_period` and ConfigView never read it, so live data was
+        labelled with the wrong unit — the same class of error as the monthly-bucket accounting bug.
+        """
+        src = self._src()
+        self.assertIn("free_tier_cap_period", src,
+                      "ConfigView must read the cap window from the payload")
+        self.assertIn("hasDailyCap", src, "the label must switch on the window")
+        self.assertNotIn("children: 'Monthly cap' }),", src,
+                         "an unconditional 'Monthly cap' label misreports a per-day tier")
+
 if __name__ == "__main__":
     unittest.main()

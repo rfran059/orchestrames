@@ -1558,6 +1558,10 @@ function ConfigView({ data, onSave }) {
   const tel = c.telemetry || {}
   const offline = c.offline_role_tiers || {}
   const caps = c.free_tier_monthly_cap || {}
+  // flint and beam are capped PER DAY; labelling their column "Monthly" was wrong on live data.
+  // The payload carries the window per tier and the UI never read it.
+  const capPeriods = c.free_tier_cap_period || {}
+  const hasDailyCap = Object.values(capPeriods).some((v) => String(v).toLowerCase() === 'day')
   const cap = data?.capacity
   const onlineRole = c.role_default_tiers || {}
   const tierNames = tiers.map((t) => t.name)
@@ -1639,7 +1643,8 @@ function ConfigView({ data, onSave }) {
                 jsx('th', { style: { ...S.th, textAlign: 'right' }, children: 'Context' }),
                 jsx('th', { style: S.th, children: 'Vision' }),
                 jsx('th', { style: S.th, children: 'Billing' }),
-                jsx('th', { style: { ...S.th, textAlign: 'right' }, children: 'Monthly cap' }),
+                jsx('th', { style: { ...S.th, textAlign: 'right' },
+                  children: hasDailyCap ? 'Cap (per day)' : 'Monthly cap' }),
               ] }) }),
               jsx('tbody', { children: tiers.map((t) =>
                 jsxs('tr', { children: [
@@ -1773,7 +1778,8 @@ function ConfigView({ data, onSave }) {
             // --- monthly caps ---
             tiers.filter((t) => caps[t.name] != null).length > 0 && jsxs('div', {
               children: [
-                jsx('div', { style: { ...S.statLabel, marginBottom: '6px' }, children: 'Monthly cap' }),
+                jsx('div', { style: { ...S.statLabel, marginBottom: '6px' },
+                  children: hasDailyCap ? 'Request cap (per day, resets daily)' : 'Monthly cap' }),
                 jsx('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px' } ,
                   children: tiers.filter((t) => caps[t.name] != null).map((t) =>
                     jsxs('div', {
@@ -1918,11 +1924,11 @@ function ConfigView({ data, onSave }) {
                 jsx('div', { style: { ...S.statLabel, marginBottom: '4px' }, children: 'Escalation ladder' }),
                 jsx('div', { style: { fontSize: '10px', color: C.muted, marginBottom: '6px', lineHeight: 1.5 },
                   children: 'Order a failed task climbs. Only configured tiers are valid; a retired name here would send the retry to a tier that cannot route.' }),
-                jsx('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' },
+                jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' },
                   children: [
                     jsx('span', { style: { ...S.mono, fontSize: '11px', color: C.fg },
                       children: (draft.ladder ?? (c.escalation_ladder || []).join(' → ')) }),
-                    jsx('select', {
+                    jsxs('select', {
                       value: '',
                       onChange: (e) => {
                         const pick = e.target.value
@@ -2193,7 +2199,6 @@ function ConfigView({ data, onSave }) {
                 ].map(([key, label, current, min, max, step]) =>
                   jsxs('div', {
                     style: { display: 'flex', alignItems: 'center', gap: '8px' },
-                    key,
                     children: [
                     jsx('span', { style: { ...S.mono, width: '150px', flexShrink: 0 }, children: label }),
                     jsx('input', {
@@ -2210,7 +2215,7 @@ function ConfigView({ data, onSave }) {
                       children: saving === key ? '…' : 'save',
                     }),
                     ],
-                  })),
+                  }, key)),
 
                 // Comma-separated pattern lists. Metred-vs-free is decided by these regexes, so a
                 // typo silently moves a model between billing classes.
@@ -2220,7 +2225,6 @@ function ConfigView({ data, onSave }) {
                 ].map(([key, label, current]) =>
                   jsxs('div', {
                     style: { display: 'flex', alignItems: 'center', gap: '8px' },
-                    key,
                     children: [
                     jsx('span', { style: { ...S.mono, width: '150px', flexShrink: 0 }, children: label }),
                     jsx('input', {
@@ -2237,7 +2241,7 @@ function ConfigView({ data, onSave }) {
                       children: saving === key ? '…' : 'save',
                     }),
                     ],
-                  })),
+                  }, key)),
 
                 // Tool allowlists, one tool per line. These decide what a child may call at all.
                 ...[
@@ -2246,7 +2250,6 @@ function ConfigView({ data, onSave }) {
                 ].map(([key, label, current]) =>
                   jsxs('div', {
                     style: { display: 'flex', alignItems: 'flex-start', gap: '8px' },
-                    key,
                     children: [
                     jsx('span', { style: { ...S.mono, width: '150px', flexShrink: 0 }, children: label }),
                     jsx('textarea', {
@@ -2263,7 +2266,7 @@ function ConfigView({ data, onSave }) {
                       children: saving === key ? '…' : 'save',
                     }),
                     ],
-                  })),
+                  }, key)),
 
                 // Compaction ratios. soft must stay under hard or the pair means nothing.
                 jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: '8px' } , children: [
