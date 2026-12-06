@@ -702,6 +702,39 @@ function JudgeCard({ judge }) {
 // ------------------------------------------------------------------------- role → tier strip
 // The one-glance answer to "is cheap work actually going to the cheap tier?" — modelled on
 // Session Lens's "best current evidence by task type".
+function AuxRoutes({ auxRoutes }) {
+  // Auxiliary routes ran invisibly: compression shipped as `auto` with an empty model and silently
+  // billed the main provider, so compaction cost was invisible in every other view. This is the one
+  // place those routes are stated outright.
+  if (!auxRoutes || !auxRoutes.length) return null
+  return jsx(Card, {
+    title: 'Auxiliary routes',
+    desc: 'Single-shot calls the plugin makes outside delegation. "inherits main provider" means no explicit provider/model is configured, so the route follows whatever the orchestrator is using at call time — the state this panel exists to make visible.',
+    children: jsx('div', {
+      style: { display: 'grid', gap: '8px', gridTemplateColumns: 'repeat(auto-fit, minmax(250px, 1fr))' },
+      children: auxRoutes.map((a) =>
+        jsxs('div', {
+          style: { ...S.stat, borderColor: a.inherits ? C.warn : C.border },
+          children: [
+            jsx('div', { style: S.statLabel, children: a.label }),
+            jsx('div', {
+              style: { ...S.mono, fontSize: '11px', color: a.inherits ? C.warn : C.fg, marginTop: '2px',
+                       wordBreak: 'break-all' },
+              children: a.inherits ? 'inherits main provider' : `${a.provider} · ${a.model}`,
+            }),
+            jsx('div', { style: { ...S.statNote, marginTop: '3px' }, children: a.purpose }),
+            (a.calls > 0 || a.last_model) &&
+              jsx('div', { style: { ...S.statNote, color: C.muted, marginTop: '2px' },
+                           children: [a.calls ? `${a.calls} calls` : '',
+                                      a.last_model ? ` · last: ${a.last_model}` : ''].filter(Boolean).join('') }),
+          ],
+        }, a.task)
+      ),
+    }),
+  })
+}
+
+
 function RoleStrip({ roles, intentState }) {
   if (!roles || !roles.length) return null
   const tone = (m) => (m === true ? C.ok : m === false ? C.warn : C.muted)
@@ -1836,6 +1869,49 @@ function ConfigView({ data, onSave }) {
               ],
             }),
 
+            // --- auxiliary routes (compression, judges, vision) ---
+            jsxs('div', {
+              children: [
+                jsx('div', { style: { ...S.statLabel, marginBottom: '4px' }, children: 'Auxiliary routes' }),
+                jsx('div', { style: { fontSize: '10px', color: C.muted, marginBottom: '6px', lineHeight: 1.5 },
+                  children: 'Provider and model for the single-shot calls made outside delegation. Compression is the one that runs on every long turn; leaving the provider on "auto" with an empty model makes it inherit the main provider silently.' }),
+                jsx('div', { style: { display: 'flex', flexDirection: 'column', gap: '10px' },
+                  children: (data?.aux_routes || []).map((a) =>
+                    jsxs('div', {
+                      style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' },
+                      children: [
+                        jsx('span', { style: { ...S.mono, width: '116px', flexShrink: 0, fontSize: '11px' }, children: a.label }),
+                        jsxs('select', {
+                          value: draft[`auxp:${a.task}`] ?? a.provider,
+                          onChange: (e) => setDraft((d) => ({ ...d, [`auxp:${a.task}`]: e.target.value })),
+                          style: { ...fieldStyle, width: '132px' },
+                          children: ['auto', 'nous', 'commandcode', 'openai-codex', 'custom:basalt']
+                            .concat((c.tiers || []).map((t) => t.provider).filter(Boolean))
+                            .filter((v, i, arr) => arr.indexOf(v) === i)
+                            .map((v) => jsx('option', { value: v, style: optionStyle, children: v }, v)),
+                        }),
+                        jsx('input', {
+                          value: draft[`auxm:${a.task}`] ?? (a.inherits ? '' : a.model),
+                          placeholder: a.inherits ? 'inherits main provider' : '',
+                          onChange: (e) => setDraft((d) => ({ ...d, [`auxm:${a.task}`]: e.target.value })),
+                          style: { ...fieldStyle, ...S.mono, minWidth: '210px', flexShrink: 1 },
+                        }),
+                        jsx('button', {
+                          disabled: saving === `aux:${a.task}`,
+                          onClick: () => {
+                            const provider = draft[`auxp:${a.task}`] ?? a.provider
+                            const model = draft[`auxm:${a.task}`] ?? (a.inherits ? '' : a.model)
+                            save('aux_route', { task: a.task, provider, model }, a.task)
+                          },
+                          style: { ...S.tab(false), border: `1px solid ${C.border}`, opacity: saving ? 0.5 : 1 },
+                          children: saving === `aux:${a.task}` ? '…' : 'save',
+                        }),
+                      ],
+                    }, a.task)
+                  ) }),
+              ],
+            }),
+
             // --- escalation ladder ---
             jsxs('div', {
               children: [
@@ -2437,6 +2513,7 @@ function OrchestratePage({ ctx }) {
             style: { display: 'flex', flexDirection: 'column', gap: '14px' },
             children: [
               jsx(JudgeCard, { judge: (data?.roles || []).find((r) => r.single_shot) }),
+              jsx(AuxRoutes, { auxRoutes: data?.aux_routes || [] }),
               jsx(RoleStrip, {
                 roles: (data?.roles || []).filter((r) => !r.single_shot),
                 intentState: data?.role_intent_state,

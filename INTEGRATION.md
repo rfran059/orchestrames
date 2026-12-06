@@ -1,8 +1,8 @@
-# orchestrate v3.1: Integration Guide (6-Tier Routing + Gates + Telemetry & Desktop Chip)
+# orchestrate v3.1: Integration Guide (7-Tier Routing + Gates + Telemetry & Desktop Chip)
 
 This document is for whoever installs and verifies the v3 plugin in Hermes Agent (Windows / Linux / macOS).
 
-## 1. 6-Tier Architecture & Verified Context Windows
+## 1. 7-Tier Architecture & Verified Context Windows
 
 All models run on Hermes's native default **medium** thinking (no `reasoning_effort` flags set).
 
@@ -33,7 +33,7 @@ Parallel subagents are capped at **8** (`delegation.max_concurrent_children: 8` 
 |---|---|
 | `plugin.yaml` | Manifest declaring exact `provides_tools` (4) and `provides_hooks` (11) |
 | `__init__.py` | `register(ctx)` wiring delegation, telemetry, compaction, health monitor, aux tasks, tools, hooks, `/orchestrate`, `/tokens`, skill |
-| `settings.py` | 6-tier defaults, exact model IDs, verified context lengths, offline reroute maps |
+| `settings.py` | 7-tier defaults, exact model IDs, verified context lengths, offline reroute maps |
 | `health.py` | Fast, thread-safe, TTL-cached HTTP health probe for Basalt |
 | `schemas.py` | Tool schemas and structured JSON verdict schemas |
 | `delegation.py` | `OrchestrateDelegationProvider` (live Basalt probe, offline auto-reroute, task-level escalation, blocks Sol) |
@@ -46,7 +46,7 @@ Parallel subagents are capped at **8** (`delegation.max_concurrent_children: 8` 
 | `telemetry/*` | `config.py`, `ledger.py`, `loop_guard.py`, `compaction.py`, `escalation.py`, `bridge.py`, `commands.py`, `__init__.py` |
 | `desktop/plugin.js` | Zero-build ESM status-bar chip + hover/click popover for Hermes Desktop |
 | `dashboard/manifest.json` + `dashboard/plugin_api.py` | The REST backend the chip actually talks to (`/api/plugins/orchestrate/{telemetry,reset}`); `PluginContext` has no `register_routes`, so this file — not `bridge.register_routes` — is what mounts on this host |
-| `skills/orchestrate/SKILL.md` | Full 6-tier + v3 guardrails playbook |
+| `skills/orchestrate/SKILL.md` | Full 7-tier + v3 guardrails playbook |
 | `config.example.yaml` | Ready-to-merge Windows Hermes config |
 | `tests/test_orchestrate.py` | Offline unit test suite covering v2 + v3 features (stdlib only) |
 
@@ -64,7 +64,7 @@ Verified layout (this describes the reference install — adapt the paths to you
 - Dashboard backend: `dashboard/manifest.json` + `dashboard/plugin_api.py`, mounted at
   `/api/plugins/orchestrate/{telemetry,reset}`.
 - `config.yaml`: `delegation.backend: orchestrate`, the `delegation.backends.orchestrate`
-  block, `auxiliary.orchestrate_sol` / `orchestrate_fallback`,
+  block, `auxiliary.judge_sol` / `judge_fallback`,
   `context.engine: orchestrate_cache_aware`, and `plugins.enabled: [..., orchestrate]`.
 
 Re-verify after any edit:

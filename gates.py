@@ -167,7 +167,7 @@ def _call_structured_judge(
         }
     except Exception as exc:
         raise RuntimeError(
-            f"Both Sol ({fallback_reason}) and fallback judge ({settings.fallback_task}) failed: {exc}"
+            f"Both Sol ({fallback_reason}) and the fallback judge ({settings.fallback_task}) failed: {exc}"
         ) from exc
 
 

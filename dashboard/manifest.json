@@ -1,7 +1,7 @@
 {
   "name": "orchestrate",
   "label": "Orchestration",
-  "description": "Read-only routing, budget, gates and invariant telemetry for the orchestrate 6-tier router.",
+  "description": "Read-only routing, budget, gates and invariant telemetry for the orchestrate 7-tier router.",
   "icon": "CircuitBoard",
   "version": "3.1.0",
   "tab": {

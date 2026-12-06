@@ -74,6 +74,11 @@ SETTINGS_WRITE_INTENT = {
         "telemetry.primary_label",
         "telemetry.paid_model_patterns",
         "telemetry.primary_model_patterns",
+        # --- auxiliary routes -------------------------------------------------
+        # ONE key for provider+model together, not two per task. They must move as a pair: writing
+        # the model first leaves a route pointing a Nous model at Command Code until the second
+        # write lands, and a refused second write leaves it there permanently.
+        "aux_route",
         # --- tooling ---------------------------------------------------------
         "edit_tools",
         "shell_tools",
@@ -306,6 +311,9 @@ DEFAULT_ROLE_TIERS = {
 }
 DEFAULT_CAPS = {"flint": 1000, "beam": 1000}
 
+#: Default cap WINDOWS. Matches settings.DEFAULT_FREE_TIER_CAP_PERIOD.
+DEFAULT_CAPS_PERIOD: dict[str, str] = {"flint": "day", "beam": "day", "solar": "month"}
+
 
 def _config_path() -> Path:
     """The active profile's config.yaml, resolved the way the agent resolves it."""
@@ -441,6 +449,15 @@ def read_settings() -> dict[str, Any]:
             except (TypeError, ValueError):
                 continue
 
+    # The WINDOW each cap is measured over, not just its size. flint and beam are 1000 requests PER
+    # DAY; omitting this made every consumer read them out of a monthly bucket.
+    cap_period = dict(DEFAULT_CAPS_PERIOD)
+    if isinstance(backend.get("free_tier_cap_period"), Mapping):
+        for k, v in backend["free_tier_cap_period"].items():
+            period = str(v or "").strip().lower()
+            if period in ("day", "daily", "month", "monthly"):
+                cap_period[str(k)] = "day" if period.startswith("day") else "month"
+
     offline = dict(DEFAULT_OFFLINE)
     if isinstance(backend.get("offline_role_tiers"), Mapping):
         for k, v in backend["offline_role_tiers"].items():
@@ -482,6 +499,7 @@ def read_settings() -> dict[str, Any]:
         "sol_budget_per_day": (backend.get("sol_budget") or {}).get("per_day"),
         "sol_budget_per_week": (backend.get("sol_budget") or {}).get("per_week"),
         "free_tier_monthly_cap": caps,
+        "free_tier_cap_period": cap_period,
         "free_tier_cap_overflow": str(backend.get("free_tier_cap_overflow") or ""),
         "offline_role_tiers": offline,
         "role_default_tiers": online,
@@ -519,6 +537,36 @@ def _backup_config(path: Path) -> Path | None:
         return backup
     except OSError:
         return None
+
+
+def _splice_top_level_map(raw: str, name: str, mapping: dict[str, Any]) -> str:
+    """Rewrite ONLY the top-level `name:` mapping inside config.yaml.
+
+    `_splice_orchestrate_block` targets `delegation.backends.orchestrate`; auxiliary routes live at
+    the TOP level (`auxiliary.compression`), which that splice cannot reach. Reusing it would have
+    silently discarded every aux write: the function returns a file whose orchestrate block changed
+    and whose `auxiliary:` section still says whatever it said before, and the caller writes it back.
+    """
+    import yaml as _yaml
+
+    lines = raw.splitlines(keepends=True)
+    start = next((i for i, ln in enumerate(lines) if ln.rstrip() == f"{name}:"), None)
+    if start is None:
+        # Absent: append the section rather than refusing — the key is legitimate and simply unset.
+        dumped = _yaml.safe_dump({name: mapping}, sort_keys=True, default_flow_style=False,
+                                 allow_unicode=True, width=1000)
+        tail = "" if raw.endswith("\n") else "\n"
+        return raw + tail + dumped
+
+    end = len(lines)
+    for i in range(start + 1, len(lines)):
+        ln = lines[i]
+        if ln.strip() and (len(ln) - len(ln.lstrip())) == 0:
+            end = i
+            break
+    dumped = _yaml.safe_dump({name: mapping}, sort_keys=True, default_flow_style=False,
+                             allow_unicode=True, width=1000)
+    return "".join(lines[:start]) + dumped + "".join(lines[end:])
 
 
 def _splice_orchestrate_block(raw: str, block: dict[str, Any]) -> str:
@@ -864,6 +912,38 @@ def apply_setting(key: str, value: Any,
                         "editable": sorted(BOOLS | INTS | RATIOS | LISTS | {"primary_label"})}
             block["telemetry"] = tel
 
+        elif key == "aux_route":
+            # Auxiliary routes live at the TOP of config.yaml (`auxiliary.<task>`), not inside the
+            # orchestrate block, so this branch writes `file_cfg` and flags the splice to target
+            # that section instead. Provider and model are validated and written TOGETHER.
+            if not isinstance(value, Mapping):
+                return {"ok": False,
+                        "error": "aux_route must be an object {task, provider, model}"}
+            task = _AUX_RENAMES.get(str(value.get("task") or ""), str(value.get("task") or ""))
+            if task not in {a[0] for a in AUX_ROUTES}:
+                return {"ok": False, "error": f"unknown auxiliary task {task!r}",
+                        "known": [a[0] for a in AUX_ROUTES]}
+            provider = str(value.get("provider") or "").strip()
+            model = str(value.get("model") or "").strip()
+            if not provider:
+                return {"ok": False, "error": "provider cannot be empty (use 'auto' to inherit)"}
+            if not model:
+                # An empty model is what made compression invisible in the first place.
+                return {"ok": False,
+                        "error": ("model cannot be empty: set an explicit model, or 'auto' on the "
+                                  "provider to inherit the main one deliberately")}
+            if provider != "auto" and "/" not in model:
+                return {"ok": False,
+                        "error": (f"model {model!r} has no vendor prefix; provider {provider!r} "
+                                  "expects a fully-qualified id like 'vendor/model'")}
+            aux_all = dict(file_cfg.get("auxiliary") or {})
+            task_block = dict(aux_all.get(task) or {})
+            task_block["provider"] = provider
+            task_block["model"] = model
+            aux_all[task] = task_block
+            file_cfg["auxiliary"] = aux_all
+            block["__aux_handled__"] = True
+
         elif key == "tier_model":
             # Swap the model inside an existing tier. Validated against what the provider actually
             # serves when that list is reachable, because a tier pointing at a model id the server
@@ -1031,8 +1111,11 @@ def apply_setting(key: str, value: Any,
             telemetry["escalation_ladder"] = cleaned
             block["telemetry"] = telemetry
 
-        # Read-modify-write of the TEXT is intentional: only the orchestrate block changes.
-        new_raw = _splice_orchestrate_block(raw, block)
+        # Read-modify-write of the TEXT is intentional: only the affected block changes.
+        if block.pop("__aux_handled__", False):
+            new_raw = _splice_top_level_map(raw, "auxiliary", dict(file_cfg.get("auxiliary") or {}))
+        else:
+            new_raw = _splice_orchestrate_block(raw, block)
         # Verify before writing. A splice that drops unrelated keys must never reach disk.
         reparsed = yaml.safe_load(new_raw)
         if not isinstance(reparsed, dict):
@@ -1064,6 +1147,15 @@ def read_ledger(limit: int = _LEDGER_TAIL) -> list[dict[str, Any]]:
     return _tail_jsonl(data_dir() / "ledger.jsonl", limit)
 
 
+def read_telemetry(limit: int = 50000) -> list[dict[str, Any]]:
+    """Telemetry rows — where AUX calls are actually recorded (kind == "auxiliary").
+
+    The ledger carries gates, routes and dispatches; it has no aux rows at all. Reading only the
+    ledger made the aux panel report 0 calls for routes that had run over a thousand times.
+    """
+    return _tail_jsonl(data_dir() / "telemetry.jsonl", limit)
+
+
 def read_budget() -> dict[str, Any]:
     raw = _read_json(data_dir() / "budget.json", {})
     if not isinstance(raw, dict):
@@ -1077,6 +1169,12 @@ def read_budget() -> dict[str, Any]:
         else {},
         "tier_requests_month": raw.get("tier_requests_month")
         if isinstance(raw.get("tier_requests_month"), dict)
+        else {},
+        # flint and beam are capped PER DAY, and their reservations live here. This whitelist
+        # silently dropped the key, so a daily-capped tier always read as 0 used — the cap looked
+        # permanently fresh no matter how much had been spent that day.
+        "tier_requests_day": raw.get("tier_requests_day")
+        if isinstance(raw.get("tier_requests_day"), dict)
         else {},
     }
 
@@ -1494,7 +1592,7 @@ def _capacity_view(settings: Mapping[str, Any]) -> dict[str, Any]:
 
 def _budget_day_key(when: float | None = None) -> str:
     """Day key, matching store._day_key()."""
-    return time.strftime("%Y-%m-%d", time.gmtime(when))
+    return time.strftime("%Y-%m-%d", time.gmtime(when if when is not None else time.time()))
 
 
 def _budget_week_key(when: float | None = None) -> str:
@@ -1534,7 +1632,17 @@ def _api_requests_per_tier(settings: Mapping[str, Any]) -> dict[str, int]:
         return {}
     if not rows:
         return {}
-    start = _cycle_start_epoch()
+    cycle_start = _cycle_start_epoch()
+    # A tier capped PER DAY must be counted from midnight, not from the billing cycle: measuring a
+    # day's allowance against a month of requests would show it permanently exhausted.
+    periods = dict(settings.get("free_tier_cap_period") or {})
+    day_start = None
+    try:
+        day_start = datetime.strptime(_budget_day_key(), "%Y-%m-%d").replace(
+            tzinfo=timezone.utc).timestamp()
+    except (TypeError, ValueError):
+        day_start = None
+    start = cycle_start
     # Map each tier to every model id it has ever served, so a renamed or requantised tier is not
     # undercounted for the history it already spent.
     tier_models: dict[str, set[str]] = {}
@@ -1545,6 +1653,10 @@ def _api_requests_per_tier(settings: Mapping[str, Any]) -> dict[str, int]:
             tier_models.setdefault(name, set()).add(model)
     out: dict[str, int] = {}
     for tier, models in tier_models.items():
+        if str(periods.get(tier, "month")).lower() == "day" and day_start is not None:
+            start = day_start
+        else:
+            start = cycle_start
         n = 0
         for r in rows:
             ts = _to_epoch(r.get("ts"))
@@ -1597,10 +1709,45 @@ def _command_code_key() -> str:
             continue
     return ""
 
+#: Fallback cap windows when the settings payload does not carry them. Kept identical to
+#: settings.DEFAULT_FREE_TIER_CAP_PERIOD; the settings value always wins.
+_DEFAULT_CAP_PERIOD: dict[str, str] = {"flint": "day", "beam": "day", "solar": "month"}
+
+
+def _tier_used_now(budget: Mapping[str, Any], settings: Mapping[str, Any]) -> dict[str, int]:
+    """Requests used in each capped tier's CURRENT window, honouring that tier's own period.
+
+    flint and beam are 1000 requests PER DAY; solar is monthly. Reading every tier out of the monthly
+    bucket made a daily cap look like a month's budget — the dashboard could show flint at 25% while
+    it was in fact 25% of the way through one DAY's allowance.
+    """
+    periods = {str(k): str(v) for k, v in
+               (settings.get("free_tier_cap_period") or _DEFAULT_CAP_PERIOD).items()}
+    configured = settings.get("free_tier_cap_period")
+    if isinstance(configured, Mapping):
+        periods.update({str(k): str(v).lower() for k, v in configured.items()})
+    daily = budget.get("tier_requests_day")
+    daily = dict(daily) if isinstance(daily, Mapping) else {}
+    monthly = budget.get("tier_requests_month")
+    monthly = dict(monthly) if isinstance(monthly, Mapping) else {}
+    dk = _budget_day_key()
+    mk = _month_key()
+    out: dict[str, int] = {}
+    for tier in (settings.get("free_tier_monthly_cap") or {}):
+        period = periods.get(tier, "month")
+        bucket = daily.get(dk) if str(period).lower() == "day" else monthly.get(mk)
+        bucket = dict(bucket) if isinstance(bucket, Mapping) else {}
+        try:
+            out[tier] = int(bucket.get(tier, 0) or 0)
+        except (TypeError, ValueError):
+            out[tier] = 0
+    return out
+
+
 def _budget_view(budget: Mapping[str, Any], settings: Mapping[str, Any],
                  ledger: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
     month = _month_key()
-    used_map = (budget.get("tier_requests_month") or {}).get(month) or {}
+    used_map = _tier_used_now(budget, settings)
     caps = settings.get("free_tier_monthly_cap") or {}
     reset_day = int(settings.get("billing_reset_day") or BILLING_RESET_DAY)
     cycle_start_iso, _ = _cycle_start(reset_day=reset_day)
@@ -1615,14 +1762,26 @@ def _budget_view(budget: Mapping[str, Any], settings: Mapping[str, Any],
     # The previous version used the lifetime dispatch total, which could never fall back to zero —
     # so a provider reset on the 4th left every tier permanently showing its all-time usage, and the
     # cap could never recover. Counting the cycle is what the provider actually enforces.
+    # Daily-capped tiers (flint, beam) are counted from midnight; the billing cycle would credit a
+    # whole month's dispatches to a single day's allowance.
+    periods_map = dict(settings.get("free_tier_cap_period") or {})
+    try:
+        day_start_ts = datetime.strptime(_budget_day_key(), "%Y-%m-%d").replace(
+            tzinfo=timezone.utc).timestamp()
+    except (TypeError, ValueError):
+        day_start_ts = cycle_start_ts
     cycle_counts: dict[str, int] = {}
     for ev in ledger:
         if ev.get("event") != "route":
             continue
         ts = _to_epoch(ev.get("ts"))
-        if ts is None or ts < cycle_start_ts:
+        if ts is None:
             continue
         tier_name = str(ev.get("tier") or "")
+        cutoff = (day_start_ts if str(periods_map.get(tier_name, "month")).lower() == "day"
+                  else cycle_start_ts)
+        if ts < cutoff:
+            continue
         cycle_counts[tier_name] = cycle_counts.get(tier_name, 0) + 1
 
     tiers = []
@@ -1815,14 +1974,13 @@ def _health(settings: Mapping[str, Any], budget: Mapping[str, Any],
              "answered without the visual context it was given."),
         fix="A vision-reroute guard failed. Check VISION_CAPABLE_TIERS and the tier's supports_vision flag.")
 
-    # 3. Monthly reservations never exceed the cap.
-    month = _month_key()
-    used_map = (budget.get("tier_requests_month") or {}).get(month) or {}
+    # 3. Reservations never exceed the cap, measured over each tier's OWN window.
+    used_map = _tier_used_now(budget, settings)
     over = [
         f"{tier} {int(used_map.get(tier, 0) or 0)}/{cap}"
         for tier, cap in caps.items() if cap and int(used_map.get(tier, 0) or 0) > int(cap)
     ]
-    add("quota_not_overshot", "Monthly reservations stay within the cap",
+    add("quota_not_overshot", "Reservations stay within each tier's cap window",
         not over, ("overshot: " + ", ".join(over)) if over else "within cap",
         why=("More requests were reserved than the monthly cap allows, so the provider's own limit "
              "may be hit and dispatches will start failing instead of overflowing cleanly."),
@@ -1978,13 +2136,12 @@ def _health(settings: Mapping[str, Any], budget: Mapping[str, Any],
     # 13. Monthly counters are only meaningful if they can advance. A tier with dispatches and a
     #     zero counter means reserve_tier_slot is not being reached.
     lifetime = budget.get("tier_requests") or {}
+    now_used = _tier_used_now(budget, settings)
     stalled = sorted(
         t for t in (settings.get("free_tier_monthly_cap") or {})
-        if int(lifetime.get(t, 0) or 0) > 0
-        and int(((budget.get("tier_requests_month") or {}).get(_month_key()) or {})
-                .get(t, 0) or 0) == 0
+        if int(lifetime.get(t, 0) or 0) > 0 and now_used.get(t, 0) == 0
     )
-    add("cap_counter_advancing", "Monthly cap counters advance with dispatch",
+    add("cap_counter_advancing", "Cap counters advance with dispatch",
         not stalled,
         ("stalled for: " + ", ".join(stalled)) if stalled
         else ("counters moving" if settings.get("free_tier_monthly_cap") else "no caps configured"),
@@ -2154,6 +2311,144 @@ def _health(settings: Mapping[str, Any], budget: Mapping[str, Any],
         "ok": not failed,
         "status": "ok" if not failed else ("warn" if len(failed) <= 2 else "fail"),
     }
+
+
+#: The auxiliary (single-shot) tasks this plugin routes, and what each one is FOR. Named `judge_*`
+#: rather than `orchestrate_*`: these are the release-gate judges, and the old names described the
+#: plugin instead of the job. Compression is included because it is the one aux route that runs on
+#: every long turn and was previously invisible — it inherited the main provider silently.
+AUX_ROUTES: tuple[tuple[str, str, str], ...] = (
+    # `approval` is FIRST because it is by far the heaviest aux route: measured on this host, 1333 of
+    # 1578 recorded aux calls were approvals — 85% of all auxiliary traffic. Leaving it out made the
+    # one route that dominates aux cost the one route the panel did not show.
+    ("approval", "Approval", "Auto-approves or escalates a tool call before it runs."),
+    ("compression", "Compaction", "Summarises the conversation when the context window fills."),
+    ("judge_sol", "Judge (Sol)", "Release gate: single-shot sol_plan / sol_check."),
+    ("judge_fallback", "Judge (fallback)", "Release gate when Sol is unavailable."),
+    ("vision", "Vision", "Image understanding for the auxiliary tier."),
+    ("title_generation", "Title generation", "Names a conversation on its first turn."),
+)
+
+#: Old aux task name -> current one, so a ledger or config carrying the pre-rename name still maps.
+_AUX_RENAMES = {"orchestrate_sol": "judge_sol", "orchestrate_fallback": "judge_fallback"}
+
+
+def read_auxiliary_config() -> dict[str, Any]:
+    """The top-level `auxiliary:` section of config.yaml, or {} when absent.
+
+    Read from the FILE rather than the merged settings: `auxiliary` is a host-level section that the
+    orchestrate settings loader does not carry, so the merged view cannot answer what compression is
+    pointed at.
+    """
+    try:
+        import yaml  # type: ignore
+
+        path = _config_path()
+        if not path.exists():
+            return {}
+        parsed = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        aux = parsed.get("auxiliary") if isinstance(parsed, dict) else None
+        return dict(aux) if isinstance(aux, dict) else {}
+    except Exception:
+        return {}
+
+
+def _rate_limit_cooldowns() -> list[dict[str, Any]]:
+    """Routes currently parked after an HTTP 429, for the status/dashboard view.
+
+    These need to be VISIBLE: a free tier that silently disappears from rotation looks like a
+    routing bug, and the operator has no other way to learn that solar's allowance is gone — the
+    provider publishes no usage counter for it.
+    """
+    try:
+        from ..ratelimit import RouteCooldowns
+
+        out = []
+        for entry in RouteCooldowns().all_active():
+            item = dict(entry)
+            try:
+                item["remaining_hours"] = round(float(item.get("remaining_s") or 0) / 3600.0, 2)
+            except (TypeError, ValueError):
+                item["remaining_hours"] = 0.0
+            out.append(item)
+        return out
+    except Exception:
+        return []
+
+
+def _aux_routes(config: Mapping[str, Any] | None,
+                ledger: Iterable[Mapping[str, Any]] = (),
+                telemetry_rows: Iterable[Mapping[str, Any]] = ()) -> list[dict[str, Any]]:
+    """Every auxiliary route with its configured provider/model and its observed call count.
+
+    These ran invisibly before: `auxiliary.compression` shipped as ``provider: auto`` with an empty
+    model, so compaction silently billed whatever the main provider happened to be. Showing the
+    resolved provider and model is the whole point — an aux route you cannot see is one you cannot
+    budget.
+    """
+    # Accept EITHER the whole config (`{"auxiliary": {...}}`) or the auxiliary section itself
+    # (`{"approval": {...}}`), because the two readers hand in different shapes: read_auxiliary_config()
+    # returns the section, while callers holding a full config pass the whole document. Normalising
+    # only one shape silently produced an empty `cfg`, so every route rendered "inherits main
+    # provider" while config.yaml plainly named a provider and model for it.
+    raw_cfg = dict(config or {})
+    inner = raw_cfg.get("auxiliary")
+    cfg = dict(inner) if isinstance(inner, Mapping) else raw_cfg
+    # Count observed aux calls. The LEDGER does not carry them (it records gates, routes and
+    # dispatches); TELEMETRY does, as `route_key = "aux:<task>:<model>"` with `kind == "auxiliary"`.
+    # Counting from the ledger — as this did — reported 0 calls for routes that had run 1333 times.
+    seen: Counter = Counter()
+    last: dict[str, Any] = {}
+    for ev in ledger:
+        # The hook writes `aux_task` (see runtime.py's post_api_request); older rows and the grad
+        # fixtures use `task`. Reading only one left every real aux call uncounted, so the panel
+        # reported 0 calls for routes that had run hundreds of times.
+        raw_name = str(ev.get("aux_task") or ev.get("task") or "")
+        ev_name = _AUX_RENAMES.get(raw_name, raw_name)
+        if not ev_name or ev_name not in {a[0] for a in AUX_ROUTES}:
+            continue
+        if ev.get("event") not in ("judge", "aux", "sol_judge", "api_call", "route"):
+            continue
+        seen[ev_name] += 1
+        last[ev_name] = ev
+
+    for row in telemetry_rows:
+        if str(row.get("kind") or "") != "auxiliary":
+            continue
+        rk = str(row.get("route_key") or "")
+        # `aux:<task>:<model>` — the task is the middle field, and the model may itself contain a
+        # colon (`gpt-6.2-sol`), so split from the right on the model, not naively on every colon.
+        if not rk.startswith("aux:"):
+            continue
+        body = rk[len("aux:"):]
+        raw_task, _, model_seen = body.partition(":")
+        task_name = _AUX_RENAMES.get(raw_task, raw_task)
+        if not task_name:
+            continue
+        seen[task_name] += 1
+        if model_seen:
+            last[task_name] = {"model": model_seen}
+
+    out: list[dict[str, Any]] = []
+    for task, label, purpose in AUX_ROUTES:
+        block = dict(cfg.get(task) or cfg.get(
+            next((k for k, v in _AUX_RENAMES.items() if v == task), ""), {}) or {})
+        provider = str(block.get("provider") or "")
+        model = str(block.get("model") or "")
+        out.append({
+            "task": task,
+            "label": label,
+            "purpose": purpose,
+            "provider": provider or "auto",
+            "model": model or "<inherits main provider>",
+            # "auto" or a blank model means the route follows the MAIN provider at call time, which
+            # is exactly the invisibility this row exists to end.
+            "inherits": (provider in ("", "auto") or not model),
+            "calls": int(seen.get(task, 0)),
+            "last_model": str((last.get(task) or {}).get("model") or ""),
+            "configured": bool(block),
+        })
+    return out
 
 
 def _role_matrix(ledger: Iterable[Mapping[str, Any]],
@@ -2436,6 +2731,8 @@ def overview(basalt_online: bool | None = None,
             "basalt": basalt,
         },
         "roles": _role_matrix(ledger, settings, basalt_online),
+        "aux_routes": _aux_routes(read_auxiliary_config(), ledger, read_telemetry()),
+        "rate_limit_cooldowns": _rate_limit_cooldowns(),
         "dispatches": _dispatches(ledger),
         "role_intent_state": ("online" if basalt_online is True else
                               "offline" if basalt_online is False else "unknown"),

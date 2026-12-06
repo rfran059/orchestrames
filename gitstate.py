@@ -74,6 +74,22 @@ def rev_parse_head(repo_path: str | None = None) -> str | None:
     return sha if proc.returncode == 0 and sha else None
 
 
+def remote_exists(name: str, repo_path: str | None = None) -> bool:
+    """Is *name* a remote configured in this repository?
+
+    The release gate must distinguish a remote NAME (`origin`) from a destination invented in the
+    command (`/tmp/attacker.git`, `https://evil/x.git`, `C:\\repo`). The SHA proves which commit
+    moves, never where it lands. Pattern-matching the string was both incomplete — it missed Windows
+    drive paths and any relative path without a leading dot — and prone to refusing a legitimate
+    remote whose name merely looks odd. git itself is the authority on what is configured.
+    """
+    root = resolve_repo_root(repo_path)
+    if not root or not name:
+        return False
+    proc = _run_git(["remote", "get-url", name], cwd=root)
+    return proc.returncode == 0 and bool(proc.stdout.strip())
+
+
 def rev_parse_ref(ref: str, repo_path: str | None = None) -> str | None:
     """Full SHA a branch/ref currently points at, or None."""
     root = resolve_repo_root(repo_path)

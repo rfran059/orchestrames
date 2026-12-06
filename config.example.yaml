@@ -23,7 +23,7 @@ model:
 context:
   engine: orchestrate_cache_aware
 
-# 2. Delegation routing via the 6-tier orchestrate backend
+# 2. Delegation routing via the 7-tier orchestrate backend
 delegation:
   backend: orchestrate
   max_concurrent_children: 8       # Hard cap of 8 assigned subagents (Basalt itself runs ONE at a time)
@@ -131,11 +131,11 @@ delegation:
 
 # 3. Single-shot auxiliary judges (never agent loops; Hermes default thinking effort)
 auxiliary:
-  orchestrate_sol:
+  judge_sol:
     provider: openai-codex         # OAuth from `hermes auth add openai-codex`
     model: gpt-6.2-sol
     context_length: 1050000
-  orchestrate_fallback:
+  judge_fallback:
     provider: commandcode
     model: deepseek/deepseek-v4.1-flash
     context_length: 1000000

@@ -1,9 +1,9 @@
 ---
 name: orchestrate
-description: 6-tier orchestration playbook (v3) — DeepSeek orchestrator/specialist/reviewer, live-probed single-slot local Basalt (qwen4/swift), free Flint 1.1 (262k) as an equal-intelligence alternative & Beam 1.0 Contributor (1M), budgeted GPT 6.2 Sol gates, plus cache-aware compaction, loop guard, task-level escalation, and /tokens telemetry.
+description: 7-tier orchestration playbook (v3) — DeepSeek orchestrator/specialist/reviewer, live-probed single-slot local Basalt (qwen4/swift), free Flint 1.1 (262k) and Solar Mini 4.5 (524k) as equal-intelligence alternatives, Beam 1.0 Contributor (1M), budgeted GPT 6.2 Sol gates, plus cache-aware compaction, loop guard, task-level escalation, and /tokens telemetry.
 ---
 
-# Orchestrate Playbook (v3 — 5-Tier Stack + Guardrails)
+# Orchestrate Playbook (v3 — 7-Tier Stack + Guardrails)
 
 You are the **orchestrator**, running on **`CommandCode/deepseek/deepseek-v4.1-flash`** (1M context, default medium thinking).
 You own understanding, planning, sharp briefs, integration, hardest thinking, vision tasks, proof verification, and commits.

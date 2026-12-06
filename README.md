@@ -1,6 +1,6 @@
 # orchestrames
 
-A 6-tier routing, gating and telemetry plugin for [Hermes Agent](https://hermes-agent.nousresearch.com/docs).
+A 7-tier routing, gating and telemetry plugin for [Hermes Agent](https://hermes-agent.nousresearch.com/docs).
 
 It splits model work across a ladder that starts cheap and local, and only escalates when a task
 genuinely needs a bigger model — plus a single optional judge gate before commits, and raw token
@@ -149,8 +149,9 @@ delegation:
         thinker: beam
 
 auxiliary:
-  orchestrate_sol: { ... }
-  orchestrate_fallback: { ... }
+  judge_sol: { ... }        # Sol judge (release gate)
+  judge_fallback: { ... }   # judge used when Sol is unavailable
+  compression: { ... }      # runs on every long turn
 ```
 
 On Windows, `$HERMES_HOME` and `~/.hermes` are frequently **different** directories — resolve
@@ -162,7 +163,7 @@ the host-specific provider/endpoint corrections, and the smoke test.
 Standard library only, no network, no API keys:
 
 ```bash
-python -m unittest discover -s tests -q     # 158 tests
+python -m unittest discover -s tests -q     # 190 tests
 ```
 
 ## Layout

@@ -148,6 +148,38 @@ class OrchestrateCommand:
         if sub == "budget":
             return self._handle_budget(rest, settings)
 
+        if sub == "cooldowns":
+            # A 12-hour route cooldown needs a way out. `clear` takes an optional provider/model, or
+            # nothing at all to release every parked route.
+            try:
+                from .ratelimit import RouteCooldowns
+
+                cd = RouteCooldowns()
+            except Exception as exc:                       # pragma: no cover
+                return f"Cooldown store unavailable: {type(exc).__name__}: {exc}"
+            if rest and rest[0].lower() == "clear":
+                target = rest[1:]
+                if target:
+                    provider, model = target[0], (target[1] if len(target) > 1 else "")
+                    n = cd.clear(provider, model)
+                    return (f"Cleared the cooldown for {provider}/{model}." if n
+                            else f"No active cooldown for {provider}/{model}.")
+                n = cd.clear()
+                return f"Cleared {n} route cooldown(s)." if n else "No active route cooldowns."
+            active = cd.all_active()
+            if not active:
+                return ("Route cooldowns: none active. (An HTTP 429 parks a route for 12h; "
+                        "`/orchestrate cooldowns clear [provider model]` releases one.)")
+            lines = ["Route cooldowns (HTTP 429):"]
+            for e in active:
+                hrs = float(e.get("remaining_s") or 0) / 3600.0
+                lines.append(
+                    f"  {e.get('provider')}/{e.get('model')}: {hrs:.1f}h remaining "
+                    f"({e.get('reason')}) — release with `/orchestrate cooldowns clear "
+                    f"{e.get('provider')} {e.get('model')}`"
+                )
+            return "\n".join(lines)
+
         if sub == "ledger":
             limit = 15
             if rest:
@@ -347,28 +379,47 @@ class OrchestrateCommand:
         return out
 
     def _format_monthly_caps(self, settings: OrchestrateSettings) -> str:
-        """`flint 137/1000 this cycle (13.7%), resets 2026-01-04` per metered tier."""
+        """`flint 137/1000 today (13.7%), resets 2026-12-07` per metered tier.
+
+        The WINDOW is per tier: flint and beam allow 1000 requests PER DAY, so reporting them out of
+        a monthly bucket understated pressure by up to 30x. The helper now reads each tier's own
+        period and names it in the label.
+        """
         caps = settings.free_tier_monthly_cap or {}
         metered = {k: int(v or 0) for k, v in caps.items() if int(v or 0) > 0}
         overflow = settings.free_tier_cap_overflow or "refuse"
         if not metered:
             return "Free-tier allowances: none configured (unmetered)."
-        # The providers reset on the 4th, not the 1st; the label says which boundary is in force.
         # THE CAP IS IN API REQUESTS, NOT DISPATCHES. The provider bills one request per tool turn,
         # so 8 flint dispatches cost 243 requests. This line used to print the dispatch reservation
         # and call it "reserved", which under-reported by ~20x next to a dashboard showing the real
         # figure — the same number meaning two things is worse than one honest number.
-        api_calls = self._api_requests_per_tier(settings)
-        lines = [f"Free-tier allowances (billing cycle, resets {next_month_start()}):"]
+        #
+        # THE WINDOW IS PER TIER. flint and beam allow 1000 requests PER DAY; a monthly bucket made
+        # the same 1000 look like a month's budget, understating how close the day was to the wall.
+        periods = dict(settings.free_tier_cap_period or {})
+        # ONE calculation, shared with the dashboard. These used to be two implementations and they
+        # disagreed in the same session (253 vs 251 for flint, 4 vs 0 for beam).
+        totals = self.store.tier_window_totals(metered, periods,
+                                              cycle_start_epoch=self._cycle_start_epoch())
+        windows = sorted({periods.get(t, "month") for t in metered})
+        if len(windows) == 1:
+            header = ("Free-tier allowances (per day, resets daily):" if windows[0] == "day"
+                      else f"Free-tier allowances (billing cycle, resets {next_month_start()}):")
+        else:
+            header = "Free-tier allowances (window differs by tier):"
+        lines = [header]
         for tier, cap in metered.items():
-            st = self.store.quota_status(tier, cap)
-            dispatches = int(st["used"] or 0)
-            used = max(dispatches, int(api_calls.get(tier, 0) or 0))
+            t = totals.get(tier) or {}
+            period = str(t.get("period") or periods.get(tier, "month")).lower()
+            used = int(t.get("used") or 0)
             pct = (used / cap * 100.0) if cap else 0.0
             flag = "  EXHAUSTED" if used >= cap else ""
-            basis = "requests" if used > dispatches else "dispatches"
+            basis = "requests" if int(t.get("api_requests") or 0) >= int(t.get("reserved") or 0) \
+                else "dispatches"
+            when = "today" if period == "day" else "this cycle"
             lines.append(
-                f"  {tier}: {used}/{cap} API requests this cycle ({pct:.1f}%) [{basis}]{flag}"
+                f"  {tier}: {used}/{cap} API requests {when} ({pct:.1f}%) [{basis}]{flag}"
             )
         lines.append(
             "  (the cap counts API REQUESTS — one per tool call a child makes — so it runs far above"

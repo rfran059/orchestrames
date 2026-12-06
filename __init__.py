@@ -1,4 +1,4 @@
-"""Hermes Agent entry point for the v3 6-tier orchestrate routing, gating & telemetry plugin."""
+"""Hermes Agent entry point for the v3 7-tier orchestrate routing, gating & telemetry plugin."""
 
 from __future__ import annotations
 
@@ -111,14 +111,14 @@ def register(ctx: Any) -> None:
     if hasattr(ctx, "register_auxiliary_task"):
         ctx.register_auxiliary_task(
             initial_settings.sol_task,
-            display_name="Orchestrate Sol Judge",
-            description="Single-shot plan, deadlock, and release gate calls to OpenAI/gpt-6.2-sol.",
+            display_name="Judge (Sol)",
+            description="Single-shot plan, deadlock, and release-gate calls to OpenAI/gpt-6.2-sol.",
             defaults={},
         )
         ctx.register_auxiliary_task(
             initial_settings.fallback_task,
-            display_name="Orchestrate Fallback Judge",
-            description="Fallback single-shot judge (DeepSeek V4.1 Flash) when Sol budget is spent or unavailable.",
+            display_name="Judge (fallback)",
+            description="Release-gate judge used when Sol is unavailable: DeepSeek V4.1 Flash.",
             defaults={},
         )
 
@@ -171,14 +171,14 @@ def register(ctx: Any) -> None:
             ctx.register_command(
                 "orchestrate",
                 cmd.handle,
-                description="Control 6-tier orchestration mode, Basalt probe, lanes, gates, budget, telemetry, and ledger.",
+                description="Control 7-tier orchestration mode, Basalt probe, lanes, gates, budget, telemetry, and ledger.",
                 args_hint="[status|tokens|probe|on|off|lane|unlock|lock|budget|ledger|reset|help]",
             )
         except TypeError:
             ctx.register_command(
                 "orchestrate",
                 cmd.handle,
-                description="Control 6-tier orchestration mode, Basalt probe, lanes, gates, budget, telemetry, and ledger.",
+                description="Control 7-tier orchestration mode, Basalt probe, lanes, gates, budget, telemetry, and ledger.",
             )
 
     skill_path = _PLUGIN_DIR / "skills" / "orchestrate" / "SKILL.md"

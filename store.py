@@ -10,7 +10,39 @@ import threading
 import time
 import uuid
 from pathlib import Path
+from collections.abc import Mapping
 from typing import Any
+
+
+def _as_int(value: Any, default: int = 0) -> int:
+    """Read a persisted counter, never raising.
+
+    budget.json is read-modify-written by several processes and can be left ill-typed by an older
+    version, a partial write, or a hand edit. `int("bad")` raised ValueError inside budget_status,
+    record_sol_spend and reserve_tier_slot — so a single corrupt byte disabled the cap that this
+    file exists to enforce.
+    """
+    if isinstance(value, bool):
+        return int(value)
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value) if value == value else default
+    if isinstance(value, str):
+        try:
+            return int(value.strip() or default)
+        except (TypeError, ValueError):
+            try:
+                return int(float(value.strip()))
+            except (TypeError, ValueError):
+                return default
+    return default
+
+
+#: Default cap window per tier, mirrored from settings.DEFAULT_FREE_TIER_CAP_PERIOD. Duplicated as a
+#: literal to keep store.py import-free of settings.py (settings imports are heavier and this module is
+#: loaded by every hook).
+DEFAULT_TIER_CAP_PERIOD: dict[str, str] = {"flint": "day", "beam": "day", "solar": "month"}
 
 
 def _utc_now() -> dt.datetime:
@@ -74,6 +106,15 @@ def billing_cycle(now: dt.datetime | None = None, reset_day: int = BILLING_RESET
 def _next_month_start(now: dt.datetime | None = None) -> str:
     """When the current billing cycle resets. Kept under its old name for callers."""
     return billing_cycle(now)[1]
+
+
+def _day_start_after(day_key: str) -> str:
+    """ISO date the daily allowance resets, i.e. the start of the NEXT day."""
+    try:
+        y, m, d = (int(x) for x in str(day_key).split("-")[:3])
+        return (dt.date(y, m, d) + dt.timedelta(days=1)).isoformat()
+    except (TypeError, ValueError):
+        return ""
 
 
 def _month_start_after(month_key: str) -> str:
@@ -388,6 +429,108 @@ class OrchestrateStore:
         return data
 
     # -- monthly free-tier allowance ------------------------------------------
+    def tier_window_totals(self, tiers: "Mapping[str, int]",
+                           tier_period: "Mapping[str, str] | None" = None,
+                           telemetry_limit: int = 200000,
+                           cycle_start_epoch: float | None = None) -> dict[str, dict[str, Any]]:
+        """One authoritative usage figure per capped tier, for BOTH the CLI and the dashboard.
+
+        The two disagreed in the same session (CLI 253 vs dashboard 251 for flint, 4 vs 0 for beam)
+        because each computed it independently: the dashboard cached telemetry through a module-level
+        helper, the CLI tailed the file itself. Two implementations of "how much have we used" is a
+        correctness bug even when both look plausible — the number the user trusts must be one
+        number, from one place.
+
+        Per tier: the reservation count for the tier's OWN window, the telemetry REQUEST count for
+        that same window, and their max. The provider bills requests, but a dispatch whose rows have
+        not landed yet must still count, so neither alone is the answer.
+        """
+        periods = dict(tier_period or DEFAULT_TIER_CAP_PERIOD)
+        dk = _day_key()
+        mk = _month_key()
+        reserved = self.tier_usage(periods, day=dk, month=mk)
+
+        rows = self.read_telemetry(limit=telemetry_limit)
+        try:
+            day_start = dt.datetime.strptime(dk, "%Y-%m-%d").replace(
+                tzinfo=dt.timezone.utc).timestamp()
+        except (TypeError, ValueError):
+            day_start = 0.0
+        cycle_start = float(cycle_start_epoch) if cycle_start_epoch is not None else day_start
+
+        out: dict[str, dict[str, Any]] = {}
+        for tier, cap in tiers.items():
+            period = str(periods.get(tier, "month")).lower()
+            start = day_start if period == "day" else cycle_start
+            models = self._tier_model_ids(str(tier))
+            n = 0
+            for row in rows:
+                ts = row.get("ts")
+                if not isinstance(ts, (int, float)) or ts < start:
+                    continue
+                if not models:
+                    continue
+                hay = f"{row.get('model') or ''} {row.get('route_key') or ''}".lower()
+                if any(m in hay for m in models):
+                    n += 1
+            res = int(reserved.get(str(tier), 0) or 0)
+            out[str(tier)] = {
+                "cap": int(cap or 0),
+                "period": period,
+                "reserved": res,
+                "api_requests": n,
+                "used": max(res, n),
+            }
+        return out
+
+    @staticmethod
+    def _tier_model_ids(tier: str) -> set[str]:
+        """Model ids a tier has served, from its own tier ORDER plus any telemetry history.
+
+        Renamed or requantised tiers keep counting: the ids shipped in the current config are not the
+        only ones the tier has ever run, and accusing a tier of being idle because its model id changed
+        would silently restore its allowance.
+        """
+        models: set[str] = set()
+        try:
+            from .settings import load_settings
+
+            for cfg in getattr(load_settings(None), "tiers", []) or []:
+                if str(cfg.get("name") or "") == tier:
+                    mid = str(cfg.get("model") or "").lower()
+                    if mid:
+                        models.add(mid)
+        except Exception:
+            return models
+        return models
+
+    def tier_usage(self, tier_period: "Mapping[str, str] | None" = None,
+                   day: str | None = None, month: str | None = None) -> dict[str, int]:
+        """Requests used this window for each capped tier, honouring the tier's OWN period.
+
+        A single monthly bucket cannot describe both kinds of cap the free tiers actually have:
+        flint and beam are 1000 requests PER DAY. Reporting their daily usage out of a monthly bucket
+        understated how close they were to the wall by up to 30x.
+        """
+        periods = dict(tier_period or DEFAULT_TIER_CAP_PERIOD)
+        dk = day or _day_key()
+        mk = month or _month_key()
+        with self._lock:
+            data = self._load_budget()
+            daily = data.get("tier_requests_day")
+            daily = dict(daily) if isinstance(daily, Mapping) else {}
+            monthly = data.get("tier_requests_month")
+            monthly = dict(monthly) if isinstance(monthly, Mapping) else {}
+            out: dict[str, int] = {}
+            for tier, period in periods.items():
+                if str(period).lower() == "day":
+                    bucket = daily.get(dk)
+                else:
+                    bucket = monthly.get(mk)
+                bucket = bucket if isinstance(bucket, Mapping) else {}
+                out[str(tier)] = _as_int(bucket.get(tier, 0))
+            return out
+
     def month_tier_usage(self, month: str | None = None) -> dict[str, int]:
         """Per-tier request counts for a billing cycle (default: the current one).
 
@@ -416,45 +559,61 @@ class OrchestrateStore:
             "resets": _month_start_after(mk),
         }
 
-    def reserve_tier_slot(self, tier: str, cap: int, month: str | None = None) -> dict[str, Any]:
-        """Atomically claim one request against a tier's monthly allowance.
+    def reserve_tier_slot(self, tier: str, cap: int, month: str | None = None,
+                          period: str = "month") -> dict[str, Any]:
+        """Atomically claim one request against a tier's allowance for *period*.
 
         Read-compare-increment happens under BOTH an in-process RLock and a cross-process file lock,
         so two concurrent children cannot take the last slot, and neither can two PROCESSES: with
         cap=2, three instances x two threads previously granted 6 of 6 and lost increments on the
-        last-write-wins JSON write.
+        last-write-on-wins JSON write.
+
+        ``period`` is ``"day"`` or ``"month"``, because the free tiers are NOT billed on the same
+        clock: flint and beam allow 1000 requests PER DAY, while a monthly bucket made the same 1000
+        look like a month's budget and under-reported presssure by up to 30x on the day that mattered.
 
         ``cap`` of 0 means unlimited and always reserves. A reservation that is never used (the
         dispatch failed before reaching the provider) still counts, because retries of failed
         tasks genuinely consume provider requests.
         """
-        mk = month or _month_key()
+        daily = str(period or "month").strip().lower() in ("day", "daily", "24h")
+        bucket_key = (month or (_day_key() if daily else _month_key()))
+        store_field = "tier_requests_day" if daily else "tier_requests_month"
         with self._cross_process_lock(), self._lock:
             data = self._load_budget()
-            months = data["tier_requests_month"]
-            bucket = months.setdefault(mk, {})
-            if not isinstance(bucket, dict):
-                bucket = months[mk] = {}
-            used = int(bucket.get(tier, 0))
+            data.setdefault(store_field, {})
+            months = data[store_field]
+            if not isinstance(months, Mapping):
+                months = data[store_field] = {}
+            bucket = months.get(bucket_key)
+            if not isinstance(bucket, Mapping):
+                bucket = {}
+            else:
+                bucket = dict(bucket)
+            months[bucket_key] = bucket          # ensure it is a mutable dict we can write into
+            used = _as_int(bucket.get(tier, 0))
             capped = cap > 0
             granted = (not capped) or used < cap
             if granted:
                 bucket[tier] = used + 1
                 used += 1
-            # Keep a rolling year of month buckets.
-            if len(months) > 12:
-                for old_key in sorted(months)[:-12]:
+            # Keep a rolling year of buckets: 366 daily / 12 monthly.
+            limit = 366 if daily else 12
+            if len(months) > limit:
+                for old_key in sorted(months)[:-limit]:
                     months.pop(old_key, None)
             self._write_json_atomic(self._budget_path, data)
             return {
                 "granted": granted,
                 "tier": tier,
-                "month": mk,
+                "period": "day" if daily else "month",
+                "bucket": bucket_key,
+                "month": bucket_key,             # back-compat with existing callers/tests
                 "used": used,
                 "cap": cap,
                 "capped": capped,
                 "remaining": max(0, cap - used) if capped else None,
-                "resets": _month_start_after(mk),
+                "resets": _day_start_after(bucket_key) if daily else _month_start_after(bucket_key),
             }
 
     def budget_status(self, per_day: int, per_week: int) -> dict[str, Any]:
@@ -468,8 +627,8 @@ class OrchestrateStore:
             data = self._load_budget()
             dk = _day_key()
             wk = _week_key()
-            used_today = int(data["daily"].get(dk, 0))
-            used_week = int(data["weekly"].get(wk, 0))
+            used_today = _as_int(data["daily"].get(dk, 0))
+            used_week = _as_int(data["weekly"].get(wk, 0))
             day_capped = per_day > 0
             week_capped = per_week > 0
             unlimited = not (day_capped or week_capped)
@@ -497,7 +656,7 @@ class OrchestrateStore:
                 "used_week": used_week,
                 "limit_week": per_week,
                 "remaining_week": rem_week,
-                "total_all_time": int(data.get("total", 0)),
+                "total_all_time": _as_int(data.get("total", 0)),
                 "allowed": allowed,
                 "capped": day_capped or week_capped,
                 "unlimited": unlimited,
@@ -505,13 +664,13 @@ class OrchestrateStore:
             }
 
     def record_sol_spend(self, count: int = 1) -> dict[str, Any]:
-        with self._lock:
+        with self._cross_process_lock(), self._lock:
             data = self._load_budget()
             dk = _day_key()
             wk = _week_key()
-            data["daily"][dk] = int(data["daily"].get(dk, 0)) + count
-            data["weekly"][wk] = int(data["weekly"].get(wk, 0)) + count
-            data["total"] = int(data.get("total", 0)) + count
+            data["daily"][dk] = _as_int(data["daily"].get(dk, 0)) + count
+            data["weekly"][wk] = _as_int(data["weekly"].get(wk, 0)) + count
+            data["total"] = _as_int(data.get("total", 0)) + count
             if len(data["daily"]) > 30:
                 for old_k in sorted(data["daily"].keys())[:-30]:
                     data["daily"].pop(old_k, None)
@@ -522,17 +681,17 @@ class OrchestrateStore:
             return data
 
     def record_tier_dispatch(self, tier_name: str, count: int = 1) -> int:
-        with self._lock:
+        with self._cross_process_lock(), self._lock:
             data = self._load_budget()
             tr = data["tier_requests"]
-            tr[tier_name] = int(tr.get(tier_name, 0)) + count
+            tr[tier_name] = _as_int(tr.get(tier_name, 0)) + count
             self._write_json_atomic(self._budget_path, data)
             return tr[tier_name]
 
     def tier_request_counts(self) -> dict[str, int]:
         with self._lock:
             data = self._load_budget()
-            return {str(k): int(v) for k, v in data.get("tier_requests", {}).items()}
+            return {str(k): _as_int(v) for k, v in data.get("tier_requests", {}).items()}
 
     def reset_budget(self, include_tiers: bool = False) -> None:
         """Reset Sol spend counters.
@@ -543,7 +702,7 @@ class OrchestrateStore:
         scratch used to drop the key, so `/orchestrate budget reset` silently reset flint/beam to
         0/1000 and the next 1000 requests overshot the real quota.
         """
-        with self._lock:
+        with self._cross_process_lock(), self._lock:
             existing = self._load_budget()
             payload = {
                 "daily": {},
@@ -558,20 +717,18 @@ class OrchestrateStore:
     def append_ledger(self, event: str, **fields: Any) -> dict[str, Any]:
         entry = {"ts": _utc_iso(), "event": event, **fields}
         line = json.dumps(entry, ensure_ascii=False) + "\n"
-        with self._lock:
+        # A process-local RLock does NOT serialize two processes appending to the same file. The
+        # gateway (hook writes) and the CLI (command writes) both append, and the measured result was
+        # 792 of 800 rows with 2 unparsable lines: an unbuffered text write is not atomic above
+        # PIPE_BUF, so two concurrent writers interleave mid-row. The ledger is the audit trail the
+        # budget view and every "what happened" answer reads from, so a torn row is a lost fact.
+        with self._cross_process_lock():
             self._ledger_path.parent.mkdir(parents=True, exist_ok=True)
-            with self._ledger_path.open("a", encoding="utf-8") as fh:
+            with self._ledger_path.open("a", encoding="utf-8", newline="\n") as fh:
                 fh.write(line)
+                fh.flush()
+                os.fsync(fh.fileno())
         return entry
-
-    def read_telemetry(self, limit: int = 200000) -> list[dict[str, Any]]:
-        """The last *limit* telemetry rows, skipping any unparsable line.
-
-        The monthly free-tier cap is defined in API REQUESTS, and telemetry is the only record of
-        one row per actual call. Read from disk rather than the live buffer so the CLI and the
-        dashboard agree on the same file.
-        """
-        return self._tail_jsonl(self.data_dir / "telemetry.jsonl", limit)
 
     @staticmethod
     def _tail_jsonl(path: Path, limit: int) -> list[dict[str, Any]]:

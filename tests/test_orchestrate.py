@@ -1,4 +1,4 @@
-"""Offline unit tests for the 5-tier orchestrate Hermes plugin (stdlib only)."""
+"""Offline unit tests for the 7-tier orchestrate Hermes plugin (stdlib only)."""
 
 from __future__ import annotations
 
@@ -100,7 +100,10 @@ class TestDashboardAggregate(unittest.TestCase):
         (self.data / "budget.json").write_text(json.dumps({
             "daily": {}, "weekly": {}, "total": 3,
             "tier_requests": {"flint": 5, "beam": 1},
-            "tier_requests_month": {"2026-12": {"flint": 2}},
+            # flint is capped PER DAY, so its reservation lives in the daily bucket. A monthly entry
+            # here would be a different tier's basis and must not count toward today.
+            "tier_requests_day": {time.strftime("%Y-%m-%d", time.gmtime()): {"flint": 2}},
+            "tier_requests_month": {"2026-12": {"beam": 2}},
         }), encoding="utf-8")
         (self.data / "state.json").write_text(json.dumps({
             "enabled": True, "unlocked": False,
@@ -154,16 +157,17 @@ class TestDashboardAggregate(unittest.TestCase):
            The provider counts them regardless. USED is therefore the larger of the reservation
            counter and the dispatches the ledger records.
 
-        2. THE COUNT IS PER BILLING CYCLE, NOT LIFETIME. These providers reset on the 4th. A
-           lifetime total can never fall back to zero, so after a reset every tier would sit
-           permanently at its all-time usage and the cap could never recover. This fixture's
-           lifetime counter says flint=5 while the cycle holds 1, and `used` must report the cycle.
+        2. THE COUNT IS WITHIN THE TIER'S OWN WINDOW, NOT LIFETIME. flint and beam allow 1000
+           requests PER DAY, so their window starts at midnight; a lifetime total can never fall
+           back to zero and the cap could never recover. This fixture's lifetime counter says
+           flint=5 while today holds 2, and `used` must report today.
         """
         agg = self._agg()
         tiers = {t["tier"]: t for t in agg.overview()["budget"]["tiers"]}
-        # max(reserved this cycle = 2, ledger routes this cycle = 1) => 2
+        # max(reserved today = 2, ledger routes today = 0) => 2. The fixture's flint route is dated
+        # 2026-12-04, which is NOT today, so a daily-capped tier must not count it.
         self.assertEqual(tiers["flint"]["used"], 2,
-                         "usage must be the larger of the reservation counter and the cycle ledger")
+                         "usage must be the larger of the reservation counter and the window ledger")
         self.assertEqual(tiers["flint"]["cap"], 1000)
         for gone in ("reserved", "dispatched_lifetime", "unmetered_dispatches"):
             self.assertNotIn(gone, tiers["flint"], f"{gone} should be replaced by `used`")
@@ -1884,10 +1888,10 @@ class TestDashboardAggregate(unittest.TestCase):
             self.assertEqual(OFFLINE_ROLE_TIERS.get(role), "beam",
                              f"{role} must fall to beam when Basalt is down, never flint")
         # thinker is already beam; scout/worker/coder are the Basalt-class roles that legitimately
-        # fall to flint.
+        # fall to a free worker tier — solar (524k) in preference to flint (262k).
         self.assertEqual(OFFLINE_ROLE_TIERS.get("thinker"), "beam")
         for role in ("scout", "worker", "coder"):
-            self.assertEqual(OFFLINE_ROLE_TIERS.get(role), "flint")
+            self.assertEqual(OFFLINE_ROLE_TIERS.get(role), "solar")
 
     def test_free_tier_taken_while_basalt_is_up_is_flagged(self) -> None:
         """Documents a rule, but the router should SAY when it sees it broken.
@@ -2104,6 +2108,7 @@ class TestDashboardAggregate(unittest.TestCase):
         (repo / "a.py").write_text("x = 1\n", encoding="utf-8")
         git("add", "-A")
         git("commit", "-qm", "one")
+        git("remote", "add", "origin", "https://example.com/r.git")
         head = git("rev-parse", "HEAD").stdout.strip()
 
         self.assertIsNone(rules.push_authorization_problem("git push origin main", str(repo), head))
@@ -2134,7 +2139,7 @@ class TestDashboardAggregate(unittest.TestCase):
             (r"4.u00d7 the context", "flint has the SAME 262,144 context"),
             (r"\b4 slots\b", "each local tier has 1 channel"),
             (r"\b8 lanes\b", "Basalt runs ONE profile at a time"),
-            (r"\b5-tier\b", "there are six tiers"),
+            (r"\b5-tier\b", "there are seven dispatchable tiers"),
             # A test count in prose goes stale every time a test is added, so assert there IS a count
             # rather than pinning it — and check it against the real number at the end of this test.
             (r"qwen4-35b-a3b-np4-512k", "that profile is retired"),
@@ -2358,11 +2363,28 @@ class TestDashboardAggregate(unittest.TestCase):
             "git cherry-pick --no-commit abc123",
             "git revert --no-commit HEAD",
             "git merge --no-commit feature",
-            "git merge --no-ff feature",
             "git merge --abort",
             "git pull --ff-only",
         ):
             self.assertFalse(is_git_commit(cmd, W), f"non-committing form flagged: {cmd}")
+
+        # `--no-ff` belonged in that list and never should have: it FORCES a merge commit even when
+        # a fast-forward was possible, so it is the opposite of a no-commit flag. Listing it there
+        # meant `git merge --no-ff -m msg feat` created history with no release verdict.
+        for cmd in (
+            "git merge --no-ff feature",
+            "git merge --no-ff -m merged feat",
+            "(git merge --no-ff feature)",
+        ):
+            self.assertTrue(is_git_commit(cmd, W), f"--no-ff creates a commit, gate missed it: {cmd}")
+
+        # `-x` is the short spelling of `rebase --exec`; the payload runs as a command.
+        for cmd in (
+            "git rebase -x 'git commit --amend' HEAD~3",
+            "git rebase -x 'git push --force' origin",
+        ):
+            self.assertTrue(is_git_commit(cmd, W) or is_git_push(cmd, W),
+                            f"short -x payload ran ungateed: {cmd}")
         self.assertFalse(is_git_commit("git status", W), "a non-commit must not be flagged")
 
         for cmd in (
@@ -2400,6 +2422,315 @@ class TestDashboardAggregate(unittest.TestCase):
                     "git push --verb origin main"):
             self.assertIsNone(push_authorization_problem(cmd, repo, sha),
                               f"safe push refused: {cmd}")
+
+    def test_no_shipped_text_states_the_wrong_tier_count(self) -> None:
+        """A tier count in prose is a claim about code, and it drifted twice.
+
+        The plugin went 5 -> 6 -> 7 tiers across shipped text with every count hand-written in
+        README, plugin.yaml, manifest.json, config.example.yaml, SKILL.md and four docstrings. Each
+        time a grep found the stale ones only because someone remembered to look.
+
+        This derives the real count and fails on any shipped text that states a different one.
+        """
+        import re as _re
+
+        root = Path(__file__).resolve().parent.parent
+        if str(root) not in sys.path:
+            sys.path.insert(0, str(root))
+        from orchestrate.settings import DEFAULT_TIERS
+
+        # The prose count includes the Sol JUDGE as a tier: before solar existed there were five
+        # dispatchable tiers (qwen4, swift, flint, beam, deepseek) and the shipped text said
+        # "6-tier", counting Sol. So the number is DEFAULT_TIERS plus the judge — get this wrong and
+        # the guard demands a count nobody means.
+        from orchestrate.settings import DEFAULT_TIERS as _DT
+        real = len(_DT) + 1     # + Sol, the single-shot judge
+        pattern = _re.compile(r"\b(\d+)[-\s]tiers?\b", _re.I)
+        skip = {"tests", "output", "cache", ".git", "plugin-data"}
+        offenders = []
+        for path in root.rglob("*"):
+            if not path.is_file() or path.suffix not in {".md", ".py", ".json", ".yaml", ".yml"}:
+                continue
+            if any(part in skip for part in path.parts):
+                continue
+            if path.name == "test_orchestrate.py":
+                continue          # this file names the counts it forbids
+            try:
+                text = path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                continue
+            for m in pattern.finditer(text):
+                if int(m.group(1)) != real:
+                    line = text[:m.start()].count("\n") + 1
+                    offenders.append(f"{path.relative_to(root).as_posix()}:{line} "
+                                     f"'{m.group(0)}' (real: {real})")
+        self.assertEqual(offenders, [],
+                         "shipped text states a tier count that does not match DEFAULT_TIERS")
+
+    def test_aux_routes_expose_provider_and_model_for_every_task(self) -> None:
+        """Compression ran invisibly as `auto` + empty model and silently billed the main provider.
+
+        The dashboard had no view of any auxiliary route at all, so the one call that runs on every
+        long turn was the one nobody could see or budget.
+        """
+        root = str(Path(__file__).resolve().parent.parent)
+        if root not in sys.path:
+            sys.path.insert(0, root)
+        agg = self._agg()
+
+        section = {
+            "compression": {"provider": "commandcode", "model": "stealth/glyph-cluster:free"},
+            "judge_sol": {"provider": "openai-codex", "model": "gpt-6.2-sol"},
+            "judge_fallback": {"provider": "commandcode", "model": "deepseek/deepseek-v4.1-flash"},
+            "approval": {"provider": "commandcode", "model": "deepseek/deepseek-v4.1-flash"},
+        }
+        # BOTH shapes must work: read_auxiliary_config() returns the SECTION, while a caller holding a
+        # full config passes the whole document. Testing only the wrapped shape is what let a bug
+        # through where `cfg` came back empty and every live route rendered "inherits main provider"
+        # even though config.yaml named a provider and model for it.
+        for shape, arg in (("section", section), ("whole config", {"auxiliary": section})):
+            rows = {r["task"]: r for r in agg._aux_routes(arg, [])}
+            for task in ("approval", "compression", "judge_sol", "judge_fallback", "vision"):
+                self.assertIn(task, rows, f"{task} missing from the aux view ({shape})")
+            self.assertEqual(rows["compression"]["model"], "stealth/glyph-cluster:free",
+                             f"compression model lost for {shape} input")
+            self.assertFalse(rows["compression"]["inherits"], f"{shape}: wrongly flagged inheriting")
+            self.assertEqual(rows["approval"]["model"], "deepseek/deepseek-v4.1-flash",
+                             "the heaviest aux route must resolve its model")
+            # An unconfigured route must be FLAGGED as inheriting, not silently rendered as normal.
+            self.assertTrue(rows["vision"]["inherits"],
+                            f"{shape}: a route with no explicit model must report that it inherits")
+            self.assertIn("inherits", rows["vision"]["model"])
+
+        # The old name must still map, so an existing config or ledger keeps reading correctly.
+        legacy = {"auxiliary": {"orchestrate_fallback": {"provider": "commandcode", "model": "x/y"}}}
+        legacy_rows = {r["task"]: r for r in agg._aux_routes(legacy, [])}
+        self.assertEqual(legacy_rows["judge_fallback"]["model"], "x/y",
+                         "the pre-rename task name must still resolve")
+
+    def test_aux_call_counts_come_from_telemetry_not_the_ledger(self) -> None:
+        """Aux calls live in telemetry as `route_key = aux:<task>:<model>`; the ledger has none.
+
+        Counting them from the ledger reported 0 calls for routes that had run more than a thousand
+        times, including every approval.
+        """
+        root = str(Path(__file__).resolve().parent.parent)
+        if root not in sys.path:
+            sys.path.insert(0, root)
+        agg = self._agg()
+
+        telemetry = [
+            {"kind": "auxiliary", "route_key": "aux:approval:deepseek/deepseek-v4.1-flash"},
+            {"kind": "auxiliary", "route_key": "aux:approval:deepseek/deepseek-v4.1-flash"},
+            {"kind": "auxiliary", "route_key": "aux:approval:recursive/flint-v1.1:free"},
+            {"kind": "auxiliary", "route_key": "aux:orchestrate_sol:gpt-6.2-sol"},
+            {"kind": "auxiliary", "route_key": "aux:vision:deepseek/deepseek-v4.1-flash"},
+            {"kind": "orchestrator", "route_key": "deepseek/deepseek-v4.1-flash"},   # not aux
+        ]
+        rows = {r["task"]: r for r in agg._aux_routes({}, [], telemetry)}
+        self.assertEqual(rows["approval"]["calls"], 3, "approval calls must be counted")
+        self.assertEqual(rows["vision"]["calls"], 1)
+        # A legacy task name in a recorded row must attribute to the current one.
+        self.assertEqual(rows["judge_sol"]["calls"], 1,
+                         "a legacy `orchestrate_sol` row must count as judge_sol")
+        # Models contain colons (`gpt-6.2-sol`), so the task must be parsed from a partition, not
+        # from a naive split of every colon.
+        self.assertEqual(rows["judge_sol"]["last_model"], "gpt-6.2-sol")
+
+    def test_push_is_bound_to_the_released_repository_and_a_named_remote(self) -> None:
+        """A release binds a SHA to ONE repo and ONE remote; both were unchecked.
+
+        `-C <other>` was stripped at the top of the parser and thrown away, so `rev_parse_ref`
+        resolved the branch in the RELEASED repo while git actually pushed a different one. And any
+        token in the remote position passed — `git push /tmp/attacker.git main` was AUTHORIZED.
+        """
+        root = str(Path(__file__).resolve().parent.parent)
+        if root not in sys.path:
+            sys.path.insert(0, root)
+        from orchestrate import gitstate, rules
+
+        repo = str(Path(__file__).resolve().parent.parent)
+        head = gitstate.rev_parse_head(repo)
+        self.assertTrue(head, "test needs a real repo HEAD")
+        sha = head[:12]
+
+        allowed = ("git push origin main", "git push", "git push origin")
+        for cmd in allowed:
+            self.assertIsNone(rules.push_authorization_problem(cmd, repo, sha),
+                              f"legitimate push refused: {cmd}")
+
+        refused = (
+            "git push /path/to/attacker.git main",
+            "git push ./evil.git main",
+            "git push https://evil.example/x.git main",
+            "git -C ../otherrepo push origin main",
+        )
+        for cmd in refused:
+            problem = rules.push_authorization_problem(cmd, repo, sha)
+            self.assertIsNotNone(problem, f"unauthorized destination approved: {cmd}")
+
+    def test_corrupt_state_degrades_instead_of_raising(self) -> None:
+        """A corrupt counter bricked every turn.
+
+        `build_turn_context` calls `int(conv.get(...))` inside `on_pre_llm_call`, so a string or
+        null counter raised ValueError/TypeError on EVERY turn — the conversation was unusable until
+        someone hand-edited state.json. Same shape in store.py: one ill-typed value in budget.json
+        disabled the tier cap. A counter is bookkeeping; unreadable must mean 0.
+        """
+        root = str(Path(__file__).resolve().parent.parent)
+        if root not in sys.path:
+            sys.path.insert(0, root)
+        import json as _json
+        import tempfile as _tempfile
+        from orchestrate import rules, store
+        from orchestrate.settings import load_settings
+
+        settings = load_settings(None)
+        for field, value in (
+            ("consecutive_failures", "abc"),
+            ("consecutive_failures", None),
+            ("stop_count", None),
+            ("stop_count", "abc"),
+            ("stop_count", 3.7),
+            ("release_fingerprint", 12345),
+            ("lane", 7),
+            ("stop_until", "not-a-date"),
+        ):
+            conv = {"lane": "high", "conversation_id": "c1", field: value}
+            try:
+                rules.build_turn_context(conv, {}, settings, True)
+            except Exception as exc:                       # noqa: BLE001 - this is the assertion
+                self.fail(f"build_turn_context raised on {field}={value!r}: "
+                          f"{type(exc).__name__}: {exc}")
+
+        d = Path(_tempfile.mkdtemp(dir=str(self.tmp)))
+        st = store.OrchestrateStore(data_dir=str(d))
+        for payload in (
+            {"daily": "lots", "tier_requests_month": {}},
+            {"daily": {"2026-12-06": "bad"}, "tier_requests_month": {"flint": "many"}},
+            {"daily": {}, "tier_requests_month": "nope"},
+            {"daily": [1, 2, 3], "tier_requests_month": {}},
+        ):
+            (d / "budget.json").write_text(_json.dumps(payload), encoding="utf-8")
+            for label, fn in (
+                ("budget_status", lambda: st.budget_status(50, 300)),
+                ("month_tier_usage", st.month_tier_usage),
+                ("record_sol_spend", lambda: st.record_sol_spend(1)),
+                ("reserve_tier_slot", lambda: st.reserve_tier_slot("flint", 1000)),
+                ("record_tier_dispatch", lambda: st.record_tier_dispatch("flint", 1)),
+            ):
+                try:
+                    fn()
+                except Exception as exc:               # noqa: BLE001
+                    self.fail(f"{label} raised on ill-typed budget.json "
+                              f"{_json.dumps(payload)[:50]}: {type(exc).__name__}: {exc}")
+
+    def test_ledger_appends_do_not_lose_or_tear_rows_across_processes(self) -> None:
+        """4 processes x 200 appends landed 732 rows; 2 were unparsable.
+
+        The gateway (hook writes) and the CLI (command writes) both append to the same ledger, and
+        an unbuffered text write is not atomic above PIPE_BUF, so concurrent writers interleaved
+        mid-row. The ledger is the audit trail every "what happened" answer reads.
+        """
+        import subprocess as sp
+
+        root = str(Path(__file__).resolve().parent.parent)
+        pkg_parent = str(Path(root).parent)
+        if pkg_parent not in sys.path:
+            sys.path.insert(0, pkg_parent)
+        from orchestrate.store import OrchestrateStore
+
+        d = Path(self.tmp) / "ledger_race"
+        d.mkdir(parents=True, exist_ok=True)
+        worker = d / "w.py"
+        worker.write_text(
+            "import sys\n"
+            f"sys.path.insert(0, {pkg_parent!r})\n"
+            "from orchestrate.store import OrchestrateStore\n"
+            "st = OrchestrateStore(data_dir=sys.argv[1])\n"
+            "for i in range(int(sys.argv[2])):\n"
+            "    st.append_ledger('probe', i=i)\n",
+            encoding="utf-8")
+        child_env = {k: v for k, v in os.environ.items()
+                     if k not in ("ORCHESTRATE_DATA_DIR", "HERMES_HOME")}
+        n = 100
+        procs = [sp.Popen([sys.executable, str(worker), str(d), str(n)],
+                          stdout=sp.DEVNULL, stderr=sp.DEVNULL, env=child_env)
+                 for _ in range(4)]
+        for pr in procs:
+            pr.wait()
+
+        raw = [ln for ln in (d / "ledger.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+        unparsable = []
+        for line in raw:
+            try:
+                json.loads(line)
+            except ValueError:
+                unparsable.append(line[:40])
+        self.assertEqual(len(raw), 4 * n, f"lost appends: {4 * n - len(raw)} of {4 * n}")
+        self.assertEqual(unparsable, [], f"torn rows: {unparsable}")
+
+    def test_plain_counters_survive_concurrent_processes(self) -> None:
+        """The counter increments lost 70% of their writes across processes.
+
+        `reserve_tier_slot` took a cross-process file lock, but `record_tier_dispatch` and
+        `record_sol_spend` still read-modify-wrote the same JSON under a process-local RLock only.
+        Measured with four processes x 80 increments: dispatch landed 83 of 320, sol landed 50 of 320
+        — silently, because the plan payload still parses and nothing reports a lost update.
+
+        A counter that under-reports is a cap that does not hold, so this is a money bug.
+        """
+        import subprocess as sp
+
+        root = str(Path(__file__).resolve().parent.parent)
+        # `from orchestrate.store import ...` needs the CONTAINING directory on the path, not the
+        # package dir itself. Inserting `.../plugins/orchestrate` made every worker die on import
+        # with ModuleNotFoundError, stderr went to DEVNULL, and the test then reported "160 of 160
+        # increments lost" — which looked exactly like the race it was written to catch.
+        pkg_parent = str(Path(root).parent)
+        if pkg_parent not in sys.path:
+            sys.path.insert(0, pkg_parent)
+        from orchestrate.store import OrchestrateStore
+
+        worker_body = (
+            "import sys\n"
+            f"sys.path.insert(0, {pkg_parent!r})\n"
+            "from orchestrate.store import OrchestrateStore\n"
+            "d, mode, n = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
+            "st = OrchestrateStore(data_dir=d)\n"
+            "for _ in range(n):\n"
+            "    if mode == 'dispatch': st.record_tier_dispatch('qwen4', 1)\n"
+            "    else: st.record_sol_spend(1)\n"
+        )
+
+        for mode in ("dispatch", "sol"):
+            # A FRESH dir per mode, and the child env must not carry ORCHESTRATE_DATA_DIR — that
+            # override wins over the data_dir argument, so every worker would silently write into
+            # the shared fixture and the main store would read an empty directory.
+            d = self.tmp / f"race_{mode}"
+            d.mkdir(parents=True, exist_ok=True)
+            worker = d / "w.py"
+            worker.write_text(worker_body, encoding="utf-8")
+            child_env = {k: v for k, v in os.environ.items()
+                         if k not in ("ORCHESTRATE_DATA_DIR", "HERMES_HOME")}
+            procs = [sp.Popen([sys.executable, str(worker), str(d), mode, "40"],
+                              stdout=sp.DEVNULL, stderr=sp.DEVNULL, env=child_env)
+                     for _ in range(4)]
+            for pr in procs:
+                pr.wait()
+            # Read with the same isolation the writers had.
+            reader_env = dict(os.environ)
+            reader_env.pop("ORCHESTRATE_DATA_DIR", None)
+            old_override = os.environ.pop("ORCHESTRATE_DATA_DIR", None)
+            try:
+                st = OrchestrateStore(data_dir=d)
+                got = (st.tier_request_counts().get("qwen4", 0) if mode == "dispatch"
+                       else st.budget_status(per_day=0, per_week=0)["total_all_time"])
+            finally:
+                if old_override is not None:
+                    os.environ["ORCHESTRATE_DATA_DIR"] = old_override
+            self.assertEqual(got, 160,
+                             f"{mode}: {160 - got} of 160 increments lost across processes")
 
     def test_desktop_plugin_uses_only_allowed_imports(self) -> None:
         """A runtime desktop plugin may import ONLY '@hermes/plugin-sdk' and 'react'.
@@ -2722,8 +3053,8 @@ class TestOrchestratePluginV2(unittest.TestCase):
         self.assertIn("orchestrate", ctx.commands)
         self.assertIn("orchestrate", ctx.skills)
         self.assertEqual(len(ctx.delegation_providers), 1)
-        self.assertEqual(ctx.aux_tasks["orchestrate_sol"]["defaults"], {})
-        self.assertEqual(ctx.aux_tasks["orchestrate_fallback"]["defaults"], {})
+        self.assertEqual(ctx.aux_tasks["judge_sol"]["defaults"], {})
+        self.assertEqual(ctx.aux_tasks["judge_fallback"]["defaults"], {})
 
     def test_5_tier_routing_and_live_basalt_online_offline_reroute(self) -> None:
         srv, thread, live_url = _start_mock_basalt()
@@ -2742,6 +3073,7 @@ class TestOrchestratePluginV2(unittest.TestCase):
             tmap = load_settings(cfg).tier_map()
             self.assertEqual(tmap["qwen4"]["context_length"], 262144)
             self.assertEqual(tmap["flint"]["context_length"], 262144)
+            self.assertEqual(tmap["solar"]["context_length"], 524288)
             self.assertEqual(tmap["beam"]["context_length"], 1000000)
             self.assertEqual(tmap["deepseek"]["context_length"], 1000000)
 
@@ -2780,12 +3112,14 @@ class TestOrchestratePluginV2(unittest.TestCase):
             self.health.invalidate()
 
             r_scout_off = provider.route_task({"agent_role": "scout", "goal": "map files offline"}, dcfg)
-            self.assertEqual(r_scout_off["model"], "recursive/flint-v1.1:free")
-            self.assertEqual(r_scout_off["label"], "flint:scout(basalt-offline)")
+            # Basalt offline now prefers solar (524k) over flint (262k): same free class, and the
+            # larger window means fewer compactions on exactly the sweeps a scout runs.
+            self.assertEqual(r_scout_off["model"], "upstage/solar-mini-4-5:free")
+            self.assertEqual(r_scout_off["label"], "solar:scout(basalt-offline)")
 
             r_worker_off = provider.route_task({"agent_role": "worker", "goal": "mapped edit offline"}, dcfg)
-            self.assertEqual(r_worker_off["model"], "recursive/flint-v1.1:free")
-            self.assertEqual(r_worker_off["label"], "flint:worker(basalt-offline)")
+            self.assertEqual(r_worker_off["model"], "upstage/solar-mini-4-5:free")
+            self.assertEqual(r_worker_off["label"], "solar:worker(basalt-offline)")
 
             # Beam keeps its own task class: the thinker role is unaffected by Basalt going down.
             r_thinker_off = provider.route_task({"agent_role": "thinker", "goal": "refactor module"}, dcfg)
@@ -2794,7 +3128,7 @@ class TestOrchestratePluginV2(unittest.TestCase):
 
             # A bare `tier=local` (no role) also degrades to Flint, not Beam.
             r_local_off = provider.route_task({"tier": "qwen4", "goal": "anything"}, dcfg)
-            self.assertEqual(r_local_off["model"], "recursive/flint-v1.1:free")
+            self.assertEqual(r_local_off["model"], "upstage/solar-mini-4-5:free")
 
             rt = OrchestrateRuntime(
                 store=self.store, get_settings=lambda: load_settings(cfg), health=self.health
@@ -3179,7 +3513,7 @@ class OrchestrateV3TelemetryTests(unittest.TestCase):
             model="OpenAI/gpt-6.2-sol",
             usage_raw={"prompt_tokens": 2000, "completion_tokens": 500},
             kind="auxiliary",
-            aux_task="orchestrate_sol",
+            aux_task="judge_sol",
         )
 
         ledger.mark_event("s1", "session:compress", conversation_id="conv-1")
@@ -3400,6 +3734,8 @@ class OrchestrateV3TelemetryTests(unittest.TestCase):
         tok_out = ctx.commands["tokens"]["handler"]("", conversation_id="conv-9")
         self.assertIn("Session Token Spread", tok_out)
         self.assertIn("100% non-Sol", tok_out)
+        # This fixture records a flint child; the assertion is about token accounting per route, not
+        # about which free tier the offline reroute prefers.
         self.assertIn("recursive/flint-v1.1:free", tok_out)
 
         orch_tok = ctx.commands["orchestrate"]["handler"]("tokens 24h", conversation_id="conv-9")
@@ -3489,7 +3825,28 @@ class OrchestrateV3TelemetryTests(unittest.TestCase):
 
         # a text task from coder stays on the local tier: coder is a local role, and Flint is only
         # its overflow when Basalt is offline or full.
-        r = provider.route_task({"agent_role": "coder", "goal": "fix lint"}, cfg)
+        #
+        # The occupancy probe is stubbed IDLE here, and the local lease is CLEARED first.
+        #
+        # Two separate reasons, both real:
+        # 1. DEPENDENCE ON LIVE INFRASTRUCTURE. `cfg` names no basalt_health_url, so _probe_load hits
+        #    the real /slots endpoint and the assertion passed or failed according to whatever the
+        #    machine happened to be generating. It did exactly that — green, then red, no code change.
+        # 2. THE LEASE IS PER-PROVIDER STATE. The earlier `tier: qwen4` vision call above claimed the
+        #    single local slot for one probe TTL, and a claim is deliberately sticky so two back-to-back
+        #    dispatches cannot both land on it. That means the later coder task correctly queues away
+        #    from the slot this test itself just took — a correct routing decision that the fixture
+        #    has to account for, not a bug to work around.
+        from orchestrate.delegation import LoadProbe, LOAD_IDLE
+
+        real_probe = provider._probe_load
+        provider._probe_load = lambda *a, **k: LoadProbe(  # type: ignore[assignment]
+            LOAD_IDLE, source="slots", slots=1, busy_slots=0)
+        provider._local_lease.clear()
+        try:
+            r = provider.route_task({"agent_role": "coder", "goal": "fix lint"}, cfg)
+        finally:
+            provider._probe_load = real_probe  # type: ignore[assignment]
         self.assertEqual(r["model"], "qwen4-35b-a3b-256k")
 
     def test_tiers_use_providers_that_exist_on_this_host(self) -> None:
@@ -4102,12 +4459,31 @@ class TestGateScope(unittest.TestCase):
         # The override is still honoured — we warn, we do not override the operator.
         self.assertEqual(settings.offline_role_tiers["scout"], "beam")
 
-    def test_default_offline_mapping_sends_basalt_work_to_flint(self) -> None:
-        """The shipped default: scout AND worker are Basalt-class, so both go to Flint."""
+    def test_default_offline_mapping_prefers_solar_over_flint(self) -> None:
+        """The shipped default: Basalt-class roles go to the free tier with the bigger window.
+
+        solar (524k) and flint (262k) are the same free, text-only intelligence class, so the tie
+        breaks on context: on a long research sweep the difference is one compaction versus three.
+        flint remains configured as the second fallback, which is asserted separately.
+        """
         defaults = load_settings(None).offline_role_tiers
-        self.assertEqual(defaults["scout"], "flint")
-        self.assertEqual(defaults["worker"], "flint")
+        for role in ("scout", "worker", "coder"):
+            self.assertEqual(defaults[role], "solar", f"{role} should prefer solar")
         self.assertEqual(defaults["thinker"], "beam")
+        # The strongest roles still drop to beam, never to a 262k/524k free tier.
+        self.assertEqual(defaults["specialist"], "beam")
+        self.assertEqual(defaults["reviewer"], "beam")
+
+    def test_flint_is_still_the_second_offline_fallback(self) -> None:
+        """Choosing solar first must not orphan flint: it is the backup when solar is unavailable."""
+        from orchestrate.delegation import OrchestrateDelegationProvider
+
+        settings = load_settings(None)
+        # Only flint configured (solar absent) -> flint must still be selected.
+        tiers = {"flint": {"name": "flint", "provider": "commandcode"}}
+        picked = OrchestrateDelegationProvider(health=None)._pick_offline_tier(
+            "scout", settings, tiers)
+        self.assertEqual(picked, "flint")
 
     def test_index_hidden_by_worktree_cannot_commit_an_unreviewed_version(self) -> None:
         """The hole this closes: stage X, leave approved-looking Y in the worktree.
@@ -4330,6 +4706,7 @@ class TestGateScope(unittest.TestCase):
         (repo / "a.py").write_text("x = 1\n", encoding="utf-8")
         git("add", "-A")
         git("commit", "-qm", "one")
+        git("remote", "add", "origin", "https://example.com/r.git")
         real_head = git("rev-parse", "HEAD").stdout.strip()
 
         # A genuine short prefix of this commit IS that commit — allowed, by design.
@@ -4419,8 +4796,10 @@ class TestGateScope(unittest.TestCase):
         provider = OrchestrateDelegationProvider(health=health, quota=store)
 
         # Must NOT raise: the free tier is still usable, the cap is simply unenforced for now.
+        # Asserted on the TIER, not a model id: which free tier wins the offline reroute is a
+        # separate policy (solar, then flint) and this test is about a bookkeeping failure.
         r = provider.route_task({"agent_role": "coder", "goal": "do work"}, cfg)
-        self.assertEqual(r["model"], "recursive/flint-v1.1:free")
+        self.assertEqual(r["label"].split(":")[0], "solar")
 
     def test_ledger_rotation_creates_dot1_and_hydrates_the_whole_window(self) -> None:
         """Rotation must produce .1/.2/.3 — and hydration must find what rotation wrote.
@@ -4548,6 +4927,7 @@ class TestGateScope(unittest.TestCase):
         (repo / "a.py").write_text("x = 1\n", encoding="utf-8")
         git("add", "-A")
         git("commit", "-qm", "one")
+        git("remote", "add", "origin", "https://example.com/r.git")
         head = git("rev-parse", "HEAD").stdout.strip()
         repo_s = str(repo)
 
@@ -4669,6 +5049,7 @@ class TestGateScope(unittest.TestCase):
         (repo / "a.py").write_text("x=1\n", encoding="utf-8")
         git("add", "-A")
         git("commit", "-qm", "one")
+        git("remote", "add", "origin", "https://example.com/r.git")
         head = git("rev-parse", "HEAD").stdout.strip()
         rp = str(repo)
 
@@ -4687,11 +5068,14 @@ class TestGateScope(unittest.TestCase):
         # --- delegation: the overflow target is metered ----------------------------------
         calls: list[str] = []
 
-        def reserve(tier: str, cap: int) -> dict:
+        def reserve(tier: str, cap: int, period: str = "month") -> dict:
+            # `period` is part of the real signature: flint and beam are capped PER DAY, so the
+            # dispatch path must be able to ask for a day window or it silently books a day's usage
+            # into a month's bucket.
             calls.append(tier)
             granted = tier != "flint"
-            return {"granted": granted, "tier": tier, "month": "2026-12",
-                    "used": 1, "cap": cap, "resets": "2026-13-01"}
+            return {"granted": granted, "tier": tier, "month": "2026-12", "bucket": "2026-12",
+                    "period": period, "used": 1, "cap": cap, "resets": "2026-13-01"}
 
         store = mock.MagicMock()
         store.reserve_tier_slot.side_effect = reserve
@@ -4783,14 +5167,15 @@ class TestGateScope(unittest.TestCase):
             self.assertIn(f"{role} -> {tier}", out)
 
         # scout must be shown on flint, not beam — the exact drift the user hit.
-        self.assertIn("scout -> flint", out)
+        self.assertIn("scout -> solar", out)
         self.assertIn("thinker -> beam", out)
 
         # And the two counters are labelled so they cannot be read as contradicting.
         self.assertIn("Dispatches (lifetime):", out)
         # The line now names the unit it counts (API requests, not dispatches) — see
         # test_cli_and_dashboard_report_the_same_free_tier_usage for why that distinction matters.
-        self.assertIn("API requests this cycle", out)
+        # flint and beam are capped PER DAY, so the label is "today"; a monthly label was the bug.
+        self.assertIn("API requests today", out)
 
     def test_probe_offline_reports_the_effective_route_map(self) -> None:
         """The probe must name the routes actually in force, including operator overrides.

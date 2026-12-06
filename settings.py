@@ -1,4 +1,4 @@
-"""Configuration defaults and loader for the 6-tier orchestrate plugin."""
+"""Configuration defaults and loader for the 7-tier orchestrate plugin."""
 
 from __future__ import annotations
 
@@ -57,6 +57,19 @@ DEFAULT_TIERS: list[dict[str, Any]] = [
         "provider": "commandcode",
         "model": "recursive/flint-v1.1:free",
         "context_length": 262144,
+        "supports_vision": False,
+        "fallback_providers": [],
+    },
+    {
+        "name": "solar",
+        "description": (
+            "Solar Mini 4.5 free (524k ctx) on Nous. A free alternative to flint with DOUBLE the "
+            "context: preferred offline/parallel route for research and mapped edits, since a 524k "
+            "window means far less compaction than flint's 262k. TEXT ONLY: it cannot accept images."
+        ),
+        "provider": "nous",
+        "model": "upstage/solar-mini-4-5:free",
+        "context_length": 524288,
         "supports_vision": False,
         "fallback_providers": [],
     },
@@ -141,6 +154,15 @@ BASALT_SIBLING_TIERS: dict[str, frozenset[str]] = {
 #: NOT be dispatched concurrently with `a`.
 EXCLUSIVE_LOCAL_TIERS: dict[str, frozenset[str]] = BASALT_SIBLING_TIERS
 
+#: What to do with a Basalt-tier task when the rig is ONLINE but already serving a request.
+#:
+#:   "prefer_other"  reroute to the next free non-Basalt tier (default). The rig reports BUSY on
+#:                   /slots while it generates; queueing behind that is how a two-task batch turned
+#:                   into a 40s wait with one model doing all of it.
+#:   "queue_local"   keep the local tier and wait for the slot. Explicit, never implicit: a task
+#:                   that cares about staying local says so, and its label says it was queued.
+BUSY_POLICIES: tuple[str, ...] = ("prefer_other", "queue_local")
+
 #: Model aliases that must NOT be called. Matched as WHOLE alias names, never substrings: the
 #: legitimate alias contains a `-np`-like segment, so a substring ban disabled the tier we
 #: actually run. The retired experiment is the bare `swift15-iq3_xxs-np8-65k`, and the duplicate
@@ -164,6 +186,21 @@ LEGACY_TIER_ALIASES: dict[str, str] = {
     "local": "qwen4",
     "deep": "deepseek",
 }
+
+
+#: Auxiliary task names that changed, old -> new. `orchestrate_sol`/`orchestrate_fallback` named the
+#: plugin rather than the job; they are the release-gate judges, so they are now `judge_sol` and
+#: `judge_fallback`. A config written against the old names keeps working.
+AUX_TASK_RENAMES: dict[str, str] = {
+    "orchestrate_sol": "judge_sol",
+    "orchestrate_fallback": "judge_fallback",
+}
+
+
+def canonical_aux_task(name: str | None) -> str:
+    """Resolve an auxiliary task name to its current identity."""
+    key = str(name or "").strip()
+    return AUX_TASK_RENAMES.get(key, key)
 
 
 def exclusive_conflicts(tiers: "list[str] | set[str] | tuple[str, ...]") -> list[tuple[str, str]]:
@@ -234,12 +271,25 @@ ROLE_DEFAULT_TIERS: dict[str, str] = {
 # hardest thinking in the system to the same 262k free tier as a grep sweep is a quality cliff, and
 # it is the difference between "Basalt is down" costing a little time or costing the answer.
 # thinker is already on beam, so it does not move.
-DEFAULT_FREE_TIER_MONTHLY_CAP: dict[str, int] = {"flint": 1000, "beam": 1000}
+#: Per-tier API-REQUEST caps the plugin enforces, as {tier: cap}. 0 means "no plugin-imposed cap".
+#: solar-mini ships free on the Nous plan, whose quota is the real ceiling and is not exposed as a
+#: request count, so inventing a number here would refuse work that is actually free.
+#:
+#: PERIOD MATTERS AND IS NOT THE SAME FOR EVERY TIER: flint and beam allow 1000 requests PER DAY.
+#: Treating that as a month's allowance understated pressure by up to 30x — the same 1000 looked like
+#: a month's budget on the one day it was actually exhausted.
+DEFAULT_FREE_TIER_MONTHLY_CAP: dict[str, int] = {"flint": 1000, "beam": 1000, "solar": 0}
+
+#: What each cap is measured over. A tier absent here defaults to "month".
+DEFAULT_FREE_TIER_CAP_PERIOD: dict[str, str] = {"flint": "day", "beam": "day", "solar": "month"}
 
 OFFLINE_ROLE_TIERS: dict[str, str] = {
-    "scout": "flint",         # 262k is ample for research; same class as the model it replaces
-    "worker": "flint",        # mapped mechanical edits: never needed 1M or Beam's extra reasoning
-    "coder": "flint",         # Flint is the local model's overflow, so coding follows Basalt down
+    # SOLAR FIRST, FLINT SECOND. Both are free text-only alternatives to qwen4, but solar carries
+    # 524k against flint's 262k — on a long research sweep that is the difference between one
+    # compaction and three. Flint remains the configured second fallback (`_pick_offline_tier`).
+    "scout": "solar",         # 524k: research sweeps are the case where the window actually binds
+    "worker": "solar",        # mapped mechanical edits: same class, and less compaction mid-batch
+    "coder": "solar",         # the local model's overflow, so coding follows Basalt down
     "thinker": "beam",        # already Beam; Basalt going offline does not change it
     # specialist/reviewer fall to BEAM, never flint: they are the strongest roles below Sol, and
     # dropping them to the weakest free tier is a quality cliff, not a fallback.
@@ -333,7 +383,7 @@ class OrchestrateSettings:
     basalt_health_url: str = "http://127.0.0.1:8081/v1/models"
     basalt_probe_timeout_s: float = 0.75
     basalt_probe_ttl_s: float = 15.0
-    local_offline_tier: str = "flint"
+    local_offline_tier: str = "solar"
     offline_role_tiers: dict[str, str] = field(default_factory=lambda: dict(OFFLINE_ROLE_TIERS))
     pass_context_length_in_route: bool = False
     tiers: list[dict[str, Any]] = field(default_factory=lambda: [dict(t) for t in DEFAULT_TIERS])
@@ -345,10 +395,24 @@ class OrchestrateSettings:
     )
     # Where a capped free tier overflows: a tier name, or "" to refuse the task outright.
     free_tier_cap_overflow: str = "deepseek"
+    # Per-tier window the cap is measured over: {"flint": "day", "beam": "day"}.
+    free_tier_cap_period: dict[str, str] = field(
+        default_factory=lambda: dict(DEFAULT_FREE_TIER_CAP_PERIOD))
+    # What a Basalt-tier task does when the rig is ONLINE but already serving a request. See
+    # BUSY_POLICIES: "prefer_other" reroutes to the next free non-Basalt tier, "queue_local" waits.
+    busy_policy: str = "prefer_other"
+    # Whether routing probes /slots for live occupancy. ON by default because reachability is not
+    # availability: without it a batch is handed to a single-slot rig and serialises there, which is
+    # the reported bug. OFF is for an engine that serves no /slots and would answer the bounded
+    # liveness fallback with a spurious BUSY, and for embedding the router in a mock-only harness.
+    basalt_load_probe: bool = True
     local_fail_threshold: int = 2
     deepseek_fail_threshold: int = 2
-    sol_task: str = "orchestrate_sol"
-    fallback_task: str = "orchestrate_fallback"
+    # Auxiliary task names. Named for the JOB, not the plugin: these are the release-gate judges, and
+    # `orchestrate_fallback` said nothing about what it judged. Old names are still read (see
+    # AUX_TASK_RENAMES) so an existing config.yaml keeps working without an edit.
+    sol_task: str = "judge_sol"
+    fallback_task: str = "judge_fallback"
     # Sol spend caps. 0 = no plugin-imposed limit: the provider quota is the real ceiling, and a
     # local counter only makes the gate refuse to try Sol. Set a positive number to restore gating.
     sol_budget_per_day: int = 0
@@ -518,6 +582,20 @@ def load_settings(raw_config: Any = None) -> OrchestrateSettings:
         s.free_tier_monthly_cap = caps
     if "free_tier_cap_overflow" in block:
         s.free_tier_cap_overflow = str(block.get("free_tier_cap_overflow") or "")
+    if "busy_policy" in block:
+        # Validated here, not at dispatch, so a bad value is visible in the config view rather than
+        # silently behaving as the default while the file says something else.
+        policy = str(block.get("busy_policy") or "").strip().lower()
+        if policy in BUSY_POLICIES:
+            s.busy_policy = policy
+        elif policy:
+            warnings.warn(
+                f"orchestrate: busy_policy={policy!r} is not one of {', '.join(BUSY_POLICIES)}; "
+                f"using 'prefer_other', which reroutes a second task off a busy local rig.",
+                stacklevel=2,
+            )
+    if "basalt_load_probe" in block:
+        s.basalt_load_probe = _as_bool(block["basalt_load_probe"], default=True)
     # `free_tier_request_cap` was display-only and is superseded by free_tier_monthly_cap.
     # Accepted and ignored so an existing config does not fail to load.
 
@@ -549,10 +627,20 @@ def load_settings(raw_config: Any = None) -> OrchestrateSettings:
         if "deepseek_fail_threshold" in esc:
             s.deepseek_fail_threshold = max(1, int(esc["deepseek_fail_threshold"]))
 
+    # Accept either the current or the pre-rename key, and canonicalise the VALUE too: a config that
+    # still says `sol_task: orchestrate_sol` must resolve to the task the plugin actually registers.
     if block.get("sol_task"):
-        s.sol_task = str(block["sol_task"])
+        s.sol_task = canonical_aux_task(str(block["sol_task"]))
     if block.get("fallback_task"):
-        s.fallback_task = str(block["fallback_task"])
+        s.fallback_task = canonical_aux_task(str(block["fallback_task"]))
+    if isinstance(block.get("free_tier_cap_period"), dict):
+        merged = dict(DEFAULT_FREE_TIER_CAP_PERIOD)
+        for k, v in block["free_tier_cap_period"].items():
+            period = str(v or "").strip().lower()
+            if period in ("day", "daily", "month", "monthly"):
+                merged[str(k)] = "day" if period.startswith("day") else "month"
+        s.free_tier_cap_period = merged
+
     if isinstance(block.get("sol_model_patterns"), list) and block["sol_model_patterns"]:
         s.sol_model_patterns = [str(x) for x in block["sol_model_patterns"]]
     if isinstance(block.get("edit_tools"), list):
