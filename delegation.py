@@ -1,4 +1,4 @@
-"""5-tier Hermes DelegationProvider with live Basalt health check, offline rerouting, task-level escalation,
+"""6-tier Hermes DelegationProvider with live Basalt health check, offline rerouting, task-level escalation,
 and image-aware routing (Flint/Beam are text-only)."""
 
 from __future__ import annotations

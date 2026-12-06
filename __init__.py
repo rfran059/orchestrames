@@ -1,4 +1,4 @@
-"""Hermes Agent entry point for the v3 5-tier orchestrate routing, gating & telemetry plugin."""
+"""Hermes Agent entry point for the v3 6-tier orchestrate routing, gating & telemetry plugin."""
 
 from __future__ import annotations
 
@@ -171,14 +171,14 @@ def register(ctx: Any) -> None:
             ctx.register_command(
                 "orchestrate",
                 cmd.handle,
-                description="Control 5-tier orchestration mode, Basalt probe, lanes, gates, budget, telemetry, and ledger.",
+                description="Control 6-tier orchestration mode, Basalt probe, lanes, gates, budget, telemetry, and ledger.",
                 args_hint="[status|tokens|probe|on|off|lane|unlock|lock|budget|ledger|reset|help]",
             )
         except TypeError:
             ctx.register_command(
                 "orchestrate",
                 cmd.handle,
-                description="Control 5-tier orchestration mode, Basalt probe, lanes, gates, budget, telemetry, and ledger.",
+                description="Control 6-tier orchestration mode, Basalt probe, lanes, gates, budget, telemetry, and ledger.",
             )
 
     skill_path = _PLUGIN_DIR / "skills" / "orchestrate" / "SKILL.md"

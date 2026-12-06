@@ -1,4 +1,4 @@
-"""Configuration defaults and loader for the 5-tier orchestrate plugin."""
+"""Configuration defaults and loader for the 6-tier orchestrate plugin."""
 
 from __future__ import annotations
 
@@ -127,12 +127,11 @@ BASALT_PROVIDER = "custom:basalt"
 # Escalation never moves between them — a failure on one is a failure on the hardware, so the retry
 # climbs to a different provider instead of the other local model.
 #
-# MORE IMPORTANTLY, THEY ARE MUTUALLY EXCLUSIVE AT RUNTIME. The rig holds exactly ONE profile at a
-# time: issuing a request for the non-resident model DOES swap it in, at ~20-25s per switch.
-# this host — with swift resident, a qwen4 request returned
-#   HTTP 500 "the KV pool has no room for this prompt (no running slot to preempt)"
-# after 21 seconds. So dispatch must never target both at once, and a retry must never bounce from
-# one to the other: that turns one slow failure into a second guaranteed failure on the other model.
+# MORE IMPORTANTLY, THEY SHARE ONE RESIDENT SLOT. The rig holds exactly ONE profile at a time:
+# issuing a request for the non-resident model DOES swap it in, at ~20-25s per switch. An earlier
+# reading of HTTP 500 "KV pool has no room" came from a differently configured engine and does not
+# apply here. So dispatch must not alternate them in one batch — the reload costs more than the work
+# — and a retry must never bounce from one to the other for the same reason.
 BASALT_SIBLING_TIERS: dict[str, frozenset[str]] = {
     "qwen4": frozenset({"swift"}),
     "swift": frozenset({"qwen4"}),

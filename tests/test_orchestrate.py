@@ -2122,7 +2122,11 @@ class TestDashboardAggregate(unittest.TestCase):
         no other test, so a stale sentence ships forever.
         """
         root = Path(__file__).resolve().parent.parent
-        docs = ["README.md", "INTEGRATION.md", "skills/orchestrate/SKILL.md", "config.example.yaml"]
+        # Not just markdown: the tier count is also asserted in plain Python docstrings and the
+        # plugin manifest, which is what a user sees in the plugin list.
+        docs = ["README.md", "INTEGRATION.md", "skills/orchestrate/SKILL.md", "config.example.yaml",
+                "plugin.yaml", "dashboard/manifest.json", "__init__.py", "settings.py",
+                "delegation.py"]
 
         banned = [
             (r"does not swap it", "the profiles DO swap, ~20-25s per switch"),
