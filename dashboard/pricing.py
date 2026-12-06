@@ -1,6 +1,12 @@
-"""Command Code billing, computed from the token ledger rather than requested from an endpoint.
+"""Command Code billing. READ FROM THE PROVIDER, not computed.
 
-Command Code publishes no usage API for credit balance, but it bills per token at a published rate
+THE ARITHMETIC HERE WAS WRONG REPEATEDLY, so it is no longer the primary source. It produced $9.35
+and 4488 calls while /v1/usage/summary reported $6.49 and 6582 calls for the same billing period.
+The provider already publishes the authoritative figures; `fetch_summary()` reads them and everything
+else is a fallback for when the call fails.
+
+The original (now false) premise, kept so the fallback can be judged:
+it bills per token at a published rate
 card and the plugin already records `in_new` / `cache_read` / `out` for every call. That combination
 is enough to compute what a period actually cost, which is more useful than a credit balance anyway:
 it answers "what have I spent this week" and "am I near the cap", not just "some number remains".
@@ -150,6 +156,72 @@ def _list_only(rows: Iterable[Mapping[str, Any]], start: datetime, now: datetime
             cache_write=int(row.get("cache_write") or 0),
         )
     return total
+
+
+USAGE_PATH = "/v1/usage/summary"
+
+
+def fetch_summary(
+    model: str = "deepseek/deepseek-v4.1-flash",
+    *,
+    api_base: str = "https://api.commandcode.ai",
+    api_key: str | None = None,
+    timeout: float = 20.0,
+) -> dict[str, Any] | None:
+    """The provider's OWN usage figures for the current billing period, or None.
+
+    Returns exactly what /v1/usage/summary reports, untouched: totalCount (requests), totalCost
+    (USD), totalTokensIn/Out, periodStart, periodBasis. No unit conversion, no rate maths. That is
+    the point — computed spend disagreed with this endpoint by 44% and the endpoint is right.
+    """
+    import json as _json
+    import urllib.error
+    import urllib.request
+    if not api_key:
+        try:
+            from . import _noop  # type: ignore  # noqa: F401
+        except Exception:
+            pass
+        return None
+    url = api_base.rstrip("/") + USAGE_PATH + "?model=" + model
+    req = urllib.request.Request(url, headers={
+        "Authorization": f"Bearer {api_key}",
+        "Accept": "application/json",
+        "User-Agent": "hermes-agent",
+    })
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = _json.loads(resp.read().decode("utf-8"))
+    except (urllib.error.URLError, OSError, ValueError, _json.JSONDecodeError):
+        return None
+    if not isinstance(body, dict) or "totalCost" not in body:
+        return None
+    return body
+
+
+def summarise_from_provider(summary: Mapping[str, Any]) -> dict[str, Any]:
+    """Shape /v1/usage/summary into the dict the dashboard card expects."""
+    def f(key: str) -> float:
+        try:
+            return float(summary.get(key) or 0)
+        except (TypeError, ValueError):
+        
+            return 0.0
+    return {
+        "available": True,
+        "source": "provider",
+        "usd_month_list": round(f("totalCost"), 4),
+        "usd_month_member": round(f("totalCost"), 4),
+        "calls_month": int(f("totalCount")),
+        "calls_5h": None,
+        "tokens_in": int(f("totalTokensIn")),
+        "tokens_out": int(f("totalTokensOut")),
+        "period_start": summary.get("periodStart"),
+        "period_basis": summary.get("periodBasis"),
+        "success_rate": summary.get("successRate"),
+        "failed_count": int(f("failedCount")),
+    }
+
 
 
 def summarise(

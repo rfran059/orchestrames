@@ -130,7 +130,7 @@ class OrchestrateDelegationProvider(DelegationProvider):
     def description(self, config: dict[str, Any]) -> str:
         settings = self._load(config)
         cap = settings.max_parallel_subagents
-        local_names = ", ".join(f"`{n}`" for n in settings.basalt_tier_names()) or "`qwen4x4`"
+        local_names = ", ".join(f"`{n}`" for n in settings.basalt_tier_names()) or "`qwen4`"
         vision_names = " or ".join(
             f"`{n}`" for n in settings.basalt_tier_names()
         ) or " or ".join(f"`{n}`" for n in VISION_CAPABLE_TIERS)

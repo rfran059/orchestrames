@@ -251,12 +251,15 @@ SOL_TIER = {
 }
 
 # Tier names that no longer exist, mapped to what they mean now. The ladder once had a single
-# `local` tier (the 65k Swift slot) plus a `deep` tier that was a mislabelled duplicate of the same
-# hardware. Historical ledger rows still carry those names, and showing a retired name — or worse,
-# counting it as an unknown-tier defect — misreports what happened.
+# `local` tier plus a separate `deep` tier. Historical ledger rows still carry those names, and
+# showing a retired name — or worse, counting it as an unknown-tier defect — misreports what
+# happened.
+#
+# `deep` is the OLD NAME FOR DEEPSEEK, not another local slot. Mapping it to qwen4 (as this once
+# did) reclassified paid DeepSeek dispatches as free local work, which inflated the free share.
 LEGACY_TIER_NAMES: dict[str, str] = {
     "local": "qwen4",
-    "deep": "qwen4",
+    "deep": "deepseek",
     "qwen4x4": "qwen4",
     "swiftx1": "swift",
 }
@@ -1366,6 +1369,89 @@ def _budget_week_key(when: float | None = None) -> str:
     return f"{iso_year}-W{iso_week:02d}"
 
 
+
+
+def _api_requests_per_tier(settings: Mapping[str, Any]) -> dict[str, int]:
+    """Real provider request counts per tier, from telemetry — not dispatches.
+
+    THE CAP COUNTS API REQUESTS, NOT TASKS. `reserve_tier_slot` increments once per dispatch, so
+    eleven flint dispatches recorded eleven. The provider charged 242 for those same children: a
+    child that greps, reads and retries issues a request per tool turn. Counting dispatches against
+    a request cap under-reports by an order of magnitude, so the tier looks idle right up until it
+    is refused mid-run.
+
+    Telemetry has one row per actual call, so it is the only honest numerator. The dispatch
+    reservation is kept as a FLOOR (max), so a fresh dispatch still counts before its rows land.
+    """
+    try:
+        rows = _tail_jsonl(data_dir() / "telemetry.jsonl", 200000)
+    except Exception:
+        return {}
+    if not rows:
+        return {}
+    start = _cycle_start_epoch()
+    # Map each tier to every model id it has ever served, so a renamed or requantised tier is not
+    # undercounted for the history it already spent.
+    tier_models: dict[str, set[str]] = {}
+    for tier_cfg in (settings.get("tiers") or []):
+        name = str(tier_cfg.get("name") or "")
+        model = str(tier_cfg.get("model") or "")
+        if name and model:
+            tier_models.setdefault(name, set()).add(model)
+    out: dict[str, int] = {}
+    for tier, models in tier_models.items():
+        n = 0
+        for r in rows:
+            ts = _to_epoch(r.get("ts"))
+            if ts is None or ts < start:
+                continue
+            if str(r.get("model") or "") in models:
+                n += 1
+        if n:
+            out[tier] = n
+    return out
+
+
+def _cycle_start_epoch() -> float:
+    """Start of the current billing cycle as an epoch, for filtering telemetry rows."""
+    start_iso = _cycle_start()[0]
+    try:
+        return dt.datetime.strptime(str(start_iso), "%Y-%m-%d").replace(
+            tzinfo=dt.timezone.utc).timestamp()
+    except (ValueError, TypeError):
+        return 0.0
+
+
+def _command_code_key() -> str:
+    """The Command Code API key, from the environment or the Hermes .env file.
+
+    Read directly rather than through the plugin package: this module is loaded by file path in a
+    process that may not have imported it.
+    """
+    key = os.environ.get("COMMANDCODE_API_KEY") or ""
+    if key:
+        return key.strip()
+    candidates = []
+    hh = os.environ.get("HERMES_HOME")
+    if hh:
+        candidates.append(Path(hh) / ".env")
+    la = os.environ.get("LOCALAPPDATA")
+    if la:
+        candidates.append(Path(la) / "hermes" / ".env")
+    candidates.append(Path.home() / ".hermes" / ".env")
+    for path in candidates:
+        try:
+            for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+                line = line.strip()
+                if line.startswith("#") or "=" not in line:
+                    continue
+                k, _, v = line.partition("=")
+                if k.strip() == "COMMANDCODE_API_KEY":
+                    return v.strip().strip(chr(34)).strip(chr(39))
+        except OSError:
+            continue
+    return ""
+
 def _budget_view(budget: Mapping[str, Any], settings: Mapping[str, Any],
                  ledger: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
     month = _month_key()
@@ -1395,14 +1481,17 @@ def _budget_view(budget: Mapping[str, Any], settings: Mapping[str, Any],
         cycle_counts[tier_name] = cycle_counts.get(tier_name, 0) + 1
 
     tiers = []
+    # The provider bills REQUESTS, and telemetry has one row per call. The reservation counter and
+    # the ledger both count DISPATCHES, so 11 flint dispatches read as 11 while the provider charged
+    # 242 for the same children. Take the largest of the three: telemetry is the honest numerator,
+    # the others survive a pruned telemetry file and cover dispatches whose rows have not landed.
+    api_requests = _api_requests_per_tier(settings)
     for tier, cap in sorted(caps.items()):
         cap = int(cap or 0)
-        # Reservation counter catches dispatches the ledger may not carry (older rows, pre-cap
-        # traffic); the ledger catches everything since the cycle began. Take the larger so neither
-        # a late-configured cap nor a pruned ledger can under-report.
         reserved = int(used_map.get(tier, 0) or 0)
         from_ledger = int(cycle_counts.get(tier, 0) or 0)
-        used = max(reserved, from_ledger)
+        from_api = int(api_requests.get(tier, 0) or 0)
+        used = max(reserved, from_ledger, from_api)
         tiers.append({
             "tier": tier,
             "used": used,
@@ -1410,6 +1499,11 @@ def _budget_view(budget: Mapping[str, Any], settings: Mapping[str, Any],
             "pct": round((used / cap) * 100.0, 1) if cap else 0.0,
             "exhausted": bool(cap and used >= cap),
             "cycle_start": cycle_start_iso,
+            # Which basis won, so a number that looks wrong can be traced to its source.
+            "counted_from": ("api_requests" if used == from_api else
+                             "ledger" if used == from_ledger else "reservations"),
+            "dispatches": from_ledger,
+            "api_requests": from_api,
         })
 
     daily = budget.get("daily") or {}
@@ -1446,20 +1540,44 @@ def _budget_view(budget: Mapping[str, Any], settings: Mapping[str, Any],
                      else "consumes plan allowance (weekly and 5-hour caps); no monetary value"),
         })
 
-    # Command Code spend is COMPUTED from the token ledger at the published rate card, because the
-    # provider exposes no usage endpoint. Codex allowance is READ from Hermes's own usage API. Two
-    # different mechanisms, both able to say "this is how much is left".
+    # Command Code spend and request count are READ FROM THE PROVIDER. Codex allowance is read from
+    # Hermes's own usage API. Neither is computed any more.
+    #
+    # The local arithmetic priced the telemetry rows at the published rate card, but it produced $9.35
+    # and 4488 calls while /v1/usage/summary reported $6.49 and 6582 calls for the same period: it
+    # cannot see work done outside a Hermes session and it misprices peak/cache. A number that is 44%
+    # off is worse than no number, because it looks authoritative. The endpoint is the source of
+    # truth; the rate maths survives only as a labelled fallback for when the call fails.
     command_code: dict[str, Any] = {"available": False}
     try:
-        # Import the SIBLING MODULE BY PATH. The dashboard loads this file directly rather than as a
-        # package, so its directory is not on sys.path and a plain `import pricing` raises
-        # ModuleNotFoundError inside the host process — which surfaced as "Cost unavailable" on the
-        # card while working perfectly under pytest, where we add the path ourselves.
         _pricing = _load_sibling_module("pricing")
 
-        tel_rows = _tail_jsonl(data_dir() / "telemetry.jsonl", 200000)
-        if tel_rows:
-            command_code = {"available": True, **_pricing.summarise(tel_rows)}
+        api_key = ""
+        try:
+            api_key = str(_command_code_key() or "")
+        except Exception:
+            api_key = ""
+        summary = None
+        if api_key:
+            try:
+                summary = _pricing.fetch_summary(api_key=api_key)
+            except Exception:
+                summary = None
+        if summary:
+            command_code = {**_pricing.summarise_from_provider(summary), "api_key_configured": True}
+        else:
+            tel_rows = _tail_jsonl(data_dir() / "telemetry.jsonl", 200000)
+            if tel_rows:
+                command_code = {
+                    "available": True,
+                    "source": "computed",
+                    # Say plainly that this is the fallback and therefore a floor, not a bill.
+                    "caveat": (
+                        "provider usage endpoint unreachable; this is the local rate-card estimate "
+                        "and runs low — it cannot see work done outside this Hermes plugin"
+                    ),
+                    **_pricing.summarise(tel_rows),
+                }
     except Exception as exc:
         command_code = {"available": False, "reason": f"{type(exc).__name__}: {exc}"}
 

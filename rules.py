@@ -344,7 +344,7 @@ def build_turn_context(
         local_line,
         (
             f"Ladder (<= {cap} parallel subagents), low intelligence first: "
-            f"local ({', '.join(settings.basalt_tier_names()) or 'qwen4x4'}: scout/worker/coder — "
+            f"local ({', '.join(settings.basalt_tier_names()) or 'qwen4'}: scout/worker/coder — "
             f"research, mapped edits, ordinary coding, Qwen-class, "
             f"{settings.local_context_window // 1024}k, vision) -> "
             "flint (the local model's OVERFLOW, same intelligence class: taken when Basalt is "
@@ -357,7 +357,7 @@ def build_turn_context(
         (
             "IMAGES: flint and beam are text-only and cannot accept images. Any delegated task "
             "that carries images (screenshots, diagrams, photos) must set vision_required=true; "
-            "it then runs on a vision-capable tier — local Basalt (qwen4x4/swiftx1) when it is "
+            "it then runs on a vision-capable tier — local Basalt (qwen4/swift) when it is "
             "up, otherwise deepseek. Inspect an image yourself with vision_analyze and pass the "
             "findings as text when that is cheaper."
         ),
@@ -440,6 +440,12 @@ def build_turn_context(
     # one, so the banner read as a capability list and nothing was ever handed off — the complaint
     # was "very little tasks have been handed off to any subagents". This states the trigger.
     if not unlocked:
+        lines.append(
+            "LOCAL FIRST: a `qwen4`/`swift` child is free and takes the same brief as `flint`. The "
+            "free tiers are capped at 1000 API REQUESTS a month, and that counts every tool call a "
+            "child makes, not every task you delegate — so spending flint on a grep sweep can burn "
+            "a hundred of them. Use flint only when Basalt is offline, full, or genuinely too small."
+        )
         lines.append(
             "DELEGATE BY DEFAULT: if the work needs >=3 sequential tool calls, touches >=2 files, or "
             "is a search/read/measure you could describe in one sentence, hand it to a subagent in "

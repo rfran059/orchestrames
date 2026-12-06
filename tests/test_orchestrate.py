@@ -583,13 +583,15 @@ class TestDashboardAggregate(unittest.TestCase):
             store=OrchestrateStore(data_dir=self.tmp / "summary"),
             get_settings=lambda: settings,
         )
-        # Retired names fold into the current tier rather than being dropped or shown separately.
-        # `local` + `deep` are two generations of the same local tier; both now fold to `qwen4`.
+        # Retired names fold into what they ACTUALLY were, not into whichever tier looks closest.
+        # `local` was an older name for the local slot, so it folds to `qwen4`. But `deep` was the
+        # old name for DEEPSEEK — folding it into qwen4 reclassified paid dispatches as free local
+        # work, which inflated the free share and hid DeepSeek spend (#review).
         out = cmd._tier_dispatch_summary(settings, {"local": 6, "deep": 1, "deepseek": 7, "flint": 2})
-        self.assertIn("qwen4=7", out)
+        self.assertIn("qwen4=6", out)
         self.assertNotIn("local=", out)
         self.assertNotIn("deep=", out)
-        self.assertIn("deepseek=7", out)
+        self.assertIn("deepseek=8", out, "the old `deep` name must fold into deepseek, not qwen4")
         self.assertEqual(cmd._tier_dispatch_summary(settings, {}), "none")
 
     def test_page_header_and_tabs_are_sticky(self) -> None:
@@ -933,7 +935,7 @@ class TestDashboardAggregate(unittest.TestCase):
                            "the week must include work the 5-hour window has already expired")
 
     def test_budget_payload_carries_both_allowance_sources(self) -> None:
-        """Codex is read; Command Code is computed. Both must be present and labelled."""
+        """Codex is read from Hermes; Command Code is read from the provider. Both must be labelled."""
         agg = self._agg()
         budget = agg.overview(basalt_online=False)["budget"]
         self.assertIn("codex", budget)
@@ -948,8 +950,15 @@ class TestDashboardAggregate(unittest.TestCase):
         cc = budget["command_code"]
         self.assertIn("available", cc)
         if cc["available"]:
-            for key in ("usd_month", "usd_week", "usd_window_5h"):
-                self.assertIsInstance(cc[key], (int, float))
+            # The figure must name its own provenance, because a computed estimate and a billed
+            # total are not interchangeable: the computed path has been wrong by 44%.
+            self.assertIn(cc.get("source"), ("provider", "computed"),
+                          "command_code must say where its number came from")
+            self.assertIsInstance(cc["usd_month_list"], (int, float))
+            self.assertIsInstance(cc["calls_month"], int)
+            if cc["source"] == "computed":
+                self.assertTrue(cc.get("caveat"),
+                                "a computed figure must carry its caveat, not silently pose as a bill")
 
     def test_model_served_check_catches_the_stale_model_id(self) -> None:
         """A tier pointing at a model the server does not offer must fail the invariant.
@@ -1761,6 +1770,60 @@ class TestDashboardAggregate(unittest.TestCase):
                     "git -C . push origin main"):
             self.assertIsNone(push_authorization_problem(cmd, repo, sha),
                               f"legitimate push was refused: {cmd}")
+
+    def test_free_tier_usage_is_counted_in_api_requests_not_dispatches(self) -> None:
+        """The cap is 1000 REQUESTS a month; counting dispatches under-reports by an order of magnitude.
+
+        reserve_tier_slot() increments once per dispatch, so 8 flint dispatches recorded 8 while the
+        provider charged 243 for those same children — a child that greps, reads and retries issues a
+        request per tool turn. The tier therefore looked 1% used while it was 24% spent, and would
+        have been refused mid-run with no warning. Telemetry has one row per actual call.
+        """
+        agg = self._agg()
+        settings = {"tiers": [
+            {"name": "flint", "model": "recursive/flint-v1.1:free", "provider": "commandcode"},
+        ], "free_tier_monthly_cap": {"flint": 1000}, "billing_reset_day": 4}
+
+        # 40 API requests on the current model, one dispatch, nothing in the reservation counter.
+        rows = [{"ts": "2026-12-06T10:00:00Z", "model": "recursive/flint-v1.1:free"}
+                for _ in range(40)]
+        with mock.patch.object(agg, "_tail_jsonl", return_value=rows),              mock.patch.object(agg, "_cycle_start", return_value=("2026-12-04", "2027-01-04")):
+            budget = {"daily": {}, "weekly": {}, "total": 1, "tier_requests": {},
+                      "tier_requests_month": {"2026-12": {"flint": 1}}}
+            view = agg._budget_view(budget, settings, [])
+
+        tier = next(t for t in view["tiers"] if t["tier"] == "flint")
+        self.assertEqual(tier["api_requests"], 40)
+        self.assertEqual(tier["dispatches"], 0)      # no route events in this ledger
+        self.assertEqual(tier["used"], 40, "must report requests, not the 1 reservation")
+        self.assertEqual(tier["counted_from"], "api_requests")
+
+    def test_command_code_usage_is_read_from_the_provider_not_computed(self) -> None:
+        """The card must show the provider's own figures.
+
+        The local rate-card arithmetic produced $9.35 / 4488 calls while /v1/usage/summary reported
+        $6.49 / 6582 for the same billing period. It cannot see work done outside this plugin and
+        misprices peak/cache, so it is a floor at best — and a floor presented as a bill is worse
+        than no number. The provider's value must win, untouched.
+        """
+        agg = self._agg()
+        pricing = agg._load_sibling_module("pricing")
+
+        summary = {
+            "totalCount": 6582, "totalCost": 6.4852122594, "totalTokensIn": 1369631939,
+            "totalTokensOut": 4872370, "periodStart": "2026-12-04T06:42:51.000Z",
+            "periodBasis": "billing-period", "successRate": 100, "failedCount": 0,
+        }
+        shaped = pricing.summarise_from_provider(summary)
+        self.assertEqual(shaped["source"], "provider")
+        self.assertEqual(shaped["calls_month"], 6582)
+        self.assertEqual(shaped["usd_month_list"], 6.4852, "must not be repriced or recomputed")
+        self.assertEqual(shaped["tokens_in"], 1369631939)
+        self.assertEqual(shaped["period_start"], "2026-12-04T06:42:51.000Z")
+
+        # A response missing totalCost is not a usage summary; refuse rather than inventing zeros.
+        self.assertIsNone(pricing.fetch_summary(api_key=""))
+        self.assertIsNone(pricing.fetch_summary(api_key="k", api_base="http://127.0.0.1:9"))
 
     def test_desktop_plugin_uses_only_allowed_imports(self) -> None:
         """A runtime desktop plugin may import ONLY '@hermes/plugin-sdk' and 'react'.

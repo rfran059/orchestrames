@@ -204,7 +204,9 @@ class OrchestrateCommand:
         lost, and only tiers with traffic are listed to keep the line short.
         """
         merged: dict[str, int] = {}
-        legacy = {"local": "qwen4", "deep": "qwen4", "qwen4x4": "qwen4", "swiftx1": "swift"}
+        # `deep` was the OLD NAME FOR DEEPSEEK, not a local tier. Folding it into qwen4 made
+        # historical DeepSeek dispatches read as free local work — inflating the free share.
+        legacy = {"local": "qwen4", "deep": "deepseek", "qwen4x4": "qwen4", "swiftx1": "swift"}
         for name, value in (counts or {}).items():
             try:
                 n = int(value)

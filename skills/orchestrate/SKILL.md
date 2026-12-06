@@ -14,14 +14,14 @@ Save paid API spend by pushing work down the ladder—while keeping every model 
 
 | Tier | Role (`agent_role`) | Model ID | Context | Use for |
 |---|---|---|---|---|
-| **0 (Local)** | `scout` | `swift15-iq3_xxs-np8-65k` | 65,536 (×8) | **Read-only** parallel repo research, `file:line` mapping, grep sweeps. No heavy reasoning |
-| **0 (Local)** | `worker` | `swift15-iq3_xxs-np8-65k` | 65,536 (×8) | **Explicitly mapped, mechanical edits** on disjoint files from a concrete diff/spec. No open-ended debugging |
+| **0 (Local)** | `scout` | `qwen4-35b-a3b-256k` | 262,144 (1 slot) | **Read-only** parallel repo research, `file:line` mapping, grep sweeps. No heavy reasoning |
+| **0 (Local)** | `worker` | `qwen4-35b-a3b-256k` | 262,144 (1 slot) | **Explicitly mapped, mechanical edits** on disjoint files from a concrete diff/spec. No open-ended debugging |
 | **1 (Free)** | `coder` | `recursive/flint-v1.1:free` | 262,144 | Multi-turn coding loops, test writing, lint/build fixes, straightforward bugs, tool-heavy execution. **Also takes `scout`/`worker` work whenever Basalt is offline** — same intelligence class, 4x the context. **Text only** |
 | **2 (Free)** | `thinker` | `reflection/beam-contributor:free` | 1,000,000 | **Reserved for work the small models cannot hold:** long-context synthesis, multi-file refactors, cross-module reasoning, debugging that spans modules. Routine debugging stays on Flint. Not a bigger box for cheap work. **Text only** |
 | **3 (Paid)** | `specialist` / `reviewer` / you | `deepseek/deepseek-v4.1-flash` | 1,000,000 | Hardest thinking before Sol, complex cross-file architecture, UI/image tasks, escalations, independent adversarial review |
 | **4 (Gate)** | `sol_plan` / `sol_check` | `gpt-6.2-sol` | 1,050,000 | Single-shot, budgeted high-risk plan, deadlock diagnosis, and fingerprinted release gates. Cannot edit files |
 
-All models run on Hermes default **medium** thinking. Set `tier` (`qwen4x4`, `swiftx1`, `flint`, `beam`, `deepseek`) only to override a role's default. Give `scout` and `reviewer` read-only toolsets and state `"Do not edit files"` in their brief.
+All models run on Hermes default **medium** thinking. Set `tier` (`qwen4`, `swift`, `flint`, `beam`, `deepseek`) only to override a role's default. Give `scout` and `reviewer` read-only toolsets and state `"Do not edit files"` in their brief.
 
 ## Images: Flint and Beam Are Text-Only
 
@@ -29,12 +29,12 @@ The Flint 1.1 and Beam 1.0 Contributor APIs **do not accept image input**. Never
 
 - Set `vision_required: true` on any task that carries images. The plugin reroutes it to **deepseek** (1M, vision), or to **local Basalt** when DeepSeek is unavailable, and tags the route `vision-rerouted`. Asking for `tier=flint`/`tier=beam` cannot override this.
 - Cheapest correct pattern: inspect the image yourself with `vision_analyze` and pass the findings to a text-only tier as text.
-- `qwen4x4` / `swiftx1` (local Basalt) accept images. `qwen4x4` is Qwen4-35B-A3B (4 channels x 128k); `swiftx1` is Swift 1.5 NVFP4 (1 channel x 256k) for a single task needing more than 128k in one window. Vision is read from each tier's OWN model on the live endpoint, not from whichever quant happens to be resident.
+- `qwen4` / `swift` (local Basalt) accept images. BOTH are 1 slot at 262,144 ctx: `qwen4` is Qwen4-35B-A3B (fastest), `swift` is Swift-1.5 NVFP4 (smarter, slower). The rig holds ONE resident profile and DOES swap on demand — measured swift -> qwen4 -> swift all HTTP 200 at ~20-25s per switch — so mixing them is expensive, not impossible. Vision is read from each tier's OWN model on the live endpoint, not from whichever quant happens to be resident.
 
 ## Local Basalt Availability & Offline Auto-Skip
 
-Before every turn and before any local (`qwen4x4`/`swiftx1`) dispatch, the plugin probes `http://127.0.0.1:8081/v1/models`:
-- **When Basalt is ONLINE:** `scout`, `worker`, and `coder` all run locally (up to 8 parallel). Scout/worker get read-only research and explicitly mapped edits; coder takes ordinary multi-turn coding, tests, and lint/build fixes. Flint is the local model's OVERFLOW, not a specialty tier — it carries this same work only when Basalt is offline or full. Hand open-ended architecture and cross-module reasoning to `thinker` (Beam).
+Before every turn and before any local (`qwen4`/`swift`) dispatch, the plugin probes `http://127.0.0.1:8081/v1/models`:
+- **When Basalt is ONLINE:** `scout`, `worker`, and `coder` all run locally (up to 8 assigned, but ONE slot, so they queue). Scout/worker get read-only research and explicitly mapped edits; coder takes ordinary multi-turn coding, tests, and lint/build fixes. Flint is the local model's OVERFLOW, not a specialty tier — it carries this same work only when Basalt is offline or full. Hand open-ended architecture and cross-module reasoning to `thinker` (Beam).
 - **When Basalt is OFFLINE:** Basalt's work does not escalate — by default it lands on **Flint** (`scout`/`worker`/`coder`, 262k ctx), the same intelligence class as the local model with 4x the context. Keep **Beam** (`thinker`, 1M) for what genuinely needs it: long-context synthesis, multi-file refactors, cross-module reasoning. Never route cheap research or mapped edits to Beam. `offline_role_tiers` can override this map; run `/orchestrate probe` to see the routes actually in force.
 
 ## What this plugin cannot do (read before trusting the gate)
@@ -47,14 +47,15 @@ Before every turn and before any local (`qwen4x4`/`swiftx1`) dispatch, the plugi
 ## v3 Automatic Guardrails & Telemetry
 
 - **Loop Guard:** If you or a subagent repeats the exact same failing tool call 3 times (or oscillates `A -> B -> A -> B` with failures), the plugin blocks the next identical call so you stop burning tokens and change strategy. It never downgrades your model.
-- **Task-Level Escalation:** When a delegated subagent fails, times out, or exhausts turns, retrying that same task automatically promotes it one rung up `qwen4x4 -> flint -> beam -> deepseek` (`swiftx1` is skipped: same local box, so a failure is not fixed by the other local model) (never to Sol). Single transient tool errors inside a child do not trigger escalation.
+- **Task-Level Escalation:** When a delegated subagent fails, times out, or exhausts turns, retrying that same task automatically promotes it one rung up `qwen4 -> flint -> beam -> deepseek` (`swift` is skipped: same local box, so a failure is not fixed by the other local model) (never to Sol). Single transient tool errors inside a child do not trigger escalation.
 - **Cache-Aware Compaction:** While your prompt cache is warm (`< 5 min`), soft-threshold compaction (`72%`) is deferred to avoid busting cached prefix tokens; hard-ceiling compaction (`88%`) still runs safely.
 - **Token Spread Observability:** Check live token spread (`% non-Sol`, `% local/free`, cache hit rate, compactions, loop blocks, escalations) via `/tokens`, `/tokens 24h`, `/orchestrate tokens`, `orchestrate_status`, or the Hermes Desktop right status-bar chip.
 
 ## Parallelism Rules (Max 8 Subagents)
 
 - **Hard ceiling:** Never launch more than **8 subagents** in parallel (whether on local Basalt or on Flint/Beam when Basalt is offline).
-- **Scouts fan out freely:** Dispatch 3–8 parallel `scout` tasks to map a codebase so your own DeepSeek context stays clean.
+- **LOCAL FIRST, ALWAYS.** Dispatch to `qwen4`/`swift` before `flint`/`beam`. Local is free; the free tiers are capped at 1000 **API requests** per month, and the cap counts REQUESTS, not tasks — a chatty child that greps and reads for 100 turns spends 100 of them. Reaching for `flint` because it has more context is the expensive way to do work Basalt would do for nothing.
+- **Scouts fan out freely:** Dispatch 3–8 parallel `scout` tasks to map a codebase so your own DeepSeek context stays clean — on the LOCAL tier first, not on flint.
 - **Disjoint file ownership for editors:** Never assign two concurrent `worker` / `coder` / `thinker` tasks to edit the same file. Partition by module/file and integrate afterward.
 - **Respect context ceilings:** Keep local Basalt briefs lean (65k total per slot including tool schemas). Use `beam` (1M) for huge cross-file synthesis and `flint` (262k) for multi-turn test/code loops.
 
