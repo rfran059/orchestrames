@@ -229,6 +229,13 @@ class GateHandlers:
             gate=f"sol_{gate}",
             conv_id=conv_id,
             verdict=verdict,
+            summary=summary[:1200],
+            findings=[{
+                "severity": f.get("severity"),
+                "file": f.get("file"),
+                "issue": str(f.get("issue") or "")[:400],
+                "fix": str(f.get("fix") or "")[:400],
+            } for f in (parsed.get("findings") or [])][:12],
             judge_tier=outcome["judge_tier"],
             fallback_used=outcome["fallback_used"],
             fallback_reason=outcome["fallback_reason"],
@@ -355,6 +362,18 @@ class GateHandlers:
             gate="sol_check",
             conv_id=conv_id,
             verdict=verdict,
+            # The verdict alone is not actionable. A "stop" with no reason forces a re-run just to
+            # learn why, and the panel can only ever show a red badge. Keep the prose and a compact
+            # form of the findings — this is the only record of what the judge objected to.
+            summary=summary[:1200],
+            findings=[{
+                "severity": f.get("severity"),
+                "file": f.get("file"),
+                "issue": str(f.get("issue") or "")[:400],
+                "fix": str(f.get("fix") or "")[:400],
+            } for f in (parsed.get("findings") or [])][:12],
+            blocking_reason=str(parsed.get("blocking_reason") or "")[:600],
+            stop_count=stop_count,
             fingerprint=snap.fingerprint[:16],
             diff_truncated=snap.truncated,
             judge_tier=outcome["judge_tier"],

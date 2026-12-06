@@ -1627,6 +1627,36 @@ class TestDashboardAggregate(unittest.TestCase):
                          "the view must find the count stored under the ISO week key")
         self.assertEqual(view["sol_total"], 13)
 
+    def test_a_sol_stop_records_why_it_stopped(self) -> None:
+        """The ledger must keep the verdict's reason, or "stop" is a dead end.
+
+        The gate recorded verdict/fingerprint/model and nothing else, so a stop reached the panel as
+        a red badge with no explanation and the only way to learn the objection was to pay for
+        another judge call. The findings are the whole value of the call.
+        """
+        agg = self._agg()
+        ledger = [
+            {"ts": "2026-12-06T09:00:00Z", "event": "gate", "gate": "sol_check",
+             "verdict": "stop", "judge_tier": "sol", "model": "gpt-6.2-sol",
+             "blocking_reason": "the fix is not portable to Windows",
+             "findings": [{"severity": "A", "file": "dashboard/_aggregate.py",
+                           "issue": "%G-W%V can raise ValueError", "fix": "use isocalendar()"}]},
+        ]
+        row = agg._sol_route_row(ledger)
+        self.assertIsNotNone(row)
+        self.assertEqual(row["last_stop_reason"], "the fix is not portable to Windows")
+        self.assertEqual(row["last_stop_at"], "2026-12-06T09:00:00Z")
+        self.assertEqual(row["top_label"], "judge — stop:1")
+
+        # Falls back to the findings when there is no blocking_reason, and to nothing when there was
+        # no stop at all — an empty string, never a stale reason from an older run.
+        del ledger[0]["blocking_reason"]
+        fallback = agg._sol_route_row(ledger)
+        self.assertIn("%G-W%V can raise ValueError", fallback["last_stop_reason"])
+
+        run_only = [dict(ledger[0], verdict="run")]
+        self.assertEqual(agg._sol_route_row(run_only)["last_stop_reason"], "")
+
     def test_desktop_plugin_uses_only_allowed_imports(self) -> None:
         """A runtime desktop plugin may import ONLY '@hermes/plugin-sdk' and 'react'.
 

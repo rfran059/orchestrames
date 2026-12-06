@@ -1087,10 +1087,24 @@ def _sol_route_row(ledger: Iterable[Mapping[str, Any]]) -> dict[str, Any] | None
         return None
     verdicts: Counter = Counter(str(ev.get("verdict") or "?") for ev in gates)
     last = 0.0
+    latest: Mapping[str, Any] = {}
     for ev in gates:
         ts = _to_epoch(ev.get("ts"))
         if ts is not None and ts > last:
             last = ts
+            latest = ev
+    # A red "stop" badge with no reason forces a re-run just to learn why. Surface the last verdict's
+    # own words, which is what an operator actually needs to act on.
+    latest_stop = next(
+        (ev for ev in reversed(gates) if str(ev.get("verdict")) == "stop"), None,
+    )
+    reason = ""
+    if latest_stop is not None:
+        findings = latest_stop.get("findings") or []
+        issues = "; ".join(
+            f"[{f.get('severity')}] {f.get('issue')}" for f in findings if isinstance(f, Mapping)
+        )
+        reason = str(latest_stop.get("blocking_reason") or "")             or str(latest_stop.get("summary") or "")             or issues
     return {
         "tier": "sol",
         "model": SOL_TIER["model"],
@@ -1105,6 +1119,10 @@ def _sol_route_row(ledger: Iterable[Mapping[str, Any]]) -> dict[str, Any] | None
         # as if they were the same thing.
         "counted_from": "gate_calls",
         "single_shot": True,
+        # Why the most recent gate call stopped, in its own words. Empty when it did not stop, or
+        # when the record predates findings being written to the ledger.
+        "last_stop_reason": reason[:500],
+        "last_stop_at": _fmt_iso(_to_epoch(latest_stop.get("ts"))) if latest_stop else None,
     }
 
 

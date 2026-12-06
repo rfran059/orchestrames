@@ -944,6 +944,11 @@ function RoutesView({ data }) {
                       r.top_label && jsx('div', {
                         style: { fontSize: '10px', color: C.muted }, children: r.top_label,
                       }),
+                      // A red "stop" badge with no reason forces a re-run just to learn why.
+                      !!r.last_stop_reason && jsx('div', {
+                        style: { fontSize: '10px', color: C.warn, marginTop: '2px' },
+                        children: r.last_stop_reason,
+                      }),
                     ] }),
                     jsx('td', { style: { ...S.tdNum,
                       color: r.has_traffic === false ? C.muted : undefined },
