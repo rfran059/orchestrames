@@ -299,9 +299,13 @@ def build_turn_context(
     basalt_online = True if basalt_probe is None else basalt_probe.online
     if basalt_online:
         slots = settings.qwen4_channels
+        # Singular at 1: "1 engine slots" was both ungrammatical and easy to misread as more capacity
+        # than exists. The queueing note stays because at ONE slot nearly everything queues.
+        unit = "engine slot" if slots == 1 else "engine slots"
         local_line = (
-            f"Local Basalt: ONLINE ({slots} engine slots x {settings.local_context_window} ctx, free; "
-            f"up to {cap} subagents may be assigned to it — more than {slots} simply queue behind the slots) — "
+            f"Local Basalt: ONLINE ({slots} {unit} x {settings.local_context_window} ctx, free; "
+            f"up to {cap} subagents may be assigned — more than {slots} queue behind the slot"
+            f"{'' if slots == 1 else 's'}) — "
             "reserve `scout`/`worker` strictly for read-only research & explicitly mapped edits (no heavy thinking)."
         )
     else:

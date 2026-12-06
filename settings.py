@@ -314,7 +314,7 @@ class OrchestrateSettings:
     qwen4_context: int = 131072
     swift1_channels: int = 1
     swift1_context: int = 262144
-    local_context_window: int = 131072
+    local_context_window: int = 262144
     basalt_health_url: str = "http://127.0.0.1:8081/v1/models"
     basalt_probe_timeout_s: float = 0.75
     basalt_probe_ttl_s: float = 15.0
