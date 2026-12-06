@@ -1312,10 +1312,15 @@ def _capacity_view(settings: Mapping[str, Any]) -> dict[str, Any]:
         # Stated explicitly so the UI never has to infer it: the two local tiers are ALTERNATIVES.
         # Dispatch must not target both, and each one's escalation must skip the other.
         "exclusive_tiers": ([t["tier"] for t in local_tiers] if exclusive else []),
+        # MEASURED, not assumed: this engine DOES swap profiles on demand. Alternating requests
+        # between the two models returned HTTP 200 every time, at ~20-25s per swap (24.8 / 19.9 /
+        # 24.5s over three round trips). So the constraint is not "never both" — it is that only one
+        # profile is RESIDENT, and alternating any of them keeps paying the reload.
         "exclusive_rule": (
-            "Basalt loads one profile at a time: "
+            "Basalt holds one profile at a time: "
             + " OR ".join(f"{t['tier']} ({t['channels']})" for t in local_tiers)
-            + ". Never both. Flint may run in parallel."
+            + ". It swaps on demand (~20-25s per switch), so mixing them wastes that on every "
+            "alternation. Flint and Beam are separate providers and run in parallel freely."
         ) if exclusive else "",
     }
 
