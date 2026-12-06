@@ -92,7 +92,7 @@ delegation:
         - name: qwen4x4
           description: Local Basalt — Qwen4-35B-A3B, 4 slots sharing a 512k ctx pool, vision, free. Default local route. `channels` is the engine's max-running; claiming more returns "the KV pool has no room".
           provider: custom:basalt
-          model: qwen4-35b-a3b-np4-512k
+          model: qwen4-35b-a3b-256k
           billing: free
           channels: 4
           base_url: http://127.0.0.1:8081/v1

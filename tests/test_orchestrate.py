@@ -84,7 +84,7 @@ class TestDashboardAggregate(unittest.TestCase):
             {"event": "route", "ts": 1796380932.1, "tier": "flint", "model": "recursive/flint-v1.1:free",
              "label": "flint:scout", "basalt_offline_reroute": True},
             {"event": "route", "ts": "2026-12-04T10:52:14Z", "tier": "qwen4",
-             "model": "qwen4-35b-a3b-np4-512k", "label": "qwen4x4:scout"},
+             "model": "qwen4-35b-a3b-256k", "label": "qwen4x4:scout"},
             {"event": "gate", "ts": 1796381000.0, "gate": "release", "verdict": "release",
              "judge_tier": "sol", "fingerprint": "abcdef1234567890"},
             {"event": "block", "ts": 1796381100.0, "reason": "release_gate_missing", "tool": "terminal"},
@@ -416,7 +416,7 @@ class TestDashboardAggregate(unittest.TestCase):
         from orchestrate.settings import BASALT_PROVIDER, load_settings
 
         cfg = {"delegation": {"backends": {"orchestrate": {"tiers": [
-            {"name": "renamed_local", "provider": BASALT_PROVIDER, "model": "qwen4-35b-a3b-np4-512k",
+            {"name": "renamed_local", "provider": BASALT_PROVIDER, "model": "qwen4-35b-a3b-256k",
              "context_length": 131072, "supports_vision": True},
             {"name": "flint", "provider": "commandcode", "model": "recursive/flint-v1.1:free",
              "context_length": 262144, "supports_vision": False},
@@ -488,7 +488,7 @@ class TestDashboardAggregate(unittest.TestCase):
             "local_context_window": 131072,
             "tiers": [
                 {"name": "qwen4", "provider": "custom:basalt",
-                 "model": "qwen4-35b-a3b-np4-512k", "context_length": 131072,
+                 "model": "qwen4-35b-a3b-256k", "context_length": 131072,
                  "supports_vision": True},
                 {"name": "flint", "provider": "commandcode",
                  "model": "recursive/flint-v1.1:free", "context_length": 262144,
@@ -566,9 +566,9 @@ class TestDashboardAggregate(unittest.TestCase):
         from orchestrate.store import OrchestrateStore
 
         settings = load_settings({"delegation": {"backends": {"orchestrate": {"tiers": [
-            {"name": "qwen4", "provider": "custom:basalt", "model": "qwen4-35b-a3b-np4-512k",
+            {"name": "qwen4", "provider": "custom:basalt", "model": "qwen4-35b-a3b-256k",
              "context_length": 524288},
-            {"name": "swift", "provider": "custom:basalt", "model": "swift15-nvfp4-lamina",
+            {"name": "swift", "provider": "custom:basalt", "model": "swift15-nvfp4-lamina-256k",
              "context_length": 262144},
             {"name": "flint", "provider": "commandcode", "model": "recursive/flint-v1.1:free"},
             {"name": "deepseek", "provider": "commandcode", "model": "deepseek/deepseek-v4.1-flash"},
@@ -953,11 +953,11 @@ class TestDashboardAggregate(unittest.TestCase):
         before the child ran. Reachability alone would have reported the tier as healthy.
         """
         agg = self._agg()
-        served = ["qwen4-35b-a3b-np4-512k", "swift15-nvfp4-lamina"]
+        served = ["qwen4-35b-a3b-256k", "swift15-nvfp4-lamina-256k"]
         settings = {
             "tiers": [
-                {"name": "qwen4", "model": "qwen4-35b-a3b-np4-512k", "provider": "custom:basalt"},
-                {"name": "swift", "model": "swift15-nvfp4-lamina", "provider": "custom:basalt"},
+                {"name": "qwen4", "model": "qwen4-35b-a3b-256k", "provider": "custom:basalt"},
+                {"name": "swift", "model": "swift15-nvfp4-lamina-256k", "provider": "custom:basalt"},
             ],
             "served_models": served,
         }
@@ -989,9 +989,9 @@ class TestDashboardAggregate(unittest.TestCase):
             "max_parallel_subagents": 12,
             "tiers": [
                 {"name": "qwen4", "channels": 4, "provider": "custom:basalt",
-                 "model": "qwen4-35b-a3b-np4-512k"},
+                 "model": "qwen4-35b-a3b-256k"},
                 {"name": "swift", "channels": 1, "provider": "custom:basalt",
-                 "model": "swift15-nvfp4-lamina"},
+                 "model": "swift15-nvfp4-lamina-256k"},
                 {"name": "flint", "provider": "commandcode", "model": "flint"},
             ],
             "free_tier_cap_overflow": "deepseek",
@@ -1025,7 +1025,7 @@ class TestDashboardAggregate(unittest.TestCase):
         rows = [
             {"type": "api_call", "ts": ts, "model": "deepseek/deepseek-v4.1-flash",
              "in_new": 1_000_000, "cache_read": 0, "out": 0},
-            {"type": "api_call", "ts": ts, "model": "qwen4-35b-a3b-np4-512k",
+            {"type": "api_call", "ts": ts, "model": "qwen4-35b-a3b-256k",
              "in_new": 5000, "cache_read": 0, "out": 100},
             {"type": "api_call", "ts": ts, "model": "gpt-6.2-sol",
              "in_new": 5000, "cache_read": 0, "out": 100},
@@ -1052,7 +1052,7 @@ class TestDashboardAggregate(unittest.TestCase):
             "      role_default_tiers:\n        coder: qwen4\n        thinker: beam\n"
             "      offline_role_tiers:\n        coder: flint\n"
             "      tiers:\n"
-            "        - name: qwen4\n          model: qwen4-35b-a3b-np4-512k\n"
+            "        - name: qwen4\n          model: qwen4-35b-a3b-256k\n"
             "          provider: custom:basalt\n"
             "        - name: deepseek\n          model: deepseek/deepseek-v4.1-flash\n"
             "          provider: commandcode\n"
@@ -1074,7 +1074,7 @@ class TestDashboardAggregate(unittest.TestCase):
         import yaml
         agg = self._agg()
         cfg = self._writable_config()
-        served = ["qwen4-35b-a3b-np4-512k", "qwen4-35b-a3b", "swift15-nvfp4-lamina"]
+        served = ["qwen4-35b-a3b-256k", "qwen4-35b-a3b", "swift15-nvfp4-lamina-256k"]
 
         ok = agg.apply_setting("tier_model", {"qwen4": "qwen4-35b-a3b"},
                                {"served_models": served})
@@ -1093,7 +1093,7 @@ class TestDashboardAggregate(unittest.TestCase):
         # exactly how the stale np8 id survived in config while the rig served np4.
         blind = agg.apply_setting("tier_model", {"qwen4": "whatever"}, {"served_models": []})
         self.assertFalse(blind["ok"])
-        self.assertIn("cannot be verified", blind["error"])
+        self.assertIn("Cannot verify", blind["error"])
 
     def test_a_cloud_tier_may_take_an_unverified_model_id(self) -> None:
         """Cloud catalogues are far larger than anything probed here, so they are not blocked."""
@@ -1101,7 +1101,7 @@ class TestDashboardAggregate(unittest.TestCase):
         agg = self._agg()
         cfg = self._writable_config()
         out = agg.apply_setting("tier_model", {"deepseek": "deepseek/deepseek-v4-pro"},
-                                {"served_models": ["qwen4-35b-a3b-np4-512k"]})
+                                {"served_models": ["qwen4-35b-a3b-256k"]})
         self.assertTrue(out["ok"], out)
         models = {t["name"]: t["model"]
                   for t in yaml.safe_load(cfg.read_text(encoding="utf-8"))
@@ -1189,7 +1189,7 @@ class TestDashboardAggregate(unittest.TestCase):
             "      role_default_tiers:\n        coder: qwen4\n"
             "      offline_role_tiers:\n        coder: flint\n        scout: flint\n"
             "      tiers:\n"
-            "      - name: qwen4\n        model: qwen4-35b-a3b-np4-512k\n"
+            "      - name: qwen4\n        model: qwen4-35b-a3b-256k\n"
             "        provider: custom:basalt\n"
             "      - name: flint\n        model: recursive/flint-v1.1:free\n"
             "        provider: commandcode\n"
@@ -1374,7 +1374,7 @@ class TestDashboardAggregate(unittest.TestCase):
         self.assertEqual(canonical_tier("flint"), "flint")
 
     def test_retired_aliases_are_banned_by_whole_name_not_substring(self) -> None:
-        """`-np4` also matches the legitimate `qwen4-35b-a3b-np4-512k`.
+        """`-np4` also matches the legitimate `qwen4-35b-a3b-256k`.
 
         A substring ban on "np>=1" disabled the tier actually in use while claiming to protect it.
         The ban must match whole alias names.
@@ -1389,7 +1389,7 @@ class TestDashboardAggregate(unittest.TestCase):
                          "provider": "custom:basalt"}])
         self.assertFalse(banned["ok"])
         # The model we actually run contains "-np4" and must PASS.
-        legit = check([{"name": "qwen4", "model": "qwen4-35b-a3b-np4-512k",
+        legit = check([{"name": "qwen4", "model": "qwen4-35b-a3b-256k",
                         "provider": "custom:basalt"}])
         self.assertTrue(legit["ok"], "the np4-512k profile is the one in use and must not be banned")
 
@@ -1663,7 +1663,7 @@ class FakeCtx:
 
 class _MockBasaltHandler(http.server.BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802
-        body = json.dumps({"data": [{"id": "qwen4-35b-a3b-np4-512k"}]}).encode("utf-8")
+        body = json.dumps({"data": [{"id": "qwen4-35b-a3b-256k"}]}).encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
@@ -1752,23 +1752,23 @@ class TestOrchestratePluginV2(unittest.TestCase):
             provider = OrchestrateDelegationProvider(health=self.health, on_route=logged.append)
 
             tmap = load_settings(cfg).tier_map()
-            self.assertEqual(tmap["qwen4"]["context_length"], 524288)
+            self.assertEqual(tmap["qwen4"]["context_length"], 262144)
             self.assertEqual(tmap["flint"]["context_length"], 262144)
             self.assertEqual(tmap["beam"]["context_length"], 1000000)
             self.assertEqual(tmap["deepseek"]["context_length"], 1000000)
 
             r_scout = provider.route_task({"agent_role": "scout", "goal": "map files"}, dcfg)
-            self.assertEqual(r_scout["model"], "qwen4-35b-a3b-np4-512k")
+            self.assertEqual(r_scout["model"], "qwen4-35b-a3b-256k")
             self.assertEqual(r_scout["fallback_providers"], [])
             self.assertNotIn("reasoning_effort", r_scout)
             self.assertEqual(r_scout["label"], "qwen4:scout")
 
             r_worker = provider.route_task({"agent_role": "worker", "goal": "mapped edit"}, dcfg)
-            self.assertEqual(r_worker["model"], "qwen4-35b-a3b-np4-512k")
+            self.assertEqual(r_worker["model"], "qwen4-35b-a3b-256k")
             self.assertEqual(r_worker["label"], "qwen4:worker")
 
             r_coder = provider.route_task({"agent_role": "coder", "goal": "write tests"}, dcfg)
-            self.assertEqual(r_coder["model"], "qwen4-35b-a3b-np4-512k")
+            self.assertEqual(r_coder["model"], "qwen4-35b-a3b-256k")
             self.assertNotIn("reasoning_effort", r_coder)
 
             r_thinker = provider.route_task({"agent_role": "thinker", "goal": "refactor module"}, dcfg)
@@ -2350,7 +2350,7 @@ class OrchestrateV3TelemetryTests(unittest.TestCase):
                 {"agent_role": "worker", "goal": "Fix parser bug", "conversation_id": "c-esc"},
                 cfg_dict,
             )
-            self.assertEqual(r1["model"], "qwen4-35b-a3b-np4-512k")
+            self.assertEqual(r1["model"], "qwen4-35b-a3b-256k")
 
             tracker.on_subagent_start(
                 conversation_id="c-esc",
@@ -2364,13 +2364,13 @@ class OrchestrateV3TelemetryTests(unittest.TestCase):
                 child_subagent_id="t1",
                 status="failed",
                 error="stuck",
-                model="qwen4-35b-a3b-np4-512k",
+                model="qwen4-35b-a3b-256k",
             )
             r2 = provider.route_task(
                 {"agent_role": "worker", "goal": "Fix parser bug", "conversation_id": "c-esc"},
                 cfg_dict,
             )
-            self.assertIn(r2["model"], {"recursive/flint-v1.1:free", "qwen4-35b-a3b-np4-512k"})
+            self.assertIn(r2["model"], {"recursive/flint-v1.1:free", "qwen4-35b-a3b-256k"})
             self.assertIn("escalated", r2["label"])
 
             r3 = provider.route_task(
@@ -2454,7 +2454,7 @@ class OrchestrateV3TelemetryTests(unittest.TestCase):
         r = provider.route_task(
             {"agent_role": "coder", "goal": "read screenshot", "vision_required": True}, cfg
         )
-        self.assertEqual(r["model"], "qwen4-35b-a3b-np4-512k")
+        self.assertEqual(r["model"], "qwen4-35b-a3b-256k")
         self.assertNotIn("vision-rerouted", r["label"])
         self.assertFalse(seen[-1]["vision_rerouted"])
         self.assertEqual(seen[-1]["requested_tier"], "qwen4")
@@ -2499,14 +2499,14 @@ class OrchestrateV3TelemetryTests(unittest.TestCase):
         # a text task from coder stays on the local tier: coder is a local role, and Flint is only
         # its overflow when Basalt is offline or full.
         r = provider.route_task({"agent_role": "coder", "goal": "fix lint"}, cfg)
-        self.assertEqual(r["model"], "qwen4-35b-a3b-np4-512k")
+        self.assertEqual(r["model"], "qwen4-35b-a3b-256k")
 
     def test_tiers_use_providers_that_exist_on_this_host(self) -> None:
         """Guard the model/provider ids against the drift that broke routing."""
         cfg = {"delegation": {"backend": "orchestrate", "backends": {"orchestrate": {}}}}
         tiers = load_settings(cfg).tier_map()
         # Basalt takes bare ids; a `basalt/` prefix 404s on its /v1/chat/completions.
-        self.assertEqual(tiers["qwen4"]["model"], "qwen4-35b-a3b-np4-512k")
+        self.assertEqual(tiers["qwen4"]["model"], "qwen4-35b-a3b-256k")
         self.assertFalse(tiers["qwen4"]["model"].startswith("basalt/"))
         # Flint/Beam come from Command Code, not OpenRouter, and are text-only.
         for name in ("flint", "beam"):

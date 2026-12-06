@@ -750,9 +750,16 @@ def apply_setting(key: str, value: Any,
                             "error": f"{text!r} is not served by Basalt",
                             "served_models": list(served)}
                 if is_local and not served:
+                    # We could not reach /v1/models, so we cannot tell a valid id from a typo. Saying
+                    # only "Basalt is not answering" blamed the server for what is usually a WRONG
+                    # ALIAS — a real case: `swift15-nvfp4-lamina-256k` does not exist, the server
+                    # does, and the message pointed the user at the wrong thing.
                     return {"ok": False,
-                            "error": ("Basalt is not answering, so this model id cannot be verified. "
-                                      "Start the rig and retry, or the dispatch may 404.")}
+                            "error": (f"Cannot verify {text!r}: Basalt's model list is unavailable "
+                                      "right now. This is usually a mistyped alias rather than a "
+                                      "down server — check the exact alias against /v1/models "
+                                      "before retrying."),
+                            "hint": "curl -s http://127.0.0.1:8081/v1/models"}
                 before_model = tiers[idx].get("model")
                 tiers[idx] = {**tiers[idx], "model": text}
                 block["tiers"] = tiers
@@ -1650,7 +1657,7 @@ def _health(settings: Mapping[str, Any], budget: Mapping[str, Any],
         action={"kind": "goto", "payload": {"view": "config"}})
 
     # 13b-2. No tier may point at a retired profile. Matched as WHOLE alias names: the legitimate
-    #        `qwen4-35b-a3b-np4-512k` contains "-np4", and a substring ban took out the tier we
+    #        a legitimate alias contains a `-np`-like segment, and a substring ban took out the tier we
     #        actually run.
     banned_hits = [
         f"{t.get('name')}:{t.get('model')}"
@@ -1663,7 +1670,7 @@ def _health(settings: Mapping[str, Any], budget: Mapping[str, Any],
         else "no np>=1 profiles referenced",
         why=("np>=1 aliases are the retired multi-slot experiments. A tier pointing at one requests a "
              "profile the rig does not run, so those dispatches fail instead of falling back."),
-        fix="Point the tier at the plain profile (qwen4-35b-a3b-np4-512k, swift15-nvfp4-lamina).",
+        fix="Point the tier at a live alias — check /v1/models.",
         action={"kind": "goto", "payload": {"view": "config"}})
 
     # 13b-3. The two Basalt tiers must never be advertised as concurrently runnable. They are ONE

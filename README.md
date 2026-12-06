@@ -14,8 +14,8 @@ local (Qwen-class, free)  ->  flint (small, 262k, free)  ->  beam (large, 1M, fr
 
 | Tier | Roles | Model | Context | What it is for |
 |---|---|---|---|---|
-| **0** Local | `scout`, `worker`, `coder` | `qwen4-35b-a3b-np4-512k` (Qwen4) | 524,288 × 4 slots | **Ultra-fast worker.** Bulk research, mapped edits, ordinary coding. Vision. Free. |
-| **0b** Local | — (choose `tier: swift`) | `swift15-nvfp4-lamina` (Swift 1.5) | 262,144 × 1 slot | **Smarter worker.** Harder coding where quality matters more than speed. Beam is its fallback. |
+| **0** Local | `scout`, `worker`, `coder` | `qwen4-35b-a3b-256k` (Qwen4) | 262,144 × **1 slot** | **Fastest worker.** Outpaces Swift, but ONE task at a time. Vision. Free. |
+| **0b** Local | — (choose `tier: swift`) | `swift15-nvfp4-lamina-256k` (Swift 1.5) | 262,144 × **1 slot** | **Smarter worker.** Better quality, slower. ONE task at a time. Beam is its fallback. |
 | **1** Free | `scout`/`worker`/`coder` when Basalt is offline or full | `recursive/flint-v1.1:free` | 262,144 | The local model's **overflow**, not a specialty |
 | **2** Free | `thinker` | `reflection/beam-contributor:free` | 1,000,000 | **Reserved.** Long-context synthesis, multi-file refactors, cross-module reasoning |
 | **3** Metered | main session, `specialist`, `reviewer` | `deepseek/deepseek-v4.1-flash` | 1,000,000 | Hard thinking, vision, adversarial review. **Real money.** |
@@ -27,8 +27,9 @@ not a bigger box for research — it is reserved for work the small models struc
 ### qwen4 OR swift — never both
 
 **Basalt loads one model pack at a time.** These two tiers are therefore **mutually exclusive**, not
-additive: the concurrent ceiling is 4 (qwen4) **or** 1 (swift), never 5, and dispatch must not target
-both in the same batch.
+additive, and **each runs ONE task at a time** — the concurrent local ceiling is **1**, not 4 and not
+5. Dispatch must not target both in the same batch, and a second simultaneous call to whichever is
+resident does not queue: it fails on the KV pool.
 
 A request for the non-resident model does not swap it — it **fails**. Measured on this host with
 swift resident, a qwen4 request returned
@@ -89,7 +90,7 @@ elsewhere is invisible to it, so the provider's Usage page will read higher.
 ### Capacity: assigned is not the same as running
 
 `max_parallel_subagents` is how many children may be **assigned** concurrently; each local tier has
-far fewer engine **slots**. The default is 12 assigned against a local ceiling of **4**:
+far fewer engine **slots**. The default is **8** assigned against a local ceiling of **1**:
 extra children queue rather than fail, and beyond that the router overflows to `flint`, `beam` or
 `deepseek`. Claiming more slots than the engine has returns `the KV pool has no room` — the Config
 tab states both numbers so the ceiling is never guessed at.

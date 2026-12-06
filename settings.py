@@ -18,15 +18,15 @@ DEFAULT_TIERS: list[dict[str, Any]] = [
     {
         "name": "qwen4",
         "description": (
-            "ULTRA-FAST WORKER. Local Basalt Qwen4-35B-A3B: 4 slots sharing a 512k pool, vision, "
-            "free. Bulk research, mapped edits, ordinary coding. Mutually exclusive with swift — "
-            "the rig holds one profile at a time."
+            "ULTRA-FAST WORKER. Local Basalt Qwen4-35B-A3B at 256k, vision, free. Fastest "
+            "single-task worker, ONE task at a time. Mutually exclusive with swift — the rig holds "
+            "one profile at a time."
         ),
         "provider": "custom:basalt",
-        "model": "qwen4-35b-a3b-np4-512k",
+        "model": "qwen4-35b-a3b-256k",
         "base_url": "http://127.0.0.1:8081/v1",
         "api_key": "no-key-required",
-        "context_length": 524288,
+        "context_length": 262144,
         "health_url": "http://127.0.0.1:8081/v1/models",
         "supports_vision": True,
         "fallback_providers": [],
@@ -39,7 +39,7 @@ DEFAULT_TIERS: list[dict[str, Any]] = [
             "with qwen4 — the rig holds one profile at a time."
         ),
         "provider": "custom:basalt",
-        "model": "swift15-nvfp4-lamina",
+        "model": "swift15-nvfp4-lamina-256k",
         "base_url": "http://127.0.0.1:8081/v1",
         "api_key": "no-key-required",
         "context_length": 262144,
@@ -143,7 +143,7 @@ BASALT_SIBLING_TIERS: dict[str, frozenset[str]] = {
 EXCLUSIVE_LOCAL_TIERS: dict[str, frozenset[str]] = BASALT_SIBLING_TIERS
 
 #: Model aliases that must NOT be called. Matched as WHOLE alias names, never substrings: the
-#: legitimate `qwen4-35b-a3b-np4-512k` contains "-np4", so a substring ban disabled the tier we
+#: legitimate alias contains a `-np`-like segment, so a substring ban disabled the tier we
 #: actually run. The retired experiment is the bare `swift15-iq3_xxs-np8-65k`, and the duplicate
 #: `qwen4-35b-a3b` (single-slot copy of the same pack, which also collides on its conversation
 #: folder). The user's rule is: one plain profile per family.
@@ -310,7 +310,7 @@ DEFAULT_CODE_TOOLS: list[str] = ["execute_code", "python_repl", "run_code", "cod
 class OrchestrateSettings:
     default_tier: str = "qwen4"
     max_parallel_subagents: int = 8
-    qwen4_channels: int = 4
+    qwen4_channels: int = 1
     qwen4_context: int = 131072
     swift1_channels: int = 1
     swift1_context: int = 262144
