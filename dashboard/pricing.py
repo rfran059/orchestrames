@@ -39,6 +39,11 @@ LIST_RATES: dict[str, dict[str, float]] = {
     "deepseek/deepseek-v4.1-flash-fast": {"in": 0.16, "out": 0.58, "cache": 0.02},
 }
 
+#: How the provider meters chain-of-thought. False = reasoning is billed on TOP of `out` (the
+#: convention that reconciles with the provider's own Usage page here); True = it is already counted
+#: inside completion tokens. The ledger cannot distinguish these, so this is a declared assumption.
+REASONING_IN_OUTPUT = False
+
 #: Peak charges double. Verified against the published peak table for the V4 family.
 PEAK_MULTIPLIER = 2.0
 
@@ -73,8 +78,25 @@ def call_cost(
     *,
     when: datetime,
     member: bool = True,
+    reasoning: int = 0,
+    cache_write: int = 0,
+    reasoning_in_output: bool = False,
 ) -> float:
-    """USD for one call. Unknown models return 0.0 and are reported separately, never guessed."""
+    """USD for one call. Unknown models return 0.0 and are reported separately, never guessed.
+
+    REASONING IS PRICED ON TOP OF `out`. This is a BELIEF ABOUT THE PROVIDER'S METER, not something
+    the token ledger can prove: in this deployment `reasoning` never exceeds `out`, which is
+    consistent both with reasoning being billed separately and with it already sitting inside
+    `completion_tokens`. There is no output cap visible in the data to separate them.
+
+    The reason for choosing "separate" is reconciliation: at published LIST rates this convention
+    puts month-to-date usage at the percentage the provider's own Usage page reports, while treating
+    reasoning as included lands visibly low. Pass `reasoning_in_output=True` to flip it — if a
+    future month drifts against the provider, that flag is the thing to change, not the rates.
+
+    CACHE WRITES are priced at the input rate when a provider reports them; this rate card
+    publishes no separate cache-write rate for the DeepSeek V4 family.
+    """
     rates = LIST_RATES.get(str(model or "").strip().lower())
     if not rates:
         return 0.0
@@ -83,8 +105,10 @@ def call_cost(
         mult *= MEMBER_DISCOUNT
     return (
         (max(0, int(in_new or 0)) / PER_MTOK) * rates["in"] * mult
-        + (max(0, int(out or 0)) / PER_MTOK) * rates["out"] * mult
+        + ((max(0, int(out or 0)) + (0 if reasoning_in_output else max(0, int(reasoning or 0))))
+           / PER_MTOK) * rates["out"] * mult
         + (max(0, int(cache_read or 0)) / PER_MTOK) * rates["cache"] * mult
+        + (max(0, int(cache_write or 0)) / PER_MTOK) * rates["in"] * mult
     )
 
 
@@ -122,6 +146,8 @@ def _list_only(rows: Iterable[Mapping[str, Any]], start: datetime, now: datetime
             int(row.get("out") or 0),
             when=when,
             member=False,
+            reasoning=int(row.get("reasoning") or 0),
+            cache_write=int(row.get("cache_write") or 0),
         )
     return total
 
@@ -169,6 +195,8 @@ def summarise(
             int(row.get("out") or 0),
             when=when,
             member=member,
+            reasoning=int(row.get("reasoning") or 0),
+            cache_write=int(row.get("cache_write") or 0),
         )
         if cost == 0.0 and model not in LIST_RATES:
             unknown_models.add(model)

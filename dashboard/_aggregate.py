@@ -1798,6 +1798,8 @@ def _role_matrix(ledger: Iterable[Mapping[str, Any]],
         intended, intent_state = online_intent, "unknown"
 
     roles: dict[str, dict[str, Any]] = {}
+    # Per-role event list, kept so a guarded reroute can be excluded from the verdict.
+    rows_by_role: dict[str, list[dict[str, Any]]] = {}
 
     for ev in ledger:
         if ev.get("event") != "route":
@@ -1817,8 +1819,15 @@ def _role_matrix(ledger: Iterable[Mapping[str, Any]],
         })
         row["tiers"][tier] += 1
         row["tasks"] += 1
+        # Keep the events so the verdict can be computed from DELIBERATE routing only.
+        rows_by_role.setdefault(role, []).append(ev)
         if ev.get("basalt_offline_reroute"):
             row["reroutes"] += 1
+        # A VISION REROUTE IS NOT A ROUTING MISMATCH. The task was sent to a text-only tier and the
+        # image forced it elsewhere; that is the guard working, not the router disobeying. Counting
+        # it made `coder` show amber for 3 events that were all correct behaviour.
+        if ev.get("vision_rerouted"):
+            row["vision_reroutes"] = row.get("vision_reroutes", 0) + 1
         if ev.get("task_escalated"):
             row["escalations"] += 1
 
@@ -1826,6 +1835,15 @@ def _role_matrix(ledger: Iterable[Mapping[str, Any]],
     for role, row in roles.items():
         top_tier, top_n = row["tiers"].most_common(1)[0]
         want = str(intended.get(role) or "").lower()
+        # Which tiers a role genuinely CHOSE to use. A vision reroute or an offline fallback lands
+        # the task somewhere else legitimately, so those events must not decide the verdict.
+        deliberate = Counter()
+        for ev in rows_by_role.get(role, []):
+            if ev.get("vision_rerouted") or ev.get("basalt_offline_reroute") or ev.get("task_escalated"):
+                continue
+            deliberate[LEGACY_TIER_NAMES.get(str(ev.get("tier") or "?").lower(),
+                                             str(ev.get("tier") or "?").lower())] += 1
+        deliberate_top = deliberate.most_common(1)[0][0] if deliberate else None
         out.append({
             "role": role,
             "tier": top_tier,
@@ -1835,9 +1853,15 @@ def _role_matrix(ledger: Iterable[Mapping[str, Any]],
             "escalations": row["escalations"],
             "intended_tier": want or None,
             "intent_state": intent_state,
+            # The verdict uses the DELIBERATE tier: still a mismatch if the router chose an
+            # unintended tier, not a mismatch when a guard moved the task and said so.
+            "deliberate_tier": deliberate_top,
+            "vision_reroutes": row.get("vision_reroutes", 0),
             # None when the role has no configured intent, so the UI shows no verdict rather than
             # a false "mismatch" for a role nobody wrote a rule for.
-            "matches_intended": (top_tier == want) if want else None,
+            "matches_intended": (
+                (deliberate_top or top_tier) == want
+            ) if want else None,
         })
     # The judge never routes a child, so add it explicitly from gate events. Without this the role
     # strip showed every worker but not the model that approves their releases.

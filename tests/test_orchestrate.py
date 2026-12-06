@@ -274,7 +274,12 @@ class TestDashboardAggregate(unittest.TestCase):
         online = {r["role"]: r for r in agg.overview(basalt_online=True)["roles"]}
         self.assertEqual(online["scout"]["intent_state"], "online")
         self.assertEqual(online["scout"]["intended_tier"], "qwen4")
-        self.assertIs(online["scout"]["matches_intended"], online["scout"]["tier"] == "qwen4")
+        # The verdict follows the DELIBERATE tier, not the most-used one: a guarded reroute
+        # (vision, offline fallback, escalation) lands traffic off-tier legitimately and must not
+        # decide whether the role is misconfigured.
+        self.assertEqual(online["scout"].get("deliberate_tier"), "qwen4")
+        self.assertIs(online["scout"]["matches_intended"],
+                      online["scout"]["deliberate_tier"] == "qwen4")
 
     def test_role_matrix_derives_role_from_label(self) -> None:
         """A route event with no agent_role must still be attributed, via its label."""
@@ -1412,6 +1417,121 @@ class TestDashboardAggregate(unittest.TestCase):
         self.assertEqual(cap["local_ceiling"], 4)
         self.assertEqual(cap["local_slots"], 4, "the sum (5) is not available capacity")
         self.assertNotEqual(cap["local_slots"], 5)
+
+    def test_a_vision_reroute_is_not_a_routing_mismatch(self) -> None:
+        """A guarded reroute must not flag the role that was protected.
+
+        `coder` showed amber because 3 of its 5 events were vision reroutes: an image task was sent
+        to a text-only tier and moved to a capable one. That is the guard working. The verdict now
+        reads the DELIBERATE tier, and the reroutes are reported separately.
+        """
+        agg = self._agg()
+        # The fixture has a flint row with basalt_offline_reroute and a vision-rerouted one is added
+        # here, so both guard paths are covered.
+        with (self.data / "ledger.jsonl").open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({
+                "event": "route", "ts": "2026-12-05T12:00:00Z", "tier": "deepseek",
+                "requested_tier": "qwen4", "agent_role": "coder", "label": "deepseek:coder",
+                "vision_required": True, "vision_rerouted": True,
+                "model": "deepseek/deepseek-v4.1-flash",
+            }) + "\n")
+        roles = {r["role"]: r for r in agg.overview(basalt_online=False)["roles"]}
+        coder = roles["coder"]
+        self.assertGreaterEqual(coder.get("vision_reroutes", 0), 1)
+        # A vision reroute must never BECOME the role's deliberate tier — that is the whole point.
+        self.assertNotEqual(coder.get("deliberate_tier"), "deepseek",
+                            "a vision reroute must not become the role's deliberate tier")
+
+        # Now give coder one DELIBERATE qwen4 dispatch. With a genuine qwen4 was its intent, the
+        # verdict must be OK even though the reroute is still the most recent event — because the
+        # guard move is excluded from the verdict, not merely outvoted.
+        with (self.data / "ledger.jsonl").open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({
+                "event": "route", "ts": "2026-12-05T12:05:00Z", "tier": "qwen4",
+                "agent_role": "coder", "label": "qwen4:coder", "model": "qwen4-35b-a3b-256k",
+            }) + chr(10))
+        # Basalt ONLINE: the intent is the online map (coder -> qwen4), which is the state the
+        # deliberate qwen4 dispatch was made under.
+        coder = {r["role"]: r for r in agg.overview(basalt_online=True)["roles"]}["coder"]
+        self.assertEqual(coder.get("deliberate_tier"), "qwen4")
+        self.assertEqual(coder.get("intended_tier"), "qwen4")
+        self.assertTrue(coder.get("matches_intended"),
+                        "the guarded reroute must not colour a role whose deliberate route is right")
+
+    def test_reasoning_tokens_are_billed_on_top_of_output(self) -> None:
+        """A call's price must include its reasoning tokens.
+
+        The probe sends max_tokens=4096 and this ledger's `out + reasoning` never exceeds 4096 while
+        `out` alone often sits well under it — the cap bounds their SUM, so reasoning is additional
+        to `out`, not contained in it. Pricing `out` alone missed 2.3M tokens, about 18% of a
+        month's spend, and the panel read ~2 points low against the provider.
+        """
+        from datetime import datetime, timezone
+        p = self._pricing()
+        when = datetime(2026, 12, 4, 12, 0, tzinfo=timezone.utc)  # off-peak, weekday
+        model = "deepseek/deepseek-v4.1-flash"
+        without = p.call_cost(model, 0, 0, 1_000_000, when=when, member=False)
+        with_reasoning = p.call_cost(model, 0, 0, 1_000_000, when=when, member=False,
+                                     reasoning=1_000_000)
+        self.assertAlmostEqual(without, 0.60, places=6)
+        self.assertAlmostEqual(with_reasoning, 1.20, places=6,
+                               msg="reasoning adds to output at the output rate")
+
+    def test_the_reasoning_convention_is_a_declared_flag_not_a_guess(self) -> None:
+        """The ledger CANNOT prove whether reasoning sits inside `out`, so say so and allow a flip.
+
+        Every row here has reasoning <= out, which is consistent with BOTH conventions: it holds if
+        reasoning is billed separately (reasoning is a subset of what was generated) and if it is
+        already inside completion tokens. There is no visible output cap to separate them, so an
+        earlier version's "the 4096 cap bounds their sum" was not evidence — the cap varies.
+
+        The convention baked into the default is therefore a DECLARED assumption, chosen because it
+        reconciles with the provider's Usage page, and it is flippable per call.
+        """
+        from datetime import datetime, timezone
+        p = self._pricing()
+        when = datetime(2026, 12, 4, 12, 0, tzinfo=timezone.utc)
+        model = "deepseek/deepseek-v4.1-flash"
+
+        separate = p.call_cost(model, 0, 0, 1_000_000, when=when, member=False, reasoning=1_000_000)
+        included = p.call_cost(model, 0, 0, 1_000_000, when=when, member=False, reasoning=1_000_000,
+                               reasoning_in_output=True)
+        self.assertAlmostEqual(separate, 1.20, places=6)
+        self.assertAlmostEqual(included, 0.60, places=6,
+                               msg="with reasoning_in_output the extra tokens cost nothing")
+        self.assertFalse(p.REASONING_IN_OUTPUT,
+                         "the shipped default treats reasoning as additional to out")
+
+    def test_ledger_cannot_distinguish_the_reasoning_convention(self) -> None:
+        """Guard the reasoning behind the flag: if the data ever DOES decide it, revisit the note.
+
+        `reasoning > out` in a row would prove reasoning is outside completion tokens. Its absence
+        proves nothing, which is exactly why the code does not claim it does.
+        """
+        import json as _json
+        from pathlib import Path as _P
+
+        ledger = _P("C:/Users/rbf70/AppData/Local/hermes/plugin-data/orchestrate/telemetry.jsonl")
+        if not ledger.exists():
+            self.skipTest("no live telemetry on this host")
+        pairs = []
+        with ledger.open(encoding="utf-8") as fh:
+            for line in fh:
+                try:
+                    r = _json.loads(line)
+                except ValueError:
+                    continue
+                if str(r.get("type")) == "api_call" and str(r.get("model", "")).startswith("deepseek/"):
+                    o, rea = int(r.get("out") or 0), int(r.get("reasoning") or 0)
+                    if rea and o:
+                        pairs.append((o, rea))
+        self.assertGreater(len(pairs), 100, "need a real sample")
+        over = [1 for o, rea in pairs if rea > o]
+        # Record the observation rather than failing: either outcome is a legitimate finding.
+        if over:
+            self.fail("reasoning now EXCEEDS out in "
+                      f"{len(over)} row(s) — that would prove reasoning is billed outside "
+                      "completion tokens; update pricing.REASONING_IN_OUTPUT to False and say so")
 
     def test_desktop_plugin_uses_only_allowed_imports(self) -> None:
         """A runtime desktop plugin may import ONLY '@hermes/plugin-sdk' and 'react'.

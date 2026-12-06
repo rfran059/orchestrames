@@ -1087,7 +1087,10 @@ function PaidAllowancesCard({ cc, codex, caps }) {
 
   // ---- Command Code (metered) -------------------------------------------
   if (cc?.available) {
-    const usedPct = monthlyCap ? (cc.usd_month / monthlyCap) * 100 : null
+    // Track the list-rate figure: it is what the provider meters against the allowance.
+    const listPct = monthlyCap && cc.usd_month_list != null
+      ? (cc.usd_month_list / monthlyCap) * 100 : null
+    const usedPct = listPct
     const color = usedPct == null ? C.muted : usedPct >= 90 ? C.bad : usedPct >= 70 ? C.warn : C.ok
     rows.push(jsxs('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px' }, children: [
       jsxs('div', { style: { display: 'flex', alignItems: 'baseline', gap: '10px', flexWrap: 'wrap' }, children: [
@@ -1099,16 +1102,22 @@ function PaidAllowancesCard({ cc, codex, caps }) {
       jsxs('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'baseline' }, children: [
         jsxs('span', { style: { fontSize: '11px', color: C.muted }, children: [
           'month to date',
-          monthlyCap ? ` · ${pct(usedPct)} of $${monthlyCap}` : '',
+          monthlyCap ? ` · ${pct(listPct)} of $${monthlyCap}` : '',
         ] }),
-        jsx('span', { style: { ...S.mono, fontSize: '12px', color }, children: usd(cc.usd_month) }),
+        // The LIST-rate figure is the headline because it is the one that reconciles with the
+        // provider's own Usage page. The member number sits beside it rather than replacing it —
+        // showing only the discounted figure made the panel read ~2.5x low against the provider.
+        jsxs('span', { style: { ...S.mono, fontSize: '12px', color }, children: [
+          usd(cc.usd_month_list),
+          jsx('span', { style: { color: C.muted }, children: `  (${usd(cc.usd_month)} member)` }),
+        ] }),
       ] }),
       bar(usedPct == null ? 0 : usedPct, color),
       jsxs('div', { style: { display: 'flex', gap: '20px', flexWrap: 'wrap', fontSize: '11px', color: C.muted }, children: [
-        jsx('span', { children: `last 7 days ${usd(cc.usd_week)}` }),
-        jsx('span', { children: `last 5 hours ${usd(cc.usd_window_5h)}` }),
-        jsx('span', { children: `last 24h ${usd(cc.usd_last_24h)}` }),
-        cc.usd_month_list != null && jsx('span', { children: `at list rates ${usd(cc.usd_month_list)}` }),
+        jsx('span', { children: `7 days ${usd(cc.usd_week)}` }),
+        jsx('span', { children: `5 hours ${usd(cc.usd_window_5h)}` }),
+        jsx('span', { children: `24h ${usd(cc.usd_last_24h)}` }),
+        jsx('span', { style: { color: C.muted }, children: '— member rate for the windows' }),
         jsx('span', {
           children: `${num(cc.calls_month)} billed calls${cc.peak_calls_month ? ` · ${num(cc.peak_calls_month)} at peak` : ' · none at peak'}`
             + (cc.calls_unpriced ? ` · ${num(cc.calls_unpriced)} more on free/local models (not billed)` : ''),
