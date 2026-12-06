@@ -13,6 +13,7 @@ is a one-function change rather than a hunt through the views.
 from __future__ import annotations
 
 import calendar
+import datetime as dt
 import json
 import os
 import time
@@ -1325,6 +1326,28 @@ def _capacity_view(settings: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def _budget_day_key(when: float | None = None) -> str:
+    """Day key, matching store._day_key()."""
+    return time.strftime("%Y-%m-%d", time.gmtime(when))
+
+
+def _budget_week_key(when: float | None = None) -> str:
+    """Week key, matching store._week_key() exactly.
+
+    Recomputing this by hand as %Y-W%W was WRONG: that counts weeks from the first Monday, while
+    store.py writes ISO weeks. For all of December 2026 the reader looked up 2026-W48 while
+    2026-W49 was stored, so `sol_week` reported 0 forever while sol_total reported 13 — a zero that
+    never moves reads as "no usage" rather than as a bug.
+
+    Uses datetime.isocalendar() rather than strftime('%G-W%V') on purpose: the ISO directives are
+    platform-dependent (absent from some C libraries) and can raise ValueError at runtime. This is
+    the same code path store.py uses, so the two cannot disagree.
+    """
+    stamp = dt.datetime.fromtimestamp(when, dt.timezone.utc) if when is not None         else dt.datetime.now(dt.timezone.utc)
+    iso_year, iso_week, _ = stamp.isocalendar()
+    return f"{iso_year}-W{iso_week:02d}"
+
+
 def _budget_view(budget: Mapping[str, Any], settings: Mapping[str, Any],
                  ledger: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
     month = _month_key()
@@ -1373,8 +1396,13 @@ def _budget_view(budget: Mapping[str, Any], settings: Mapping[str, Any],
 
     daily = budget.get("daily") or {}
     weekly = budget.get("weekly") or {}
-    today = time.strftime("%Y-%m-%d", time.gmtime())
-    week = time.strftime("%Y-W%W", time.gmtime())
+    # These MUST match the keys store.py writes. It uses datetime.isocalendar(), i.e. ISO weeks
+    # (%G-W%V). Plain %Y-W%W counts weeks from the first Monday instead, so it disagreed with the
+    # writer by exactly one week for the whole of December 2026 (reading W48 while W49 was stored),
+    # and `sol_week` therefore reported 0 forever while sol_total showed 13. Any key computed here
+    # must come from the same function that writes the ledger.
+    today = _budget_day_key()
+    week = _budget_week_key()
     overflow_events = sum(1 for ev in ledger if ev.get("cap_overflow"))
     # Paid allowances. These are configured quotas, not inferred: Command Code meters in MONEY and
     # Codex Plus meters in plan allowance, and neither resets monthly-only. Declared so the panel

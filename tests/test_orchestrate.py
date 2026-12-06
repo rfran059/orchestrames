@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -1572,6 +1573,59 @@ class TestDashboardAggregate(unittest.TestCase):
             self.assertIn((name, model), empty)
             self.assertEqual(empty[(name, model)]["dispatches"], 0)
             self.assertIs(empty[(name, model)]["has_traffic"], False)
+
+    def test_budget_period_keys_match_the_keys_store_writes(self) -> None:
+        """Reader and writer must agree on day and week keys, or the counters are silently zero.
+
+        store.py keys weeks with datetime.isocalendar() (ISO). _budget_view recomputed it by hand as
+        %Y-W%W, which counts from the first Monday and was a full week off for all of December 2026:
+        it looked up 2026-W48 while 2026-W49 was stored. `sol_week` reported 0 while sol_total
+        reported 13 — reading as "no usage this week" instead of as a bug.
+
+        Pinned to a fixed timestamp: comparing the two formats against *today's* date makes the test
+        fail on days when the formats happen to agree.
+        """
+        import datetime as dt_mod
+
+        agg = self._agg()
+        root = str(Path(__file__).resolve().parent.parent)
+        if root not in sys.path:
+            sys.path.insert(0, root)
+        from orchestrate.store import _day_key, _week_key
+
+        # 2026-12-06 is ISO week 49 but %W week 48 — the exact disagreement that hid the bug.
+        when = dt_mod.datetime(2026, 12, 6, 12, 0, tzinfo=dt_mod.timezone.utc).timestamp()
+        self.assertEqual(agg._budget_week_key(when), _week_key(dt_mod.datetime(
+            2026, 12, 6, 12, 0, tzinfo=dt_mod.timezone.utc)))
+        self.assertEqual(agg._budget_week_key(when), "2026-W49")
+        self.assertEqual(agg._budget_day_key(when), "2026-12-06")
+
+        # Non-vacuity on that fixed date: the buggy format really did differ.
+        self.assertEqual(dt_mod.datetime.fromtimestamp(when, dt_mod.timezone.utc)
+                         .strftime("%Y-W%W"), "2026-W48")
+
+    def test_budget_view_reads_the_weekly_sol_count_under_the_stored_key(self) -> None:
+        """The key is only worth fixing if the view actually finds the stored number.
+
+        Seeding the weekly record under the key store.py writes proves the lookup end to end, rather
+        than just proving two helper functions return the same string.
+        """
+        import datetime as dt_mod
+
+        agg = self._agg()
+        # Seed under a LITERAL ISO key, independent of the code under test: 2026-12-06 is 2026-W49
+        # by ISO but 2026-W48 by %W. Seeding with agg._budget_week_key() would make the test
+        # self-fulfilling — a broken key would agree with itself and pass.
+        budget = {
+            "daily": {"2026-12-06": 0},
+            "weekly": {"2026-W49": 13},
+            "total": 13, "tier_requests": {}, "tier_requests_month": {},
+        }
+        with mock.patch.object(agg, "_budget_day_key", return_value="2026-12-06"):
+            view = agg._budget_view(budget, {"tiers": [], "billing_reset_day": 4}, [])
+        self.assertEqual(view["sol_week"], 13,
+                         "the view must find the count stored under the ISO week key")
+        self.assertEqual(view["sol_total"], 13)
 
     def test_desktop_plugin_uses_only_allowed_imports(self) -> None:
         """A runtime desktop plugin may import ONLY '@hermes/plugin-sdk' and 'react'.
