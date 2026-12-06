@@ -2327,6 +2327,20 @@ class TestDashboardAggregate(unittest.TestCase):
         self.assertFalse(is_git_commit('git rebase --exec "npm test" HEAD~3', W),
                          "an unrelated --exec payload must not be flagged")
 
+        # Git accepts any UNAMBIGUOUS PREFIX of a long option, so `--mir` pushes exactly what
+        # `--mirror` does. A whole-token deny-list is beaten by typing fewer letters.
+        for cmd in ("git push --mir", "git push --al", "git push --forc", "git push --tag",
+                    "git push --set-up origin main"):
+            self.assertIsNotNone(push_authorization_problem(cmd, repo, sha),
+                                 f"abbreviated dangerous flag authorized: {cmd}")
+
+        # Benign abbreviations and plain flags must keep working, or the gate is just broken.
+        for cmd in ("git push origin main", "git push --quiet origin main",
+                    "git push --no-verify origin main", "git push --atomic origin main",
+                    "git push --verb origin main"):
+            self.assertIsNone(push_authorization_problem(cmd, repo, sha),
+                              f"safe push refused: {cmd}")
+
     def test_desktop_plugin_uses_only_allowed_imports(self) -> None:
         """A runtime desktop plugin may import ONLY '@hermes/plugin-sdk' and 'react'.
 

@@ -194,6 +194,44 @@ _UNSAFE_PUSH_FLAGS = (
 )
 
 
+#: Every long option `git push` understands that matters to authorization. Git accepts any
+#: UNAMBIGUOUS PREFIX of a long option, so `--mir`, `--al`, `--forc`, `--tag` and `--set-up` are all
+#: valid spellings of flags this module refuses — and every one of them slipped through a whole-token
+#: comparison. Prefix expansion is what makes the deny-list meaningful.
+_KNOWN_LONG_PUSH_FLAGS = (
+    "--all", "--mirror", "--force", "--force-with-lease", "--force-if-includes",
+    "--tags", "--delete", "--set-upstream", "--follow-tags", "--prune",
+    "--atomic", "--dry-run", "--no-verify", "--porcelain", "--verbose", "--quiet",
+    "--progress", "--no-progress", "--recurse-submodules", "--push-option", "--signed",
+    "--repo", "--thin", "--no-thin", "--ipv4", "--ipv6",
+)
+
+
+def canonical_push_flag(flag: str) -> str:
+    """Expand an abbreviated long option to its full spelling; leave anything else alone.
+
+    Git accepts any unambiguous prefix of a long option, so a deny-list compared against whole tokens
+    is defeated by typing fewer letters: `--mir`, `--al`, `--forc`, `--tag` all push exactly what
+    their full spellings would. An ambiguous prefix is returned unchanged (git rejects those itself),
+    and an unknown long option is returned as given so it cannot accidentally become a *safe* flag.
+    """
+    if not flag.startswith("--") or len(flag) <= 2:
+        return flag
+    name, sep, value = flag.partition("=")
+    if name in _KNOWN_LONG_PUSH_FLAGS:
+        return flag
+    matches = [f for f in _KNOWN_LONG_PUSH_FLAGS if f.startswith(name)]
+    if len(matches) == 1:
+        return matches[0] + sep + value
+    # An AMBIGUOUS prefix (`--forc` -> --force / --force-with-lease / --force-if-includes) is
+    # resolved toward refusal: if any candidate is unsafe, treat the token as that one. Git would
+    # reject the abbreviation anyway, but "cannot tell" must never read as "safe".
+    unsafe = [f for f in matches if f in _UNSAFE_PUSH_FLAGS]
+    if unsafe:
+        return unsafe[0] + sep + value
+    return flag
+
+
 def push_authorization_problem(command: str, repo_hint: str | None, approved_sha: str) -> str | None:
     """Why this push is not authorized, or None when it may proceed.
 
@@ -237,7 +275,8 @@ def push_authorization_problem(command: str, repo_hint: str | None, approved_sha
             # is not a push at all. The old code fell through and counted positionals from a
             # non-push command, refusing a legitimate later `git push` with a bogus reason.
             continue
-        for flag in rest:
+        for raw_flag in rest:
+            flag = canonical_push_flag(raw_flag)
             if flag.startswith("-"):
                 # `flag in _UNSAFE_PUSH_FLAGS` compares WHOLE tokens, so clustered short flags
                 # (`-fu`, `-uf`, `-fq`, `-dfu`) never matched `-f`/`-u`/`-d` and silently passed.
