@@ -1686,6 +1686,82 @@ class TestDashboardAggregate(unittest.TestCase):
         self.assertEqual(n4, 1, "an existing lifetime counter must not leak into a new change")
         self.assertEqual(counts, {"ccc": 1})
 
+    def test_every_tier_name_in_the_ledger_can_escalate(self) -> None:
+        """A tier that appears in history but cannot escalate is a silent dead end.
+
+        The ledger carries `local` (6 dispatches) and `deep` (1) from before the tier split. Without
+        a legacy alias they were neither rungs nor roles, so next_tier() returned None and a FAILING
+        task on those names was never retried anywhere — it just stopped. Anything escaper can see
+        as a starting point must be able to move.
+        """
+        root = str(Path(__file__).resolve().parent.parent)
+        if root not in sys.path:
+            sys.path.insert(0, root)
+        from orchestrate.settings import canonical_tier
+        from orchestrate.telemetry.config import TelemetryConfig
+        from orchestrate.telemetry.escalation import TaskEscalationTracker
+
+        cfg = TelemetryConfig()
+        tracker = TaskEscalationTracker(cfg, None)
+        top = cfg.escalation_ladder[-1]
+
+        for name in ("qwen4x4", "swiftx1", "local"):
+            self.assertNotEqual(canonical_tier(name), name,
+                                f"{name} is a pre-rename tier and must resolve")
+            self.assertIsNotNone(tracker.next_tier(name),
+                                 f"{name} must escalate, not dead-end")
+
+        # Reaching the TOP of the ladder legitimately returns None: there is nowhere above.
+        self.assertIsNone(tracker.next_tier(top))
+        self.assertEqual(tracker.next_tier("beam"), "deepseek")
+        # An unknown name refuses rather than guessing a rung.
+        self.assertIsNone(tracker.next_tier("bogus"))
+
+    def test_push_gate_cannot_be_bypassed_with_git_options_before_push(self) -> None:
+        """`git --git-dir=.git push --all` was AUTHORIZED, with no flag inspection at all.
+
+        The parser stripped only the DETACHED form (`--git-dir x`, two tokens). The ATTACHED form
+        (`--git-dir=.git`) stayed in `rest`, so `rest[0] == "push"` never matched, the segment was
+        skipped as "not a push", and every unsafe form rode through behind it. Multi-status hosts and
+        `git --no-pager` are the same shape.
+        """
+        root = str(Path(__file__).resolve().parent.parent)
+        if root not in sys.path:
+            sys.path.insert(0, root)
+        from orchestrate.rules import push_authorization_problem
+
+        # Must be a REAL repo: the gate resolves the branch to a SHA, so a fake path is refused for
+        # the right reason but proves nothing about the flag parsing under test.
+        repo = str(Path(__file__).resolve().parent.parent)
+        sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True,
+                             text=True).stdout.strip()
+        unsafe = [
+            "git --git-dir=.git push --all",
+            "git --git-dir .git push --all",
+            "git --work-tree=. push --all",
+            "git --git-dir=.git --work-tree=. push --all",
+            "git --no-pager push --all",
+            "git --exec-path=/usr/lib/git push --all",
+            "git -C . push --all",
+            "git -c user.name=x push --all",
+            "git push -fu origin main",
+            "git push origin +main",
+            "git push --force-with-lease",
+            "git push --mirror",
+            "git push origin main && git push --all",
+        ]
+        for cmd in unsafe:
+            self.assertIsNotNone(
+                push_authorization_problem(cmd, repo, sha),
+                f"UNSAFE push was authorized: {cmd}",
+            )
+
+        # And the legitimate forms must still pass, or the gate is merely broken rather than safe.
+        for cmd in ("git push origin main", "git --git-dir=.git push origin main",
+                    "git -C . push origin main"):
+            self.assertIsNone(push_authorization_problem(cmd, repo, sha),
+                              f"legitimate push was refused: {cmd}")
+
     def test_desktop_plugin_uses_only_allowed_imports(self) -> None:
         """A runtime desktop plugin may import ONLY '@hermes/plugin-sdk' and 'react'.
 

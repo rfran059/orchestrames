@@ -150,8 +150,25 @@ def push_authorization_problem(command: str, repo_hint: str | None, approved_sha
         if idx is None:
             return "could not find the git invocation in the push command"
         rest = tokens[idx + 1 :]
-        while rest and (rest[0] in ("-C", "-c", "--git-dir", "--work-tree")):
-            rest = rest[2:]
+        while rest:
+            # `--git-dir=X` / `--work-tree=X` are ONE token, not a flag plus a value. Stripping only
+            # the bare `-C x` / `--git-dir x` form left the attached form in `rest`, where it stopped
+            # `rest[0] == "push"` from matching, the segment was skipped as "not a push", and
+            # `git --git-dir=.git push --all` was AUTHORIZED with no flag check at all.
+            head = rest[0].split("=", 1)[0]
+            if head in ("--git-dir", "--work-tree"):
+                # Attached form (`--git-dir=.git`) is one token; detached (`--git-dir .git`) is two.
+                rest = rest[1:] if "=" in rest[0] else rest[2:]
+                continue
+            if rest[0] in ("-C", "-c"):
+                rest = rest[2:]
+                continue
+            # Any other pre-command option (`--no-pager`, `--exec-path=...`) sits BEFORE `push`, so
+            # skip it too; otherwise it is counted as a positional and the push goes uninspected.
+            if rest[0].startswith("-") and "push" not in rest[0]:
+                rest = rest[1:]
+                continue
+            break
         if rest and rest[0] == "push":
             rest = rest[1:]
         elif rest and "push" in segment:

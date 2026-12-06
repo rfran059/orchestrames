@@ -158,17 +158,24 @@ BANNED_MODEL_ALIASES: frozenset[str] = frozenset({
 LEGACY_TIER_ALIASES: dict[str, str] = {
     "qwen4x4": "qwen4",
     "swiftx1": "swift",
+    # Even older names. The live ledger still carries `local` (6 dispatches) and `deep` (1) from
+    # before these tiers were split; without an alias, canonical_tier returns them unchanged, they
+    # are not rungs and not roles, and next_tier() returns None — so a FAILING task on those names
+    # refuses to escalate and is never retried anywhere.
+    "local": "qwen4",
+    "deep": "deepseek",
 }
 
 
 def exclusive_conflicts(tiers: "list[str] | set[str] | tuple[str, ...]") -> list[tuple[str, str]]:
-    """Pairs in *tiers* that cannot be resident at the same time.
+    """Pairs in *tiers* that share one resident slot.
 
-    The rig holds ONE Basalt model pack at a time. Asking for the other one does not swap it — it
-    fails. Measured on this host: with swift loaded, a qwen4 request returned
-       HTTP 500 "the KV pool has no room for this prompt (no running slot to preempt)"
-    after 21 seconds. So a batch containing both cannot run: the second family blocks, retries, and
-    burns wall-clock to produce nothing.
+    The rig holds ONE Basalt model pack at a time. Asking for the other one DOES swap it in —
+    measured on this host: swift -> qwen4 -> swift all returned HTTP 200, at 24.8s / 19.9s / 24.5s.
+    (An earlier reading of HTTP 500 "the KV pool has no room" came from a differently configured
+    engine.) So a batch containing both is not impossible, it is expensive: every alternation pays a
+    full ~20-25s model reload, and they still serialize behind one slot. Worth splitting so the
+    cheap tier's work does not wait behind a reload it did not need.
 
     Returns the offending pairs so a caller can either drop one or run them sequentially.
     """
