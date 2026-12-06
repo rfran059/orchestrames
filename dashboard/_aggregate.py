@@ -1000,23 +1000,21 @@ def _route_rows(ledger: Iterable[Mapping[str, Any]],
 
     out = []
     for row in agg.values():
-        model_current = True
         if live_tiers is not None:
-            # Drop only tiers the config no longer DECLARES. A tier that exists but whose recorded
-            # model predates a model swap must still appear: that traffic really happened, and
-            # silently discarding it made every local route vanish the moment qwen4 was repointed
-            # from np4-512k to 256k — 19 dispatches disappeared from a table that then read as if
-            # no local work had ever run.
+            # Routes shows CURRENT routes only. A row whose model predates a swap is dropped: it
+            # describes a route that no longer exists, and listing it beside the live one invites
+            # reading retired traffic as present capability. The tier itself still appears — the
+            # zero-traffic fill below guarantees that — so a repointed tier is never invisible.
             if row["tier"] not in live_tiers:
                 continue
             current_model = _tier_model(settings, row["tier"])
-            model_current = current_model is None or current_model == row["model"]
+            if current_model is not None and current_model != row["model"]:
+                continue
         out.append({
             "tier": row["tier"],
             "model": row["model"],
             # False = this tier exists, but the model recorded here is not the one it serves now.
             # The row is shown and labelled rather than dropped.
-            "model_current": model_current,
             "dispatches": row["dispatches"],
             "reroutes": row["reroutes"],
             "vision_reroutes": row["vision_reroutes"],
@@ -1024,11 +1022,6 @@ def _route_rows(ledger: Iterable[Mapping[str, Any]],
             "escalations": row["escalations"],
             "last_used": _fmt_iso(row["last_ts"]),
             "top_label": row["labels"].most_common(1)[0][0] if row["labels"] else "",
-            # True when this row's model is not what the tier currently points at, so the table can
-            # say "superseded" instead of implying the tier still serves this model.
-            "model_current": (
-                None if settings is None else _tier_model(settings, row["tier"]) == row["model"]
-            ),
         })
     # Every CONFIGURED tier appears, even with zero dispatches. Routes is the inventory of where work
     # CAN go, so a tier that has not been used yet is missing information, not noise: a newly added
@@ -1052,8 +1045,7 @@ def _route_rows(ledger: Iterable[Mapping[str, Any]],
             out.append({
                 "tier": name,
                 "model": model,
-                "model_current": True,
-                "dispatches": 0,
+                    "dispatches": 0,
                 "reroutes": 0,
                 "vision_reroutes": 0,
                 "overflows": 0,
@@ -1068,8 +1060,9 @@ def _route_rows(ledger: Iterable[Mapping[str, Any]],
 
     # Live routes first, then by traffic. A zero-traffic row must never outrank a used one, but it
     # should still sort above another tier's historical rows so the current picture reads top-down.
+    # Used routes first, then the ones still waiting for work. Nothing historical survives the
+    # filter, so there is no third bucket.
     out.sort(key=lambda r: (
-        1 if r.get("model_current") is False else 0,
         1 if not r.get("has_traffic") else 0,
         -int(r.get("dispatches") or 0),
         r["tier"],
@@ -1107,7 +1100,6 @@ def _sol_route_row(ledger: Iterable[Mapping[str, Any]]) -> dict[str, Any] | None
         "escalations": 0,
         "last_used": _fmt_iso(last) if last else None,
         "top_label": "judge — " + ", ".join(f"{k}:{v}" for k, v in verdicts.most_common(3)),
-        "model_current": True,
         # Marks the row as gate-call volume, not delegated child work, so the two are not summed
         # as if they were the same thing.
         "counted_from": "gate_calls",
@@ -2020,7 +2012,6 @@ def overview(basalt_online: bool | None = None,
             "dispatches": 0, "reroutes": 0, "vision_reroutes": 0, "overflows": 0,
             "escalations": 0, "last_used": None, "top_label": "",
             "single_shot": True, "counted_from": "gate_calls", "has_traffic": False,
-            "model_current": True,
         }
     if sol_row is not None:
         # `has_traffic` is derived here rather than inside _route_rows, because the judge row is

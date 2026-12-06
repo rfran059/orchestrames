@@ -895,12 +895,7 @@ function RoutesView({ data }) {
     // Current routes first, then history — otherwise a retired model with a big old count outranks
     // the model the tier actually serves, which reads as the live route.
     const copy = [...routes]
-    copy.sort((a, b) => {
-      const ac = a.model_current === false ? 1 : 0
-      const bc = b.model_current === false ? 1 : 0
-      if (ac !== bc) return ac - bc
-      return Number(b[sort] || 0) - Number(a[sort] || 0)
-    })
+    copy.sort((a, b) => Number(b[sort] || 0) - Number(a[sort] || 0))
     return copy
   }, [routes, sort])
 
@@ -941,18 +936,11 @@ function RoutesView({ data }) {
                   children: [
                     jsx('td', { style: S.td, children: jsxs('span', { style: { display: 'inline-flex', gap: '5px' },
                       children: [
-                        jsx('span', { style: S.pill(r.model_current === false ? C.warn : C.muted),
-                          children: r.tier }),
+                        jsx('span', { style: S.pill(C.muted), children: r.tier }),
                       ],
                     }) }),
                     jsxs('td', { style: { ...S.td, maxWidth: '300px' }, children: [
                       jsx('div', { style: S.mono, children: r.model }),
-                      // A tier whose recorded model predates a swap is shown, not hidden: the work
-                      // happened. Labelling it stops the row reading as a live route.
-                      r.model_current === false && jsx('div', {
-                        style: { fontSize: '10px', color: C.warn },
-                        children: 'historical — this tier now serves a different model',
-                      }),
                       r.top_label && jsx('div', {
                         style: { fontSize: '10px', color: C.muted }, children: r.top_label,
                       }),

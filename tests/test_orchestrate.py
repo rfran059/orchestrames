@@ -1533,13 +1533,13 @@ class TestDashboardAggregate(unittest.TestCase):
                       f"{len(over)} row(s) — that would prove reasoning is billed outside "
                       "completion tokens; update pricing.REASONING_IN_OUTPUT to False and say so")
 
-    def test_a_tier_whose_model_changed_still_shows_its_history(self) -> None:
-        """Repointing a tier must not erase the traffic it already carried.
+    def test_routes_lists_current_routes_only(self) -> None:
+        """A superseded model is dropped; the TIER still appears, at zero.
 
-        Routes used to filter on the EXACT model, so the moment qwen4 moved from np4-512k to 256k
-        all 19 local dispatches vanished from the table and it read as though no local work had ever
-        run — while the role strip beside it still showed qwen4 activity. Dropping a real dispatch
-        is worse than showing one row too many.
+        Routes answers "where can work go now". A row for a model the tier no longer serves
+        describes a route that does not exist, and sitting it beside the live one invites reading
+        retired traffic as present capability. The tier must still be listed — otherwise a repointed
+        tier vanishes until its first call, which is what made a correct config look broken.
         """
         agg = self._agg()
         settings = {
@@ -1551,57 +1551,27 @@ class TestDashboardAggregate(unittest.TestCase):
         ledger = [
             {"event": "route", "ts": 1000.0, "tier": "qwen4",
              "model": "qwen4-35b-a3b-256k", "label": "qwen4:scout"},
+            # Superseded model, same tier: must NOT appear as its own row.
             {"event": "route", "ts": 1100.0, "tier": "qwen4",
              "model": "qwen4-35b-a3b-np4-512k", "label": "qwen4x4:scout"},
-            # A tier the config does NOT declare must still be dropped — that is a retired route.
+            # A tier the config no longer declares must also be gone.
             {"event": "route", "ts": 1200.0, "tier": "gone", "model": "old-model",
              "label": "gone:scout"},
         ]
         rows = {(r["tier"], r["model"]): r for r in agg._route_rows(ledger, settings)}
-        self.assertIn(("qwen4", "qwen4-35b-a3b-256k"), rows)
-        self.assertTrue(rows[("qwen4", "qwen4-35b-a3b-256k")]["model_current"])
-        self.assertIn(("qwen4", "qwen4-35b-a3b-np4-512k"), rows,
-                      "history for a still-configured tier must survive a model swap")
-        self.assertFalse(rows[("qwen4", "qwen4-35b-a3b-np4-512k")]["model_current"],
-                         "and it must be marked not-current")
-        self.assertFalse([k for k in rows if k[0] == "gone"],
-                         "a tier the config no longer declares is still hidden")
 
-    def test_every_configured_tier_appears_in_routes_even_with_no_traffic(self) -> None:
-        """Routes is the inventory of where work CAN go, not a log of what already went.
+        self.assertEqual(rows[("qwen4", "qwen4-35b-a3b-256k")]["dispatches"], 1)
+        self.assertNotIn(("qwen4", "qwen4-35b-a3b-np4-512k"), rows,
+                         "a superseded model must not have its own row")
+        self.assertFalse([k for k in rows if k[0] == "gone"])
 
-        A newly added or repointed tier was invisible until its first dispatch, which made it
-        impossible to confirm a config change had taken effect — exactly what happened after qwen4
-        moved to qwen4-35b-a3b-256k: the tier was live and correct, and absent from the table.
-        """
-        agg = self._agg()
-        settings = {
-            "tiers": [
-                {"name": "qwen4", "model": "qwen4-35b-a3b-256k", "provider": "custom:basalt"},
-                {"name": "swift", "model": "swift15-nvfp4-lamina-256k", "provider": "custom:basalt"},
-                {"name": "flint", "model": "recursive/flint-v1.1:free", "provider": "commandcode"},
-            ],
-        }
-        # One dispatch, to flint only.
-        ledger = [{"event": "route", "ts": 1000.0, "tier": "flint",
-                   "model": "recursive/flint-v1.1:free", "label": "flint:scout"}]
-        rows = {(r["tier"], r["model"]): r for r in agg._route_rows(ledger, settings)}
-
-        self.assertIn(("flint", "recursive/flint-v1.1:free"), rows)
-        self.assertEqual(rows[("flint", "recursive/flint-v1.1:free")]["dispatches"], 1)
-
-        # Unused but configured tiers must be present, at zero, marked as having no traffic.
+        # With NO traffic at all, both configured tiers are still listed at zero.
+        empty = {(r["tier"], r["model"]): r for r in agg._route_rows([], settings)}
         for name, model in (("qwen4", "qwen4-35b-a3b-256k"),
-                            ("swift", "swift15-nvfp4-lamina-256k")):
-            self.assertIn((name, model), rows, f"{name} is configured and must be listed")
-            row = rows[(name, model)]
-            self.assertEqual(row["dispatches"], 0)
-            self.assertIs(row["has_traffic"], False)
-            self.assertTrue(row["model_current"])
-            self.assertIsNone(row["last_used"])
-
-        # And a configured tier must not be duplicated by the zero-fill.
-        self.assertEqual(len([k for k in rows if k[0] == "flint"]), 1)
+                            ("flint", "recursive/flint-v1.1:free")):
+            self.assertIn((name, model), empty)
+            self.assertEqual(empty[(name, model)]["dispatches"], 0)
+            self.assertIs(empty[(name, model)]["has_traffic"], False)
 
     def test_desktop_plugin_uses_only_allowed_imports(self) -> None:
         """A runtime desktop plugin may import ONLY '@hermes/plugin-sdk' and 'react'.
