@@ -564,6 +564,46 @@ class OrchestrateStore:
                 fh.write(line)
         return entry
 
+    def read_telemetry(self, limit: int = 200000) -> list[dict[str, Any]]:
+        """The last *limit* telemetry rows, skipping any unparsable line.
+
+        The monthly free-tier cap is defined in API REQUESTS, and telemetry is the only record of
+        one row per actual call. Read from disk rather than the live buffer so the CLI and the
+        dashboard agree on the same file.
+        """
+        return self._tail_jsonl(self.data_dir / "telemetry.jsonl", limit)
+
+    @staticmethod
+    def _tail_jsonl(path: Path, limit: int) -> list[dict[str, Any]]:
+        """Last N JSON objects, ignoring malformed lines. A half-written row must not lose the file."""
+        if not path.exists():
+            return []
+        try:
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            return []
+        out: list[dict[str, Any]] = []
+        for line in lines[-limit:]:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                row = json.loads(line)
+            except (ValueError, TypeError):
+                continue
+            if isinstance(row, dict):
+                out.append(row)
+        return out
+
+    def read_telemetry(self, limit: int = 200000) -> list[dict[str, Any]]:
+        """The last *limit* telemetry rows, skipping any unparsable line.
+
+        The monthly free-tier cap is defined in API REQUESTS, and telemetry is the only record of
+        one row per actual call. Read from disk rather than the live buffer so the CLI and the
+        dashboard agree on the same file.
+        """
+        return self._tail_jsonl(self.data_dir / "telemetry.jsonl", limit)
+
     def read_ledger(self, limit: int = 20) -> list[dict[str, Any]]:
         with self._lock:
             if not self._ledger_path.exists():

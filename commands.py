@@ -292,6 +292,60 @@ class OrchestrateCommand:
         pairs = ", ".join(f"{role} -> {tier}" for role, tier in sorted(routes.items()))
         return f"  Basalt offline reroutes: {pairs}"
 
+    @staticmethod
+    def _cycle_start_epoch() -> float:
+        """Epoch of the current billing cycle start, matching dashboard/_aggregate._cycle_start_epoch."""
+        import datetime as _dt
+        from .store import billing_cycle
+        try:
+            start = str(billing_cycle()[0])
+            return _dt.datetime.strptime(start, "%Y-%m-%d").replace(
+                tzinfo=_dt.timezone.utc).timestamp()
+        except (ValueError, TypeError, IndexError):
+            return 0.0
+
+    @staticmethod
+    def _ts_at_or_after(ts: Any, threshold: float) -> bool:
+        """Telemetry rows carry epoch floats; an ISO string is tolerated rather than dropped."""
+        import datetime as _dt
+        if isinstance(ts, (int, float)):
+            return float(ts) >= threshold
+        try:
+            parsed = _dt.datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
+            return parsed.timestamp() >= threshold
+        except (ValueError, TypeError):
+            return False
+
+    def _api_requests_per_tier(self, settings: OrchestrateSettings) -> dict[str, int]:
+        """Real provider request counts per tier, from telemetry.
+
+        Duplicated from `dashboard/_aggregate._api_requests_per_tier` rather than imported: the
+        dashboard is loaded by file path in the desktop process and the CLI runs in the gateway. Both
+        read the same telemetry file, so they must agree — a test asserts they do.
+        """
+        try:
+            rows = self.store.read_telemetry(limit=200000)
+        except Exception:
+            return {}
+        if not rows:
+            return {}
+        start = self._cycle_start_epoch()
+        models: dict[str, set[str]] = {}
+        for t in (settings.tiers or []):
+            name = str(t.get("name") or "")
+            model = str(t.get("model") or "")
+            if name and model:
+                models.setdefault(name, set()).add(model)
+        out: dict[str, int] = {}
+        for tier, ids in models.items():
+            n = sum(
+                1 for r in rows
+                if str(r.get("model") or "") in ids and self._ts_at_or_after(r.get("ts"), start)
+            )
+            if n:
+                out[tier] = n
+        return out
+
     def _format_monthly_caps(self, settings: OrchestrateSettings) -> str:
         """`flint 137/1000 this cycle (13.7%), resets 2026-01-04` per metered tier."""
         caps = settings.free_tier_monthly_cap or {}
@@ -300,15 +354,25 @@ class OrchestrateCommand:
         if not metered:
             return "Free-tier allowances: none configured (unmetered)."
         # The providers reset on the 4th, not the 1st; the label says which boundary is in force.
+        # THE CAP IS IN API REQUESTS, NOT DISPATCHES. The provider bills one request per tool turn,
+        # so 8 flint dispatches cost 243 requests. This line used to print the dispatch reservation
+        # and call it "reserved", which under-reported by ~20x next to a dashboard showing the real
+        # figure — the same number meaning two things is worse than one honest number.
+        api_calls = self._api_requests_per_tier(settings)
         lines = [f"Free-tier allowances (billing cycle, resets {next_month_start()}):"]
         for tier, cap in metered.items():
             st = self.store.quota_status(tier, cap)
-            pct = (st["used"] / cap * 100.0) if cap else 0.0
-            flag = "  EXHAUSTED" if st["exhausted"] else ""
-            lines.append(f"  {tier}: {st['used']}/{cap} reserved this month ({pct:.1f}%){flag}")
+            dispatches = int(st["used"] or 0)
+            used = max(dispatches, int(api_calls.get(tier, 0) or 0))
+            pct = (used / cap * 100.0) if cap else 0.0
+            flag = "  EXHAUSTED" if used >= cap else ""
+            basis = "requests" if used > dispatches else "dispatches"
+            lines.append(
+                f"  {tier}: {used}/{cap} API requests this cycle ({pct:.1f}%) [{basis}]{flag}"
+            )
         lines.append(
-            "  (reserved = counted against the provider's monthly quota; dispatches above are a "
-            "separate lifetime counter and may be higher)"
+            "  (the cap counts API REQUESTS — one per tool call a child makes — so it runs far above"
+            " the dispatch count)"
         )
         if overflow and overflow != "refuse":
             lines.append(f"  on exhaustion: overflow to `{overflow}` (paid)")

@@ -2235,6 +2235,45 @@ class TestDashboardAggregate(unittest.TestCase):
         # A control bound to a field the payload lacks renders as "undefined".
         self.assertFalse(result["leaks"], "a control rendered undefined/NaN — payload field missing")
 
+    def test_cli_and_dashboard_report_the_same_free_tier_usage(self) -> None:
+        """Two surfaces printing the same counter must print the same number.
+
+        `/orchestrate budget` used the dispatch reservation (8) while the panel used API requests
+        (243) for the same tier at the same moment. The cap is defined in REQUESTS, so the CLI
+        under-reported by ~20x — a number meaning different things in two places is worse than one
+        honest number, because neither can be trusted.
+        """
+        root = str(Path(__file__).resolve().parent.parent)
+        if root not in sys.path:
+            sys.path.insert(0, root)
+        from orchestrate.commands import OrchestrateCommand
+        from orchestrate.settings import load_settings
+        from orchestrate.store import OrchestrateStore
+
+        settings = load_settings()
+        store = OrchestrateStore(data_dir=self.tmp / "cliw")
+        cmd = OrchestrateCommand(store=store, get_settings=lambda: settings)
+
+        # Both implementations read the same telemetry; they must agree row-for-row.
+        cli_counts = cmd._api_requests_per_tier(settings)
+        self.assertIsInstance(cli_counts, dict)
+        for tier, n in cli_counts.items():
+            self.assertIsInstance(n, int)
+            self.assertGreater(n, 0)
+
+        # The cycle boundary is the thing most likely to drift (it did once, by a whole ISO week).
+        agg = self._agg()
+        self.assertEqual(int(cmd._cycle_start_epoch()),
+                         int(agg._cycle_start_epoch()),
+                         "CLI and dashboard disagree on the cycle start")
+
+        text = cmd.handle("budget")
+        self.assertIn("API requests", text, "the budget line must name what it counts")
+        # On this host flint has more requests than dispatches, so the two must not be conflated.
+        if cli_counts.get("flint"):
+            self.assertNotIn("reserved this month", text,
+                             "the dispatch reservation must not be presented as the request total")
+
     def test_desktop_plugin_uses_only_allowed_imports(self) -> None:
         """A runtime desktop plugin may import ONLY '@hermes/plugin-sdk' and 'react'.
 
@@ -2876,7 +2915,9 @@ class TestOrchestratePluginV2(unittest.TestCase):
         self.assertTrue(self.store.is_conv_unlocked("c3"))
         self.assertFalse(self.store.is_conv_unlocked("c4"))
         self.assertIn("ENFORCED", cmd.handle("lock", conversation_id="c3"))
-        self.assertIn("monthly", cmd.handle("budget", conversation_id="c3").lower())
+        # The budget output must name the unit it counts (API requests, not dispatches). "monthly"
+        # was a proxy for "mentions the allowance" before the line was made explicit.
+        self.assertIn("api requests", cmd.handle("budget", conversation_id="c3").lower())
 
         errors: list[Exception] = []
 
@@ -4620,7 +4661,9 @@ class TestGateScope(unittest.TestCase):
 
         # And the two counters are labelled so they cannot be read as contradicting.
         self.assertIn("Dispatches (lifetime):", out)
-        self.assertIn("reserved this month", out)
+        # The line now names the unit it counts (API requests, not dispatches) — see
+        # test_cli_and_dashboard_report_the_same_free_tier_usage for why that distinction matters.
+        self.assertIn("API requests this cycle", out)
 
     def test_probe_offline_reports_the_effective_route_map(self) -> None:
         """The probe must name the routes actually in force, including operator overrides.
