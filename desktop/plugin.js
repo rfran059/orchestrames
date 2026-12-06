@@ -84,6 +84,16 @@ function OrchestrateStatusChip({ ctx }) {
     }
   }, [ctx, fetchSnapshot, windowMode])
 
+  // The hover-close timer also has to be cleared on unmount. The polling interval above is, but
+  // this one was not, so a pointer leaving as the chip unmounted fired setState on a dead
+  // component.
+  useEffect(() => () => {
+    if (closeTimerRef.current) {
+      clearTimeout(closeTimerRef.current)
+      closeTimerRef.current = null
+    }
+  }, [])
+
   const handleEnter = () => {
     if (closeTimerRef.current) {
       clearTimeout(closeTimerRef.current)
@@ -1221,7 +1231,7 @@ function BudgetView({ data }) {
       // Codex Plus: read live from Hermes's own usage API, which is the same source /usage prints.
       jsx(PaidAllowancesCard, { cc: b.command_code, codex: b.codex, caps: b.paid_allowances }),
 
-      jsx(DispatchesCard, { d: data?.dispatches }),      jsx(DispatchesCard, { d: data?.dispatches }),
+      jsx(DispatchesCard, { d: data?.dispatches }),
     ],
   })
 }
@@ -1511,6 +1521,8 @@ function HealthView({ data, onRemedy, onJump }) {
 function ConfigView({ data, onSave }) {
   const c = data?.config || {}
   const tiers = c.tiers || []
+  // Guardrail / routing map. Everything the Controls card edits lives here.
+  const tel = c.telemetry || {}
   const offline = c.offline_role_tiers || {}
   const caps = c.free_tier_monthly_cap || {}
   const cap = data?.capacity
@@ -1964,6 +1976,287 @@ function ConfigView({ data, onSave }) {
               ],
             }),
 
+            // --- routing & guardrails ---------------------------------------------------
+            // Every one of these was settable through the API but had NO control, so the only way
+            // to change how the router behaves was to hand-edit config.yaml.
+            jsxs('div', {
+              style: { display: 'flex', flexDirection: 'column', gap: '10px',
+                paddingTop: '8px', borderTop: `1px solid ${C.border}` },
+              children: [
+                jsx('div', { style: S.statLabel, children: 'Routing' }),
+
+                // primary label — what the Sol/primary tier is CALLED in this UI
+                jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: '8px' } }, [
+                  jsx('span', { style: { ...S.mono, width: '150px', flexShrink: 0 }, children: 'primary label' }),
+                  jsx('input', {
+                    type: 'text',
+                    value: draft.primary_label ?? (tel.primary_label ?? ''),
+                    onChange: (e) => setDraft((d) => ({ ...d, primary_label: e.target.value })),
+                    style: fieldStyle,
+                  }),
+                  jsx('button', {
+                    disabled: saving === 'telemetry.primary_label' || draft.primary_label == null,
+                    onClick: () => save('telemetry.primary_label', draft.primary_label, 'primary label'),
+                    style: { ...S.tab(false), border: `1px solid ${C.border}`,
+                      opacity: draft.primary_label == null ? 0.45 : 1 },
+                    children: saving === 'telemetry.primary_label' ? '…' : 'save',
+                  }),
+                ]),
+
+                // Basalt probe: the URL every dispatch gates on, and how long it may block for.
+                jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: '8px' } }, [
+                  jsx('span', { style: { ...S.mono, width: '150px', flexShrink: 0 }, children: 'basalt health url' }),
+                  jsx('input', {
+                    type: 'text',
+                    value: draft.health_url ?? (c.basalt_health_url ?? ''),
+                    onChange: (e) => setDraft((d) => ({ ...d, health_url: e.target.value })),
+                    style: { ...fieldStyle, flex: 1 },
+                  }),
+                  jsx('button', {
+                    disabled: saving === 'basalt_health_url' || draft.health_url == null,
+                    onClick: () => save('basalt_health_url', draft.health_url, 'health url'),
+                    style: { ...S.tab(false), border: `1px solid ${C.border}`,
+                      opacity: draft.health_url == null ? 0.45 : 1 },
+                    children: saving === 'basalt_health_url' ? '…' : 'save',
+                  }),
+                ]),
+
+                jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: '8px' } }, [
+                  jsx('span', { style: { ...S.mono, width: '150px', flexShrink: 0 }, children: 'probe timeout (s)' }),
+                  jsx('input', {
+                    type: 'number', min: 0.05, max: 10, step: 0.05,
+                    value: draft.probe_timeout ?? (c.basalt_probe_timeout_s ?? ''),
+                    onChange: (e) => setDraft((d) => ({ ...d, probe_timeout: e.target.value })),
+                    style: fieldStyle,
+                  }),
+                  jsx('button', {
+                    disabled: saving === 'basalt_probe_timeout_s' || draft.probe_timeout == null,
+                    onClick: () => save('basalt_probe_timeout_s', Number(draft.probe_timeout), 'probe timeout'),
+                    style: { ...S.tab(false), border: `1px solid ${C.border}`,
+                      opacity: draft.probe_timeout == null ? 0.45 : 1 },
+                    children: saving === 'basalt_probe_timeout_s' ? '…' : 'save',
+                  }),
+                  jsx('span', { style: { fontSize: '10px', color: C.muted },
+                    children: 'every dispatch blocks up to this long' }),
+                ]),
+
+                // The Basalt-OFFLINE fallback. Refused if it names a Basalt tier — that would route
+                // onto the thing that just failed.
+                jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: '8px' } }, [
+                  jsx('span', { style: { ...S.mono, width: '150px', flexShrink: 0 }, children: 'local offline →' }),
+                  jsx('select', {
+                    value: draft.local_offline ?? (c.local_offline_tier || ''),
+                    onChange: (e) => setDraft((d) => ({ ...d, local_offline: e.target.value })),
+                    style: selectStyle,
+                    children: tiers.filter((t) => !/basalt/i.test(String(t.provider || ''))).map((t) =>
+                      jsx('option', { value: t.name, style: optionStyle, children: t.name }, t.name)),
+                  }),
+                  jsx('button', {
+                    disabled: saving === 'local_offline_tier' || draft.local_offline == null,
+                    onClick: () => save('local_offline_tier', draft.local_offline, 'local offline tier'),
+                    style: { ...S.tab(false), border: `1px solid ${C.border}`,
+                      opacity: draft.local_offline == null ? 0.45 : 1 },
+                    children: saving === 'local_offline_tier' ? '…' : 'save',
+                  }),
+                  jsx('span', { style: { fontSize: '10px', color: C.muted },
+                    children: 'Basalt tiers are hidden on purpose' }),
+                ]),
+
+                jsx('div', { style: { ...S.statLabel, marginTop: '4px' }, children: 'Guardrails' }),
+
+                // Probe TTL: how long a healthy/unhealthy verdict is reused before re-probing.
+                jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: '8px' } }, [
+                  jsx('span', { style: { ...S.mono, width: '150px', flexShrink: 0 }, children: 'probe ttl (s)' }),
+                  jsx('input', {
+                    type: 'number', min: 0, max: 3600, step: 1,
+                    value: draft.probe_ttl ?? (c.basalt_probe_ttl_s ?? ''),
+                    onChange: (e) => setDraft((d) => ({ ...d, probe_ttl: e.target.value })),
+                    style: fieldStyle,
+                  }),
+                  jsx('button', {
+                    disabled: saving === 'basalt_probe_ttl_s' || draft.probe_ttl == null,
+                    onClick: () => save('basalt_probe_ttl_s', Number(draft.probe_ttl), 'probe ttl'),
+                    style: { ...S.tab(false), border: `1px solid ${C.border}`,
+                      opacity: draft.probe_ttl == null ? 0.45 : 1 },
+                    children: saving === 'basalt_probe_ttl_s' ? '…' : 'save',
+                  }),
+                  jsx('span', { style: { fontSize: '10px', color: C.muted },
+                    children: '0 = re-probe every call' }),
+                ]),
+
+                jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: '8px' } }, [
+                  jsx('span', { style: { ...S.mono, width: '150px', flexShrink: 0 }, children: 'ctx len in route' }),
+                  jsx('input', {
+                    type: 'checkbox',
+                    checked: draft.ctx_route ?? !!c.pass_context_length_in_route,
+                    onChange: (e) => setDraft((d) => ({ ...d, ctx_route: e.target.checked })),
+                  }),
+                  jsx('button', {
+                    disabled: saving === 'pass_context_length_in_route' || draft.ctx_route == null,
+                    onClick: () => save('pass_context_length_in_route', Boolean(draft.ctx_route), 'ctx in route'),
+                    style: { ...S.tab(false), border: `1px solid ${C.border}`,
+                      opacity: draft.ctx_route == null ? 0.45 : 1 },
+                    children: saving === 'pass_context_length_in_route' ? '…' : 'save',
+                  }),
+                  jsx('span', { style: { fontSize: '10px', color: C.muted },
+                    children: 'sends context_length with each route' }),
+                ]),
+
+                jsx('div', { style: { ...S.statLabel, marginTop: '4px' }, children: 'Telemetry' }),
+
+                // One row per numeric telemetry knob: the shape is identical, so listing them by
+                // hand is how a key gets advertised without a control.
+                ...[
+                  ['telemetry.cache_ttl_seconds', 'cache ttl (s)', tel.cache_ttl_seconds, 0, 86400, 1],
+                  ['telemetry.rolling_window_seconds', 'rolling window (s)', tel.rolling_window_seconds, 60, 2592000, 60],
+                  ['telemetry.loop_repeat_threshold', 'loop repeat', tel.loop_repeat_threshold, 1, 100, 1],
+                  ['telemetry.loop_oscillation_window', 'loop osc window', tel.loop_oscillation_window, 1, 100, 1],
+                  ['telemetry.warn_cache_hit_rate', 'warn cache hit', tel.warn_cache_hit_rate, 0, 1, 0.01],
+                  ['sol_budget.per_day', 'sol budget / day', c.sol_budget_per_day, 0, 10000, 1],
+                  ['sol_budget.per_week', 'sol budget / week', c.sol_budget_per_week, 0, 100000, 1],
+                ].map(([key, label, current, min, max, step]) =>
+                  jsxs('div', {
+                    style: { display: 'flex', alignItems: 'center', gap: '8px' },
+                    key,
+                  }, [
+                    jsx('span', { style: { ...S.mono, width: '150px', flexShrink: 0 }, children: label }),
+                    jsx('input', {
+                      type: 'number', min, max, step,
+                      value: draft[key] ?? (current ?? ''),
+                      onChange: (e) => setDraft((d) => ({ ...d, [key]: e.target.value })),
+                      style: fieldStyle,
+                    }),
+                    jsx('button', {
+                      disabled: saving === key || draft[key] == null,
+                      onClick: () => save(key, Number(draft[key]), label),
+                      style: { ...S.tab(false), border: `1px solid ${C.border}`,
+                        opacity: draft[key] == null ? 0.45 : 1 },
+                      children: saving === key ? '…' : 'save',
+                    }),
+                  ])),
+
+                // Comma-separated pattern lists. Metred-vs-free is decided by these regexes, so a
+                // typo silently moves a model between billing classes.
+                ...[
+                  ['telemetry.paid_model_patterns', 'paid model patterns', tel.paid_model_patterns],
+                  ['telemetry.primary_model_patterns', 'primary patterns', tel.primary_model_patterns],
+                ].map(([key, label, current]) =>
+                  jsxs('div', {
+                    style: { display: 'flex', alignItems: 'center', gap: '8px' },
+                    key,
+                  }, [
+                    jsx('span', { style: { ...S.mono, width: '150px', flexShrink: 0 }, children: label }),
+                    jsx('input', {
+                      type: 'text',
+                      value: draft[key] ?? (Array.isArray(current) ? current.join(', ') : ''),
+                      onChange: (e) => setDraft((d) => ({ ...d, [key]: e.target.value })),
+                      style: { ...fieldStyle, flex: 1 },
+                    }),
+                    jsx('button', {
+                      disabled: saving === key || draft[key] == null,
+                      onClick: () => save(key, String(draft[key] || '').split(',').map((x) => x.trim()).filter(Boolean), label),
+                      style: { ...S.tab(false), border: `1px solid ${C.border}`,
+                        opacity: draft[key] == null ? 0.45 : 1 },
+                      children: saving === key ? '…' : 'save',
+                    }),
+                  ])),
+
+                // Tool allowlists, one tool per line. These decide what a child may call at all.
+                ...[
+                  ['edit_tools', 'edit tools', c.edit_tools],
+                  ['shell_tools', 'shell tools', c.shell_tools],
+                ].map(([key, label, current]) =>
+                  jsxs('div', {
+                    style: { display: 'flex', alignItems: 'flex-start', gap: '8px' },
+                    key,
+                  }, [
+                    jsx('span', { style: { ...S.mono, width: '150px', flexShrink: 0 }, children: label }),
+                    jsx('textarea', {
+                      rows: 3,
+                      value: draft[key] ?? (Array.isArray(current) ? current.join('\n') : ''),
+                      onChange: (e) => setDraft((d) => ({ ...d, [key]: e.target.value })),
+                      style: { ...fieldStyle, flex: 1, fontFamily: 'monospace', resize: 'vertical' },
+                    }),
+                    jsx('button', {
+                      disabled: saving === key || draft[key] == null,
+                      onClick: () => save(key, String(draft[key] || '').split(/[\s,]+/).map((x) => x.trim()).filter(Boolean), label),
+                      style: { ...S.tab(false), border: `1px solid ${C.border}`,
+                        opacity: draft[key] == null ? 0.45 : 1 },
+                      children: saving === key ? '…' : 'save',
+                    }),
+                  ])),
+
+                // Compaction ratios. soft must stay under hard or the pair means nothing.
+                jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: '8px' } }, [
+                  jsx('span', { style: { ...S.mono, width: '150px', flexShrink: 0 }, children: 'soft / hard compact' }),
+                  jsx('input', {
+                    type: 'number', min: 0, max: 1, step: 0.01,
+                    value: draft.soft ?? (tel.soft_compact_ratio ?? ''),
+                    onChange: (e) => setDraft((d) => ({ ...d, soft: e.target.value })),
+                    style: { ...fieldStyle, width: '80px' },
+                  }),
+                  jsx('input', {
+                    type: 'number', min: 0, max: 1, step: 0.01,
+                    value: draft.hard ?? (tel.hard_compact_ratio ?? ''),
+                    onChange: (e) => setDraft((d) => ({ ...d, hard: e.target.value })),
+                    style: { ...fieldStyle, width: '80px' },
+                  }),
+                  jsx('button', {
+                    disabled: saving === 'telemetry.soft_compact_ratio' || draft.soft == null,
+                    onClick: () => save('telemetry.soft_compact_ratio', Number(draft.soft), 'soft compact'),
+                    style: { ...S.tab(false), border: `1px solid ${C.border}`,
+                      opacity: draft.soft == null ? 0.45 : 1 },
+                    children: saving === 'telemetry.soft_compact_ratio' ? '…' : 'save soft',
+                  }),
+                  jsx('button', {
+                    disabled: saving === 'telemetry.hard_compact_ratio' || draft.hard == null,
+                    onClick: () => save('telemetry.hard_compact_ratio', Number(draft.hard), 'hard compact'),
+                    style: { ...S.tab(false), border: `1px solid ${C.border}`,
+                      opacity: draft.hard == null ? 0.45 : 1 },
+                    children: saving === 'telemetry.hard_compact_ratio' ? '…' : 'save hard',
+                  }),
+                ]),
+
+                // Loop guard + escalation, the two switches that decide whether a stuck run retries
+                // forever or hands off.
+                jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } }, [
+                  jsx('span', { style: { ...S.mono, width: '150px', flexShrink: 0 }, children: 'loop guard' }),
+                  jsx('input', {
+                    type: 'checkbox',
+                    checked: draft.loop_guard ?? !!tel.loop_guard_enabled,
+                    onChange: (e) => setDraft((d) => ({ ...d, loop_guard: e.target.checked })),
+                  }),
+                  jsx('button', {
+                    disabled: saving === 'telemetry.loop_guard_enabled' || draft.loop_guard == null,
+                    onClick: () => save('telemetry.loop_guard_enabled', Boolean(draft.loop_guard), 'loop guard'),
+                    style: { ...S.tab(false), border: `1px solid ${C.border}`,
+                      opacity: draft.loop_guard == null ? 0.45 : 1 },
+                    children: saving === 'telemetry.loop_guard_enabled' ? '…' : 'save',
+                  }),
+                  jsx('span', { style: { fontSize: '10px', color: C.muted },
+                    children: 'blocks the next identical failing call' }),
+                ]),
+
+                jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } }, [
+                  jsx('span', { style: { ...S.mono, width: '150px', flexShrink: 0 }, children: 'task escalation' }),
+                  jsx('input', {
+                    type: 'checkbox',
+                    checked: draft.task_esc ?? !!tel.task_escalation_enabled,
+                    onChange: (e) => setDraft((d) => ({ ...d, task_esc: e.target.checked })),
+                  }),
+                  jsx('button', {
+                    disabled: saving === 'telemetry.task_escalation_enabled' || draft.task_esc == null,
+                    onClick: () => save('telemetry.task_escalation_enabled', Boolean(draft.task_esc), 'task escalation'),
+                    style: { ...S.tab(false), border: `1px solid ${C.border}`,
+                      opacity: draft.task_esc == null ? 0.45 : 1 },
+                    children: saving === 'telemetry.task_escalation_enabled' ? '…' : 'save',
+                  }),
+                  jsx('span', { style: { fontSize: '10px', color: C.muted },
+                    children: 'promotes a failed task one rung on retry' }),
+                ]),
+              ],
+            }),
+
             // Capacity, stated as the hardware behaves. Basalt loads ONE profile at a time, so
             // qwen4 (4 slots) and swift (1 slot) are alternatives — never additive, and never both
             // in flight. Flint is a different provider and may run alongside qwen4 freely.
@@ -1983,7 +2276,7 @@ function ConfigView({ data, onSave }) {
                   children: [
                     'Exclusive: ',
                     jsx('span', { style: { ...S.mono }, children: (cap.exclusive_tiers || []).join(' OR ') }),
-                    '. Basalt holds one model pack at a time, so a dispatch to the other one does not queue — it fails. ',
+                    '. Basalt holds one model pack resident at a time and DOES swap on demand (~20-25s per switch), so one batch must not alternate them: the reload costs more than the work. ',
                     'Flint and Beam are separate providers and may run in parallel.',
                   ],
                 }),

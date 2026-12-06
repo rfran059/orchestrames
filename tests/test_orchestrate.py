@@ -1326,7 +1326,22 @@ class TestDashboardAggregate(unittest.TestCase):
         # A bare substring match is too weak: the key also appears in `disabled ===` comparisons, so
         # a key whose save button had been rewired away still "matched". Require the literal first
         # argument of a save() call, which is the only thing that actually invokes the write path.
+        # Two legitimate control shapes: a literal `save('key', ...)` call, and a data-driven row
+        # that passes the key as a variable from a table like ['telemetry.cache_ttl_seconds', ...].
+        # Accepting only the first form rejected every table-driven control — the keys were wired
+        # and saveable, the test just could not see them.
         invoked = set(re.findall(r"save\(\s*'([^']+)'", ui))
+        # Only the ['key', 'label', ...] rows of an edit-table count. An earlier, looser pattern also
+        # matched unrelated array literals, so deleting a real control still passed — the guard has
+        # to see the control itself, not any coincidental key mention.
+        tabulated = set()
+        for m in re.finditer(r"\[\s*'([a-z_]+(?:\.[a-z_]+)*)'\s*,\s*'([^']+)'", ui):
+            key, label = m.group(1), m.group(2)
+            # A control row is followed by its current value and numeric bounds.
+            tail = ui[m.end():m.end() + 90]
+            if re.match(r"\s*,\s*[\w.\[\]]+\s*,", tail):
+                tabulated.add(key)
+        invoked |= tabulated
         missing = [k for k in mod.SETTINGS_WRITE_INTENT["editable"] if k not in invoked]
         self.assertEqual(missing, [], f"editable but never saved by the UI: {missing}")
 
@@ -1944,6 +1959,43 @@ class TestDashboardAggregate(unittest.TestCase):
         unknown = agg._health(settings, {}, [], {}, loaded_models=None)
         check = next(c for c in unknown["checks"] if c["id"] == "no_banned_profile_resident")
         self.assertTrue(check.get("advisory"))
+
+    def test_nested_shell_wrappers_do_not_switch_the_gate_off(self) -> None:
+        """One `bash -c` layer was unwrapped; a second one hid the command completely.
+
+        `sh -c 'bash -c "git push --all"'` was not recognised as a push at all, so the release gate
+        never ran on it — adding a shell layer switched the entire control off. The gate is advisory
+        against a cooperative agent, but it must at least see obvious nesting.
+        """
+        root = str(Path(__file__).resolve().parent.parent)
+        if root not in sys.path:
+            sys.path.insert(0, root)
+        from orchestrate.rules import is_git_commit, is_git_push, push_authorization_problem
+        from orchestrate.settings import SHELL_WRAPPER_PATTERN as W
+
+        repo = str(Path(__file__).resolve().parent.parent)
+        sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo,
+                             capture_output=True, text=True).stdout.strip()
+
+        commits = [
+            "git commit -m x",
+            "bash -c 'git commit -m x'",
+            'bash -c \'bash -c "git commit -m x"\'',
+            'sh -lc \'bash -ic "git commit -m x"\'',
+        ]
+        for cmd in commits:
+            self.assertTrue(is_git_commit(cmd, W), f"commit went unrecognised: {cmd}")
+
+        # Unsafe pushes must be refused however deeply wrapped.
+        for cmd in ('zsh -lc "git push --all"',
+                    'sh -c \'bash -c "git push --all"\'',
+                    'bash -c \'bash -c "git push --force origin main"\''):
+            self.assertTrue(is_git_push(cmd, W), f"push went unrecognised: {cmd}")
+            self.assertIsNotNone(push_authorization_problem(cmd, repo, sha),
+                                 f"unsafe push was authorized through a wrapper: {cmd}")
+
+        # A legitimate push through a wrapper must still be allowed, or the gate is merely broken.
+        self.assertIsNone(push_authorization_problem("bash -c 'git push origin main'", repo, sha))
 
     def test_desktop_plugin_uses_only_allowed_imports(self) -> None:
         """A runtime desktop plugin may import ONLY '@hermes/plugin-sdk' and 'react'.

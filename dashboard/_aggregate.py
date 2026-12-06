@@ -52,6 +52,31 @@ SETTINGS_WRITE_INTENT = {
         "default_tier",
         "escalation",
         "telemetry.escalation_ladder",
+        # --- routing / probe -------------------------------------------------
+        "basalt_health_url",
+        "basalt_probe_timeout_s",
+        "basalt_probe_ttl_s",
+        "local_offline_tier",
+        "pass_context_length_in_route",
+        # --- allowance -------------------------------------------------------
+        "sol_budget.per_day",
+        "sol_budget.per_week",
+        # --- telemetry / guardrails ------------------------------------------
+        "telemetry.cache_ttl_seconds",
+        "telemetry.soft_compact_ratio",
+        "telemetry.hard_compact_ratio",
+        "telemetry.loop_guard_enabled",
+        "telemetry.loop_repeat_threshold",
+        "telemetry.loop_oscillation_window",
+        "telemetry.task_escalation_enabled",
+        "telemetry.rolling_window_seconds",
+        "telemetry.warn_cache_hit_rate",
+        "telemetry.primary_label",
+        "telemetry.paid_model_patterns",
+        "telemetry.primary_model_patterns",
+        # --- tooling ---------------------------------------------------------
+        "edit_tools",
+        "shell_tools",
     ],
 }
 
@@ -441,6 +466,19 @@ def read_settings() -> dict[str, Any]:
         "default_tier": str(backend.get("default_tier") or ""),
         "max_parallel_subagents": backend.get("max_parallel_subagents"),
         "local_context_window": backend.get("local_context_window"),
+        # Probe and fallback knobs. Without these in the payload the Config tab can write them but
+        # has nothing to render a control from, so the one setting that decides how long every
+        # dispatch may block was invisible.
+        "basalt_health_url": str(backend.get("basalt_health_url") or ""),
+        "basalt_probe_timeout_s": backend.get("basalt_probe_timeout_s"),
+        "basalt_probe_ttl_s": backend.get("basalt_probe_ttl_s"),
+        "local_offline_tier": str(backend.get("local_offline_tier") or ""),
+        "pass_context_length_in_route": backend.get("pass_context_length_in_route"),
+        "edit_tools": list(backend.get("edit_tools") or []),
+        "shell_tools": list(backend.get("shell_tools") or []),
+        # The telemetry map drives the guardrails. Flattened for the UI, but the WHOLE map is
+        # included so a key added here does not need a second edit to become visible.
+        "telemetry": dict(backend.get("telemetry") or {}),
         "sol_budget_per_day": (backend.get("sol_budget") or {}).get("per_day"),
         "sol_budget_per_week": (backend.get("sol_budget") or {}).get("per_week"),
         "free_tier_monthly_cap": caps,
@@ -646,6 +684,10 @@ def apply_setting(key: str, value: Any,
             return {"ok": False, "error": "orchestrate config block is not a mapping"}
         block = dict(block)
         tier_names = {str(t.get("name")) for t in (block.get("tiers") or []) if t.get("name")}
+        block_tier_providers = {
+            str(t.get("name")): str(t.get("provider") or "")
+            for t in (block.get("tiers") or []) if t.get("name")
+        }
 
         before = block.get(key)
 
@@ -718,6 +760,109 @@ def apply_setting(key: str, value: Any,
                 return {"ok": False, "error": f"unknown tier {text!r}",
                         "configured": sorted(tier_names)}
             block[key] = text
+
+        elif key == "basalt_health_url":
+            text = str(value or "").strip()
+            if text and not (text.startswith("http://") or text.startswith("https://")):
+                return {"ok": False, "error": "basalt_health_url must be an http(s) URL, or empty"}
+            block[key] = text
+
+        elif key in ("basalt_probe_timeout_s", "basalt_probe_ttl_s"):
+            try:
+                n = float(value)
+            except (TypeError, ValueError):
+                return {"ok": False, "error": f"{key} must be a number of seconds"}
+            # A probe timeout above a few seconds is worse than nothing: every dispatch blocks on
+            # it. A zero TTL would re-probe on every single call.
+            if key.endswith("timeout_s") and not 0.05 <= n <= 10:
+                return {"ok": False, "error": f"{key} must be 0.05-10 seconds"}
+            if key.endswith("ttl_s") and not 0 <= n <= 3600:
+                return {"ok": False, "error": f"{key} must be 0-3600 seconds"}
+            block[key] = n
+
+        elif key == "local_offline_tier":
+            text = str(value or "").strip()
+            if text and text not in tier_names:
+                return {"ok": False, "error": f"unknown tier {text!r}",
+                        "configured": sorted(tier_names)}
+            if text and str((block_tier_providers.get(text)) or "").lower().find("basalt") >= 0:
+                return {"ok": False,
+                        "error": (f"{text!r} is a Basalt tier. This is the fallback used WHEN Basalt "
+                                  "is down, so pointing it at Basalt reroutes onto the thing that "
+                                  "just failed. Use a separate provider (flint/beam/deepseek).")}
+            block[key] = text
+
+        elif key == "pass_context_length_in_route":
+            block[key] = bool(value)
+
+        elif key in ("sol_budget.per_day", "sol_budget.per_week"):
+            try:
+                n = int(value)
+            except (TypeError, ValueError):
+                return {"ok": False, "error": f"{key} must be an integer (0 = uncapped)"}
+            if n < 0:
+                return {"ok": False, "error": f"{key} must be >= 0"}
+            sol = dict(block.get("sol_budget") or {})
+            sol[key.split(".")[1]] = n
+            block["sol_budget"] = sol
+
+        elif key in ("edit_tools", "shell_tools"):
+            if not isinstance(value, (list, tuple)):
+                return {"ok": False, "error": f"{key} must be a list of tool names"}
+            names = [str(t).strip() for t in value if str(t).strip()]
+            block[key] = names
+
+        elif key.startswith("telemetry.") and key != "telemetry.escalation_ladder":
+            # escalation_ladder has its OWN branch below (it validates tier names and dedupe).
+            # Without the exclusion this generic branch claimed it first and rejected the key,
+            # because the ladder is a list and every scalar type check here refused it.
+            # One branch for the whole telemetry map: every key is a scalar with an obvious type,
+            # and a second copy of this logic per key is how they drift out of step.
+            name = key.split(".", 1)[1]
+            BOOLS = {"loop_guard_enabled", "task_escalation_enabled"}
+            INTS = {"cache_ttl_seconds", "loop_repeat_threshold", "loop_oscillation_window",
+                    "rolling_window_seconds"}
+            RATIOS = {"soft_compact_ratio", "hard_compact_ratio", "warn_cache_hit_rate"}
+            LISTS = {"paid_model_patterns", "primary_model_patterns"}
+            tel = dict(block.get("telemetry") or {})
+            if name in BOOLS:
+                tel[name] = bool(value)
+            elif name in INTS:
+                try:
+                    n = int(value)
+                except (TypeError, ValueError):
+                    return {"ok": False, "error": f"{name} must be an integer"}
+                if n < 0:
+                    return {"ok": False, "error": f"{name} must be >= 0"}
+                tel[name] = n
+            elif name in RATIOS:
+                try:
+                    f = float(value)
+                except (TypeError, ValueError):
+                    return {"ok": False, "error": f"{name} must be a number"}
+                if not 0.0 <= f <= 1.0:
+                    return {"ok": False, "error": f"{name} must be between 0 and 1"}
+                # soft must stay BELOW hard, or compaction would trigger its soft path after its
+                # hard path and the ratio pair stops meaning anything.
+                if name == "soft_compact_ratio" and f >= float(tel.get("hard_compact_ratio", 0.88)):
+                    return {"ok": False,
+                            "error": (f"soft_compact_ratio ({f}) must be below hard_compact_ratio "
+                                      f"({tel.get('hard_compact_ratio', 0.88)})")}
+                if name == "hard_compact_ratio" and f <= float(tel.get("soft_compact_ratio", 0.72)):
+                    return {"ok": False,
+                            "error": (f"hard_compact_ratio ({f}) must be above soft_compact_ratio "
+                                      f"({tel.get('soft_compact_ratio', 0.72)})")}
+                tel[name] = f
+            elif name in LISTS:
+                if not isinstance(value, (list, tuple)):
+                    return {"ok": False, "error": f"{name} must be a list"}
+                tel[name] = [str(x) for x in value if str(x)]
+            elif name == "primary_label":
+                tel[name] = str(value or "")
+            else:
+                return {"ok": False, "error": f"unknown telemetry key {name!r}",
+                        "editable": sorted(BOOLS | INTS | RATIOS | LISTS | {"primary_label"})}
+            block["telemetry"] = tel
 
         elif key == "tier_model":
             # Swap the model inside an existing tier. Validated against what the provider actually

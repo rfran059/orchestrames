@@ -68,20 +68,35 @@ def extract_command(tool_args: Any) -> str:
     return ""
 
 
+#: How many `bash -c '...'` layers to peel before matching. ONE was not enough: a nested wrapper
+#: (`sh -c 'bash -c "git push --all"'`) was not recognised as a push AT ALL, so the gate never ran
+#: on it. Command-string inspection is advisory by design, but it must at least see the obvious
+#: nesting rather than being switched off by adding a second shell.
+_MAX_SHELL_UNWRAP = 6
+
+
 def _unwrap_shell(command: str, wrapper_pattern: str) -> str:
-    """Strip ONE level of `bash -c '<cmd>'` so the inner command is what gets matched."""
+    """Peel nested `bash -c '<cmd>'` / `zsh -lc "<cmd>"` layers so the inner command is matched."""
     if not command or not wrapper_pattern:
         return command or ""
-    try:
-        m = re.match(wrapper_pattern, command)
-    except re.error:
-        return command
-    if not m:
-        return command
-    inner = (m.group(1) or "").strip()
-    if len(inner) >= 2 and inner[0] == inner[-1] and inner[0] in "'\"":
-        inner = inner[1:-1]
-    return inner
+    current = command
+    for _ in range(_MAX_SHELL_UNWRAP):
+        try:
+            m = re.match(wrapper_pattern, current)
+        except re.error:
+            return current
+        if not m:
+            return current
+        inner = (m.group(1) or "").strip()
+        # A quoted argument may itself be quoted again one level down.
+        stripped = True
+        while stripped and len(inner) >= 2 and inner[0] == inner[-1] and inner[0] in "'\"":
+            inner = inner[1:-1].strip()
+            stripped = False if inner[:1] not in ("'", '"') else True
+        if not inner or inner == current:
+            return current
+        current = inner
+    return current
 
 
 def is_commit_or_push(command: str, pattern: str, wrapper_pattern: str = "") -> bool:
