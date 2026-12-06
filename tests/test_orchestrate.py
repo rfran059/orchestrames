@@ -1533,6 +1533,40 @@ class TestDashboardAggregate(unittest.TestCase):
                       f"{len(over)} row(s) — that would prove reasoning is billed outside "
                       "completion tokens; update pricing.REASONING_IN_OUTPUT to False and say so")
 
+    def test_a_tier_whose_model_changed_still_shows_its_history(self) -> None:
+        """Repointing a tier must not erase the traffic it already carried.
+
+        Routes used to filter on the EXACT model, so the moment qwen4 moved from np4-512k to 256k
+        all 19 local dispatches vanished from the table and it read as though no local work had ever
+        run — while the role strip beside it still showed qwen4 activity. Dropping a real dispatch
+        is worse than showing one row too many.
+        """
+        agg = self._agg()
+        settings = {
+            "tiers": [
+                {"name": "qwen4", "model": "qwen4-35b-a3b-256k", "provider": "custom:basalt"},
+                {"name": "flint", "model": "recursive/flint-v1.1:free", "provider": "commandcode"},
+            ],
+        }
+        ledger = [
+            {"event": "route", "ts": 1000.0, "tier": "qwen4",
+             "model": "qwen4-35b-a3b-256k", "label": "qwen4:scout"},
+            {"event": "route", "ts": 1100.0, "tier": "qwen4",
+             "model": "qwen4-35b-a3b-np4-512k", "label": "qwen4x4:scout"},
+            # A tier the config does NOT declare must still be dropped — that is a retired route.
+            {"event": "route", "ts": 1200.0, "tier": "gone", "model": "old-model",
+             "label": "gone:scout"},
+        ]
+        rows = {(r["tier"], r["model"]): r for r in agg._route_rows(ledger, settings)}
+        self.assertIn(("qwen4", "qwen4-35b-a3b-256k"), rows)
+        self.assertTrue(rows[("qwen4", "qwen4-35b-a3b-256k")]["model_current"])
+        self.assertIn(("qwen4", "qwen4-35b-a3b-np4-512k"), rows,
+                      "history for a still-configured tier must survive a model swap")
+        self.assertFalse(rows[("qwen4", "qwen4-35b-a3b-np4-512k")]["model_current"],
+                         "and it must be marked not-current")
+        self.assertFalse([k for k in rows if k[0] == "gone"],
+                         "a tier the config no longer declares is still hidden")
+
     def test_desktop_plugin_uses_only_allowed_imports(self) -> None:
         """A runtime desktop plugin may import ONLY '@hermes/plugin-sdk' and 'react'.
 

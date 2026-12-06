@@ -1000,18 +1000,23 @@ def _route_rows(ledger: Iterable[Mapping[str, Any]],
 
     out = []
     for row in agg.values():
+        model_current = True
         if live_tiers is not None:
+            # Drop only tiers the config no longer DECLARES. A tier that exists but whose recorded
+            # model predates a model swap must still appear: that traffic really happened, and
+            # silently discarding it made every local route vanish the moment qwen4 was repointed
+            # from np4-512k to 256k — 19 dispatches disappeared from a table that then read as if
+            # no local work had ever run.
             if row["tier"] not in live_tiers:
                 continue
-            # A tier that exists but whose recorded model predates a model swap is history, not a
-            # current route. Showing it implies the tier still serves that model. When the tier has
-            # no configured model (no config at all), there is nothing to compare against, so keep it.
             current_model = _tier_model(settings, row["tier"])
-            if current_model is not None and current_model != row["model"]:
-                continue
+            model_current = current_model is None or current_model == row["model"]
         out.append({
             "tier": row["tier"],
             "model": row["model"],
+            # False = this tier exists, but the model recorded here is not the one it serves now.
+            # The row is shown and labelled rather than dropped.
+            "model_current": model_current,
             "dispatches": row["dispatches"],
             "reroutes": row["reroutes"],
             "vision_reroutes": row["vision_reroutes"],
