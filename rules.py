@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import json
 import re
 from typing import Any
@@ -147,17 +148,90 @@ def _strip_shell_grouping(command: str) -> str:
 #: `git rebase --exec "<payload>"` runs the payload once per commit in the range. The payload is a
 #: full shell command, so `git rebase --exec "git commit --amend" HEAD~3` commits without the word
 #: "commit" ever sitting at a segment start.
-#: `-x` is the short spelling of `--exec` and takes the same payload.
-_EXEC_PAYLOAD = re.compile(r"""(?i)(?:--exec|-x)(?:=|\s+)(?:"([^"]*)"|'([^']*)'|(\S+))""")
-
-
 def _exec_payloads(command: str) -> list[str]:
-    """Shell payloads git will execute on our behalf (`rebase --exec`)."""
-    out = []
-    for m in _EXEC_PAYLOAD.finditer(command or ""):
-        payload = next((g for g in m.groups() if g), "")
-        if payload:
-            out.append(payload)
+    """Payloads `git rebase --exec` / `-x` will run on our behalf, one per commit in the range.
+
+    Written as a TOKENIZER, not a regex, after a regex version produced both failure modes at once:
+    it missed the attached form (`git rebase -x"git commit --amend"`, which commits with no release
+    verdict) and it matched unrelated tools (`rg -x "git commit" docs/`, which made searching for the
+    words "git commit" demand a release). Anchoring to a real `git ... rebase` segment and then
+    reading its tokens fixes both, because the two cases differ in WHICH COMMAND is running, not in
+    how `-x` is spelled.
+
+    git accepts four spellings and all four are handled: `--exec CMD`, `--exec=CMD`, `-x CMD`,
+    `-xCMD`.
+    """
+    out: list[str] = []
+    for segment in re.split(r"[;&|\n]+", command or ""):
+        tokens = _split_args(segment)
+        if not tokens:
+            continue
+        # Find the git invocation, tolerating `-C <path>`, `-c k=v` and other pre-commands.
+        gi = next((i for i, t in enumerate(tokens) if t.endswith("git") or t.endswith("git.exe")), None)
+        if gi is None:
+            continue
+        i = gi + 1
+        subcommand = ""
+        while i < len(tokens):
+            tok = tokens[i]
+            if tok in ("-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path",
+                       "--super-prefix", "--config-env"):
+                i += 3 if tok == "--config-env" else 2
+                continue
+            if tok.startswith("-"):
+                i += 1
+                continue
+            subcommand = tok
+            break
+        if subcommand not in ("rebase",):
+            continue
+        # Read the remaining tokens for -x / --exec, honouring both attached and separated forms.
+        while i < len(tokens):
+            tok = tokens[i]
+            payload = ""
+            if tok == "--exec" or tok == "-x":
+                payload = tokens[i + 1] if i + 1 < len(tokens) else ""
+                i += 2
+            elif tok.startswith("--exec="):
+                payload = tok[len("--exec="):]
+                i += 1
+            elif tok.startswith("-x") and not tok.startswith("--"):
+                payload = tok[2:]
+                i += 1
+            else:
+                i += 1
+            if payload:
+                out.append(payload)
+    return out
+
+
+def _split_args(text: str) -> list[str]:
+    """Split a shell segment into argv, honouring single and double quotes.
+
+    `shlex` would also process backslashes, which on Windows paths turns `C:\\x` into `C:x`; this
+    only needs to keep quoted payloads together.
+    """
+    out: list[str] = []
+    buf: list[str] = []
+    quote = ""
+    for ch in text:
+        if quote:
+            if ch == quote:
+                quote = ""
+            else:
+                buf.append(ch)
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            continue
+        if ch.isspace():
+            if buf:
+                out.append("".join(buf))
+                buf = []
+            continue
+        buf.append(ch)
+    if buf:
+        out.append("".join(buf))
     return out
 
 
@@ -264,6 +338,14 @@ def canonical_push_flag(flag: str) -> str:
     return flag
 
 
+#: `git --<option> <value>` global options whose value is a SEPARATE token. Any of these, unhandled,
+#: shifts the parse by one so the subcommand looks like the option's value and the push is never
+#: inspected — `git --namespace evil push --force origin main` was authorized this way.
+_GIT_OPTS_WITH_VALUE = frozenset({
+    "--namespace", "--exec-path", "--super-prefix", "--config-env", "--attr-source",
+})
+
+
 def push_authorization_problem(command: str, repo_hint: str | None, approved_sha: str) -> str | None:
     """Why this push is not authorized, or None when it may proceed.
 
@@ -286,6 +368,7 @@ def push_authorization_problem(command: str, repo_hint: str | None, approved_sha
         #: the branch in A while `git` actually pushed B's HEAD. Remember it and require it to be the
         #: released repo.
         cwd_override = None
+        git_dir_override = None
         while rest:
             # `--git-dir=X` / `--work-tree=X` are ONE token, not a flag plus a value. Stripping only
             # the bare `-C x` / `--git-dir x` form left the attached form in `rest`, where it stopped
@@ -293,15 +376,37 @@ def push_authorization_problem(command: str, repo_hint: str | None, approved_sha
             # `git --git-dir=.git push --all` was AUTHORIZED with no flag check at all.
             head = rest[0].split("=", 1)[0]
             if head in ("--git-dir", "--work-tree"):
-                # Attached form (`--git-dir=.git`) is one token; detached (`--git-dir .git`) is two.
-                rest = rest[1:] if "=" in rest[0] else rest[2:]
+                # Same defect `-C` had: the value was DISCARDED, so `git --git-dir=<other>/.git push`
+                # passed inspection and pushed another repository's HEAD into the released remote —
+                # end-to-end verified. Capture it and require it to belong to the released repo.
+                if "=" in rest[0]:
+                    value = rest[0].split("=", 1)[1]
+                    rest = rest[1:]
+                else:
+                    value = rest[1] if len(rest) > 1 else ""
+                    rest = rest[2:]
+                if head == "--git-dir" and value:
+                    git_dir_override = value
+                continue
+            # Options that take a SEPARATE value. Without this, `git --namespace evil push --force`
+            # consumed `--namespace` as a bare pre-command flag, treated `evil` as the subcommand,
+            # never found `push`, skipped the segment as "not a push", and authorized a force-push.
+            if (rest[0].split("=", 1)[0] in _GIT_OPTS_WITH_VALUE
+                    and "=" not in rest[0] and len(rest) > 1):
+                rest = rest[2:]
                 continue
             if rest[0] == "-C" and len(rest) >= 2:
-                cwd_override = rest[1]
+                # ACCUMULATE. git applies every `-C` in order from the process cwd, so keeping only
+                # the last one let `git -C <other> -C . push` record `.` and pass inspection while
+                # git still pushed <other>.
+                cwd_override = (f"{cwd_override}{os.pathsep}{rest[1]}"
+                                if cwd_override else rest[1])
                 rest = rest[2:]
                 continue
             if rest[0].startswith("-C") and rest[0] != "-C":
-                cwd_override = rest[0][2:]
+                chunk = rest[0][2:]
+                cwd_override = (f"{cwd_override}{os.pathsep}{chunk}"
+                                if cwd_override else chunk)
                 rest = rest[1:]
                 continue
             if rest[0] == "-c":
@@ -359,18 +464,36 @@ def push_authorization_problem(command: str, repo_hint: str | None, approved_sha
             return "a single push may name one remote and one branch in the high lane"
         if not repo_hint:
             return "no released repository is recorded for this conversation"
-        if cwd_override:
-            # The release is bound to ONE repository. A `-C` elsewhere pushes different history.
+        #: Resolve the repository the command will ACTUALLY operate on, and require it to be the
+        #: released one. Three separate escapes are closed here, each reproduced end-to-end:
+        #:   - `-C <other>`          selected another repo and the path was thrown away.
+        #:   - `git -C B -C .`       keeps only the LAST `-C`, but git applies them CUMULATIVELY from
+        #:                           the real cwd, so `-C B` then `-C .` still lands in B.
+        #:   - a RELATIVE `-C`       was resolved against the released repo (not the process cwd), so
+        #:                           `-C .` compared equal while git used the gateway's cwd.
+        if cwd_override is not None or git_dir_override:
             try:
                 import os as _os
+
                 released = _os.path.realpath(repo_hint)
-                pushed = _os.path.realpath(
-                    cwd_override if _os.path.isabs(cwd_override)
-                    else _os.path.join(released, cwd_override))
+                resolved = _os.path.realpath(_os.getcwd())
+                for chunk in (cwd_override or "").split(_os.pathsep) if cwd_override else []:
+                    if chunk:
+                        resolved = _os.path.realpath(_os.path.join(resolved, chunk))
+                if git_dir_override:
+                    # `--git-dir` points at a .git DIRECTORY; compare its parent.
+                    gd = _os.path.realpath(_os.path.join(resolved, git_dir_override))
+                    resolved = _os.path.dirname(gd) if _os.path.basename(gd) == ".git" else gd
+                # The target must BE the released repo or sit INSIDE it (a legitimate push from a
+                # subdirectory). It must never be an ANCESTOR: `git -C . push` from the released
+                # repo's PARENT was accepted by the reverse comparison, and that is a different
+                # repository — which is exactly the escape being closed.
+                same = resolved == released or resolved.startswith(released + _os.sep)
             except Exception:
-                released, pushed = repo_hint, cwd_override
-            if released != pushed:
-                return (f"`-C {cwd_override}` pushes a different repository than the released one "
+                same = False
+            if not same:
+                where = f"-C {cwd_override}" if cwd_override is not None else f"--git-dir {git_dir_override}"
+                return (f"`{where}` operates on a different repository than the released one "
                         f"({repo_hint}). Release in that repository first.")
         if positionals:
             # The remote must be a CONFIGURED remote NAME, not a destination the command invents.
@@ -488,14 +611,22 @@ def _coerce_counter(value: Any, default: int = 0) -> int:
     if isinstance(value, int):
         return value
     if isinstance(value, float):
-        return int(value) if value == value else default      # NaN -> default
+        # NaN (`value != value`) and inf/-inf both have no integer value. `int(inf)` raises
+        # OverflowError, which is NOT a ValueError, so the original `except ValueError` let it
+        # through and a single `1e999` in state.json re-bricked every turn.
+        if value != value or value in (float("inf"), float("-inf")):
+            return default
+        try:
+            return int(value)
+        except (OverflowError, ValueError):
+            return default
     if isinstance(value, str):
         try:
             return int(value.strip() or default)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             try:
                 return int(float(value.strip()))
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 return default
     return default
 

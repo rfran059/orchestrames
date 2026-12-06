@@ -388,7 +388,7 @@ class OrchestrateCommand:
         caps = settings.free_tier_monthly_cap or {}
         metered = {k: int(v or 0) for k, v in caps.items() if int(v or 0) > 0}
         overflow = settings.free_tier_cap_overflow or "refuse"
-        if not metered:
+        if not metered and not any(int(v or 0) <= 0 for v in caps.values()):
             return "Free-tier allowances: none configured (unmetered)."
         # THE CAP IS IN API REQUESTS, NOT DISPATCHES. The provider bills one request per tool turn,
         # so 8 flint dispatches cost 243 requests. This line used to print the dispatch reservation
@@ -421,6 +421,26 @@ class OrchestrateCommand:
             lines.append(
                 f"  {tier}: {used}/{cap} API requests {when} ({pct:.1f}%) [{basis}]{flag}"
             )
+
+        # UNCAPPED tiers that are still being USED must be shown too. `solar` has no plugin-side
+        # cap because the Nous plan's quota is the real ceiling and publishes no request counter, so
+        # a cap-only listing hid the one tier whose usage is invisible everywhere else — which is
+        # exactly the tier that needs watching. Its 429 cooldown is the only boundary, so say so.
+        uncapped = {k: 0 for k, v in (settings.free_tier_monthly_cap or {}).items()
+                    if int(v or 0) <= 0}
+        if uncapped:
+            extra = self.store.tier_window_totals(uncapped, periods,
+                                                 cycle_start_epoch=self._cycle_start_epoch())
+            for tier, t in sorted(extra.items()):
+                used = int(t.get("used") or 0)
+                if used <= 0:
+                    continue
+                period = str(t.get("period") or periods.get(tier, "month")).lower()
+                when = "today" if period == "day" else "this cycle"
+                lines.append(
+                    f"  {tier}: {used} API requests {when} (no plugin cap — provider quota is the "
+                    f"limit; a 429 parks the route for 12h)"
+                )
         lines.append(
             "  (the cap counts API REQUESTS — one per tool call a child makes — so it runs far above"
             " the dispatch count)"

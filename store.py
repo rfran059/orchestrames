@@ -27,14 +27,22 @@ def _as_int(value: Any, default: int = 0) -> int:
     if isinstance(value, int):
         return value
     if isinstance(value, float):
-        return int(value) if value == value else default
+        # NaN != NaN; and inf/‑inf raise OverflowError from int(), which is NOT a ValueError.
+        # `json.loads('{"total": 1e999}')` yields inf, so a single such byte re-bricked
+        # on_pre_llm_call on every turn — the exact failure this helper exists to prevent.
+        if value != value or value in (float("inf"), float("-inf")):
+            return default
+        try:
+            return int(value)
+        except (OverflowError, ValueError):
+            return default
     if isinstance(value, str):
         try:
             return int(value.strip() or default)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             try:
                 return int(float(value.strip()))
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 return default
     return default
 
@@ -43,6 +51,84 @@ def _as_int(value: Any, default: int = 0) -> int:
 #: literal to keep store.py import-free of settings.py (settings imports are heavier and this module is
 #: loaded by every hook).
 DEFAULT_TIER_CAP_PERIOD: dict[str, str] = {"flint": "day", "beam": "day", "solar": "month"}
+
+
+def _is_daily_key(key: str | None) -> bool:
+    """Whether a bucket key names a single DAY (`YYYY-MM-DD`) rather than a month (`YYYY-MM`)."""
+    return len(str(key or "").split("-")) >= 3
+
+
+def _is_daily(period: str | None) -> bool:
+    """Whether a cap period names a DAY window. One predicate, so reader and writer cannot drift."""
+    return str(period or "").strip().lower() in ("day", "daily", "24h")
+
+
+def _default_period_for(tier: str) -> str:
+    """The window this tier's allowance is measured over, from config with a safe fallback.
+
+    WRITER AND READER MUST AGREE. `reserve_tier_slot` defaulted to "month" while `quota_status`
+    defaulted to the tier's configured window, so `reserve_tier_slot("flint", 3)` booked usage into
+    the monthly bucket and the very next `quota_status("flint", 3)` read the DAILY bucket and
+    reported 0 used. Every caller that omitted `period` saw a cap that never filled.
+    """
+    try:
+        from .settings import load_settings
+
+        cfg = getattr(load_settings(None), "free_tier_cap_period", None)
+        if isinstance(cfg, Mapping):
+            period = str(cfg.get(tier) or "").strip().lower()
+            if period:
+                return "day" if period.startswith("day") else "month"
+    except Exception:
+        pass
+    return DEFAULT_TIER_CAP_PERIOD.get(str(tier), "month")
+
+
+def _cap_as_int(value: Any, cap: int) -> int:
+    """Read a spent-requests counter for a CAPPED tier, failing CLOSED when it is unreadable.
+
+    `_as_int` returns 0 for corrupt input, which is right for a bookkeeping counter and WRONG for
+    this one: measured, `tier_requests_month: {"2026-12": {"flint": "1000+"}}` was read as 0, so
+    `reserve_tier_slot` granted a fresh 1000 requests and reported 999 remaining. An unreadable
+    usage figure means "we do not know how much is left", and the only safe answer against a
+    provider cap is to assume none is. Failing open here spends someone's quota.
+    """
+    if isinstance(value, bool):
+        return int(value)
+    if isinstance(value, int):
+        return max(0, value)
+    if isinstance(value, float):
+        if value != value or value in (float("inf"), float("-inf")):
+            return max(0, int(cap))
+        try:
+            return max(0, int(value))
+        except (OverflowError, ValueError):
+            return max(0, int(cap))
+    if isinstance(value, str):
+        try:
+            return max(0, int(value.strip()))
+        except (TypeError, ValueError, OverflowError):
+            pass
+        try:
+            return max(0, int(float(value.strip())))
+        except (TypeError, ValueError, OverflowError):
+            return max(0, int(cap))
+    if value is None:
+        return 0          # absent is genuinely zero, not corrupt
+    return max(0, int(cap))
+
+
+def _tier_period(tier: str) -> str:
+    """Deprecated alias for :func:`_default_period_for`; kept so a caller mid-migration still works."""
+    return _default_period_for(tier)
+
+
+#: Re-entrancy depth for `_cross_process_lock`, PER THREAD and per process. Module-level rather than
+#: an instance attribute because nesting can cross two store objects on one thread; per-thread rather
+#: than global because two threads must each take the real file lock. A holder of depth 0 does not own
+#: the lock, so a nested `with` simply increments and returns instead of opening a second descriptor
+#: and deadlocking on itself (flock/msvcrt are per-fd, not per-process).
+_LOCK_DEPTH = threading.local()
 
 
 def _utc_now() -> dt.datetime:
@@ -182,15 +268,35 @@ class OrchestrateStore:
         `OrchestrateStore` instances — a gateway plus a CLI, or two gateway workers — each have their
         own lock, so both could read `used < cap` and both write, losing one increment and
         overshooting the free-tier cap. Measured: with cap=2, three instances x two threads granted
-        6 of 6. The reservation is the one place where an overshoot costs real money, so it takes a
-        file lock as well.
+        6 of 6. The same last-write-wins loss applies to every read-modify-write of state.json:
+        measured, 4 processes x 25 `update_conv` calls landed 25 of 100 conversations and 26 of 100
+        aliases. A conversation that vanishes from state.json loses its gate state, so it is the
+        registry of which changes were approved.
 
-        A no-op where the platform lacks fcntl: degrading to in-process serialisation is correct
-        (never worse than before), and the ledger still records every reservation for reconciliation.
+        RE-ENTRANT, because several writers legitimately nest: `set_conv_unlocked` ->
+        `update_conv`, `migrate_global_unlock` -> `update_conv`, `resolve_conv_id` -> `note_alias`.
+        flock/msvcrt lock against a DIFFERENT file descriptor even inside one process, so a nested
+        acquisition would open a second descriptor and block forever on itself. The depth is
+        thread-local and module-level (not per-instance) so nesting two store objects on one thread
+        is safe too.
+
+        A no-op where the platform lacks both fcntl and msvcrt: degrading to in-process
+        serialisation is correct (never worse than before), and the ledger still records every
+        reservation for reconciliation.
         """
+        depth = getattr(_LOCK_DEPTH, "depth", 0)
+        if depth:
+            _LOCK_DEPTH.depth = depth + 1
+            try:
+                yield
+            finally:
+                _LOCK_DEPTH.depth = depth
+            return
+
         self.data_dir.mkdir(parents=True, exist_ok=True)
         lock_path = self.data_dir / ".budget.lock"
         fh = None
+        _LOCK_DEPTH.depth = 1
         try:
             fh = open(lock_path, "a+", encoding="utf-8")
             try:
@@ -205,6 +311,7 @@ class OrchestrateStore:
                     fh = fh  # in-process lock only
             yield
         finally:
+            _LOCK_DEPTH.depth = 0
             if fh is not None:
                 try:
                     try:
@@ -278,7 +385,9 @@ class OrchestrateStore:
             return bool(self._load_root().get("enabled", self.enabled_by_default))
 
     def set_enabled(self, enabled: bool) -> None:
-        with self._lock:
+        # Cross-process: `on|off` from the CLI while the gateway writes state.json is a lost update
+        # on the whole root, which silently discards every conversation written in between.
+        with self._cross_process_lock(), self._lock:
             if self.ctx_state is not None:
                 self.ctx_state.set("enabled", bool(enabled))
             root = self._load_root()
@@ -309,7 +418,7 @@ class OrchestrateStore:
         it was set, the exception is transferred to ``conv_id`` only if a single conversation was
         named; otherwise it is dropped (fail closed) and the caller learns which happened.
         """
-        with self._lock:
+        with self._cross_process_lock(), self._lock:
             root = self._load_root()
             if "unlocked" not in root:
                 return "absent"
@@ -352,7 +461,9 @@ class OrchestrateStore:
     def note_alias(self, alias_id: str | None, canonical_id: str | None) -> None:
         if not alias_id or not canonical_id or alias_id == canonical_id:
             return
-        with self._lock:
+        # Cross-process: aliases live in state.json and are written by both the gateway (session
+        # ids) and the CLI (conversation ids). Measured 4 processes x 25: 27 of 100 aliases survived.
+        with self._cross_process_lock(), self._lock:
             root = self._load_root()
             aliases = root["aliases"]
             if aliases.get(alias_id) != canonical_id:
@@ -390,7 +501,11 @@ class OrchestrateStore:
             return merged
 
     def update_conv(self, conv_id: str, **changes: Any) -> dict[str, Any]:
-        with self._lock:
+        # Cross-process read-modify-write of the WHOLE state.json root. The gateway writes this on
+        # every hook; the CLI writes it on every command. Both hold only a process-local RLock, so a
+        # lost update drops every conversation the other process wrote in the window. Measured
+        # 4 processes x 25: 25 of 100 conversations landed.
+        with self._cross_process_lock(), self._lock:
             root = self._load_root()
             canon = root["aliases"].get(conv_id, conv_id)
             state = self._default_conv()
@@ -403,7 +518,7 @@ class OrchestrateStore:
             return dict(state)
 
     def reset_conv(self, conv_id: str) -> dict[str, Any]:
-        with self._lock:
+        with self._cross_process_lock(), self._lock:
             root = self._load_root()
             canon = root["aliases"].get(conv_id, conv_id)
             fresh = self._default_conv()
@@ -414,17 +529,21 @@ class OrchestrateStore:
     def _load_budget(self) -> dict[str, Any]:
         data = self._read_json(
             self._budget_path,
-            {"daily": {}, "weekly": {}, "total": 0, "tier_requests": {}, "tier_requests_month": {}},
+            {"daily": {}, "weekly": {}, "total": 0, "tier_requests": {},
+             "tier_requests_day": {}, "tier_requests_month": {}},
         )
         data.setdefault("daily", {})
         data.setdefault("weekly", {})
         data.setdefault("total", 0)
         data.setdefault("tier_requests", {})
+        # `tier_requests_day` was never defaulted here, so a budget.json written before the daily
+        # bucket existed had no such key and every read of it went through `data.get(...)` directly.
+        data.setdefault("tier_requests_day", {})
         data.setdefault("tier_requests_month", {})
         # Same null-vs-missing trap: a literal `null` in budget.json used to raise AttributeError
         # from budget_status / record_sol_spend on every call.
-        for key in ("daily", "weekly", "tier_requests", "tier_requests_month"):
-            if not isinstance(data.get(key), dict):
+        for key in ("daily", "weekly", "tier_requests", "tier_requests_day", "tier_requests_month"):
+            if not isinstance(data.get(key), Mapping):
                 data[key] = {}
         return data
 
@@ -531,36 +650,80 @@ class OrchestrateStore:
                 out[str(tier)] = _as_int(bucket.get(tier, 0))
             return out
 
-    def month_tier_usage(self, month: str | None = None) -> dict[str, int]:
-        """Per-tier request counts for a billing cycle (default: the current one).
+    def month_tier_usage(self, month: str | None = None, period: str | None = None) -> dict[str, int]:
+        """Per-tier request counts for one window (default: the current billing cycle).
 
         The counters are keyed by month, and the cycle containing a date belongs to the month it
         started in — so a request on Dec 5 counts under `2026-12`, whose cycle began on the 4th.
+
+        ``period`` selects WHICH counter. `reserve_tier_slot(period="day")` writes
+        ``tier_requests_day`` keyed by date, and this reader only ever looked at
+        ``tier_requests_month`` — so a daily-capped tier wrote 3 reservations and the read side
+        reported 0 forever. Measured with cap=3: three grants, the fourth correctly refused, and
+        `quota_status("flint", 3)` still said used=0, exhausted=False. The gate then believed a
+        spent tier was fresh. Defaults to ``"month"`` so existing monthly callers are unchanged.
+
+        This returns EVERY tier, so it cannot resolve a single tier's window on its own — a caller
+        that knows it (`quota_status`) passes it. `month` is only the BUCKET KEY: with
+        ``period="day"`` it is a ``YYYY-MM-DD`` date, otherwise a ``YYYY-MM`` cycle. Defaulting to
+        the monthly window keeps every existing monthly caller unchanged.
         """
+        daily = _is_daily(period or "month")
+        bucket_key = month or (_day_key() if daily else _month_key())
+        field = "tier_requests_day" if daily else "tier_requests_month"
         with self._lock:
             data = self._load_budget()
-            raw = data["tier_requests_month"].get(month or _month_key(), {})
-            return {str(k): int(v) for k, v in (raw or {}).items()} if isinstance(raw, dict) else {}
+            raw = data.get(field)
+            raw = raw.get(bucket_key, {}) if isinstance(raw, Mapping) else {}
+            # `_as_int`, not `int`: this was the LAST bare conversion left in the module, and it
+            # raised ValueError on a single ill-typed tier count — the exact failure `_as_int` was
+            # added to remove everywhere else. quota_status() calls this, and quota_status is on the
+            # gate's hot path, so one corrupt byte here refused every task for the whole tier.
+            return {str(k): _as_int(v) for k, v in (raw or {}).items()} if isinstance(raw, Mapping) else {}
 
-    def quota_status(self, tier: str, cap: int, month: str | None = None) -> dict[str, Any]:
-        """Read-only view of one tier's allowance for the current billing cycle."""
-        mk = month or _month_key()
-        used = self.month_tier_usage(mk).get(tier, 0)
+    def quota_status(self, tier: str, cap: int, month: str | None = None,
+                     period: str | None = None) -> dict[str, Any]:
+        """Read-only view of one tier's allowance for its OWN window.
+
+        ``period`` defaults to the tier's CONFIGURED window (`settings.free_tier_cap_period`), not
+        to ``"month"``. That default is the whole bug: `reserve_tier_slot(period="day")` writes
+        `tier_requests_day`, and a reader that assumed month reported used=0/exhausted=False for a
+        tier that had actually spent its day. Measured with cap=3: the fourth reservation was
+        correctly refused while this returned used=0, resets=2027-01-04. `_next_overflow_tier` reads
+        this to pick an alternative, so it rerouted onto a tier already spent today.
+
+        Pass ``period`` explicitly to override; ``"month"`` restores the old behaviour for a caller
+        that still keeps everything in the monthly bucket.
+        """
+        # The SUPPLIED KEY decides the window shape when one is given: `2027-01` addresses a monthly
+        # bucket, `2027-01-04` a daily one. Only fall back to the tier's configured window when the
+        # caller names no bucket at all. Without this, `quota_status("flint", 10, month="2027-01")`
+        # read the DAILY bucket for a month key and returned resets="" (an unparseable day key).
+        if month:
+            daily = _is_daily_key(month)
+        else:
+            daily = _is_daily(period if period is not None else _default_period_for(tier))
+        if period is None:
+            period = "day" if daily else "month"
+        key = month or (_day_key() if daily else _month_key())
+        used = self.month_tier_usage(key, "day" if daily else "month").get(tier, 0)
         capped = cap > 0
         remaining = max(0, cap - used) if capped else None
         return {
             "tier": tier,
-            "month": mk,
+            "month": key,
+            "period": "day" if daily else "month",
+            "bucket": key,
             "used": used,
             "cap": cap,
             "capped": capped,
             "remaining": remaining,
             "exhausted": bool(capped and used >= cap),
-            "resets": _month_start_after(mk),
+            "resets": _day_start_after(key) if daily else _month_start_after(key),
         }
 
     def reserve_tier_slot(self, tier: str, cap: int, month: str | None = None,
-                          period: str = "month") -> dict[str, Any]:
+                          period: str | None = None) -> dict[str, Any]:
         """Atomically claim one request against a tier's allowance for *period*.
 
         Read-compare-increment happens under BOTH an in-process RLock and a cross-process file lock,
@@ -576,7 +739,18 @@ class OrchestrateStore:
         dispatch failed before reaching the provider) still counts, because retries of failed
         tasks genuinely consume provider requests.
         """
-        daily = str(period or "month").strip().lower() in ("day", "daily", "24h")
+        # None means "whatever this tier is actually metered over". Defaulting the WRITER to month
+        # while the READER defaulted to the tier's configured window was a split-brain: measured,
+        # reserve_tier_slot("flint", 3) booked into tier_requests_month while quota_status read
+        # tier_requests_day and reported used=0, so the cap never appeared to fill.
+        # The BUCKET KEY and the FIELD must agree, so the key's shape decides when one is supplied:
+        # `{"month": "2026-12"}` was written into `tier_requests_day` when the TIER's period defaulted
+        # to day, so a month-keyed reservation landed in the daily map while `quota_status(month=...)`
+        # read the monthly map and saw nothing.
+        if month:
+            daily = _is_daily_key(month)
+        else:
+            daily = _is_daily(period if period is not None else _default_period_for(tier))
         bucket_key = (month or (_day_key() if daily else _month_key()))
         store_field = "tier_requests_day" if daily else "tier_requests_month"
         with self._cross_process_lock(), self._lock:
@@ -591,7 +765,12 @@ class OrchestrateStore:
             else:
                 bucket = dict(bucket)
             months[bucket_key] = bucket          # ensure it is a mutable dict we can write into
-            used = _as_int(bucket.get(tier, 0))
+            # `_cap_as_int`, NOT `_as_int`: this is the one read where a corrupt value must fail
+            # CLOSED. `_as_int` yields 0 for unreadable input, which is right for a bookkeeping
+            # counter and wrong here — measured, `tier_requests_month: {"2026-12": {"flint": "1000+"}}`
+            # was read as 0 and granted a fresh 1000 requests. Unreadable means "we do not know how
+            # much is left", and the only safe assumption against a provider cap is that none is.
+            used = _cap_as_int(bucket.get(tier), cap)
             capped = cap > 0
             granted = (not capped) or used < cap
             if granted:
@@ -711,6 +890,13 @@ class OrchestrateStore:
                 "tier_requests": {} if include_tiers else existing.get("tier_requests", {}),
                 # Never reset by this command: it mirrors provider-side monthly usage.
                 "tier_requests_month": existing.get("tier_requests_month", {}),
+                # Nor this one. `tier_requests_day` is the SAME kind of record for the tiers capped
+                # per DAY (flint, beam). Rebuilding the payload without it silently restored their
+                # allowance: a routine `/orchestrate budget reset` on a day that had already spent
+                # 900 of 1000 put flint back to 0/1000 and the next 900 requests overshot the quota
+                # the provider had already metered. The monthly key was fixed for exactly this; the
+                # daily key was added later and reintroduced the bug.
+                "tier_requests_day": existing.get("tier_requests_day", {}),
             }
             self._write_json_atomic(self._budget_path, payload)
 

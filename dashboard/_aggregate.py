@@ -16,6 +16,7 @@ import calendar
 import datetime as dt
 import json
 import os
+import re
 import time
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
@@ -550,7 +551,10 @@ def _splice_top_level_map(raw: str, name: str, mapping: dict[str, Any]) -> str:
     import yaml as _yaml
 
     lines = raw.splitlines(keepends=True)
-    start = next((i for i, ln in enumerate(lines) if ln.rstrip() == f"{name}:"), None)
+    # A trailing comment is still the header: `auxiliary:  # routes` was not matched, so the append
+    # path ran and the file ended up with TWO `auxiliary:` keys — the first silently dead.
+    header = re.compile(rf"^{re.escape(name)}\s*:\s*(#.*)?$")
+    start = next((i for i, ln in enumerate(lines) if header.match(ln.rstrip("\r\n"))), None)
     if start is None:
         # Absent: append the section rather than refusing — the key is legitimate and simply unset.
         dumped = _yaml.safe_dump({name: mapping}, sort_keys=True, default_flow_style=False,
@@ -561,7 +565,16 @@ def _splice_top_level_map(raw: str, name: str, mapping: dict[str, Any]) -> str:
     end = len(lines)
     for i in range(start + 1, len(lines)):
         ln = lines[i]
-        if ln.strip() and (len(ln) - len(ln.lstrip())) == 0:
+        stripped = ln.strip()
+        if not stripped:
+            continue
+        # A COMMENT at column 0 is NOT the end of the section. Stopping there truncated `auxiliary:`
+        # at its first comment, so the new block was inserted ABOVE the live one, safe_load resolved
+        # to the OLD values, and the caller still reported {"ok": true}. A green save that changes
+        # nothing is worse than a visible failure.
+        if stripped.startswith("#"):
+            continue
+        if (len(ln) - len(ln.lstrip())) == 0:
             end = i
             break
     dumped = _yaml.safe_dump({name: mapping}, sort_keys=True, default_flow_style=False,

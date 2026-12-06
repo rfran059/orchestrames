@@ -6,6 +6,7 @@ import hashlib
 import http.server
 import json
 import os
+import pathlib
 import re
 import shutil
 import socketserver
@@ -5343,6 +5344,224 @@ class TestTelemetryHygiene(unittest.TestCase):
         self.assertIsNotNone(detect_high_risk("rotate the production api key now", pats))
         self.assertIsNone(detect_high_risk("add a note about the authorization header", pats))
         self.assertIsNone(detect_high_risk("update the release notes", pats))
+
+
+
+
+class AuditFollowUpTests(unittest.TestCase):
+    """Defects an adversarial review found in the previous round of fixes.
+
+    Each test names the measured behaviour it prevents, because every one of these was a SILENT
+    failure: a wrong number in a view, a bypass the gate did not see, or a legit action refused.
+    """
+
+    def setUp(self) -> None:
+        self.tmp = pathlib.Path(tempfile.mkdtemp(dir=str(pathlib.Path(tempfile.gettempdir()))))
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_quota_status_reads_the_window_the_cap_is_measured_over(self) -> None:
+        """A daily cap reported from the monthly bucket said 0 used and NOT exhausted.
+
+        Measured: after four reservations against cap=3, `quota_status` returned used=0,
+        exhausted=False. `_next_overflow_tier` trusts that, so it picked a tier that was already
+        spent and the overflow reroute failed at the provider.
+        """
+        root = str(pathlib.Path(__file__).resolve().parent.parent)
+        if root not in sys.path:
+            sys.path.insert(0, root)
+        from orchestrate.store import OrchestrateStore
+
+        st = OrchestrateStore(data_dir=str(self.tmp))
+        for _ in range(3):
+            st.reserve_tier_slot("flint", 3, period="day")
+        fourth = st.reserve_tier_slot("flint", 3, period="day")
+        self.assertFalse(fourth["granted"], "the 4th reservation must be refused against a cap of 3")
+
+        qs = st.quota_status("flint", 3, period="day")
+        self.assertEqual(qs["used"], 3, "a daily-capped tier must report its DAY usage")
+        self.assertTrue(qs["exhausted"], "3/3 today is exhausted")
+        self.assertEqual(st.quota_status("flint", 3, period="month")["used"], 0,
+                         "the monthly window must not see the daily reservations")
+
+    def test_corrupt_cap_counter_fails_closed(self) -> None:
+        """An unreadable spent-count must not be read as ZERO.
+
+        `tier_requests_month: {"2026-12": {"flint": "1000+"}}` was read as 0, so a fresh 1000
+        requests were granted and 999 reported remaining. Against a provider cap that spends quota
+        the user does not have.
+        """
+        root = str(pathlib.Path(__file__).resolve().parent.parent)
+        if root not in sys.path:
+            sys.path.insert(0, root)
+        from orchestrate.store import OrchestrateStore
+
+        st = OrchestrateStore(data_dir=str(self.tmp))
+        # The corrupt value must sit in the bucket this tier ACTUALLY reads. flint is capped per
+        # DAY, so writing `tier_requests_month` puts the junk somewhere nothing looks — the test
+        # would then "pass" against fail-open behaviour because the read never happened at all.
+        day = time.strftime("%Y-%m-%d")
+        (self.tmp / "budget.json").write_text(
+            json.dumps({"tier_requests_day": {day: {"flint": "1000+"}}}), encoding="utf-8")
+        res = st.reserve_tier_slot("flint", 1000)
+        self.assertEqual(res["period"], "day", "flint is a daily-capped tier")
+        self.assertFalse(res["granted"],
+                         "an unreadable counter must assume the cap is spent, not reset it")
+        self.assertGreaterEqual(res["used"], 1000)
+
+        # The same junk in the bucket a MONTHLY tier reads must also fail closed there.
+        (self.tmp / "budget.json").write_text(
+            json.dumps({"tier_requests_month": {time.strftime("%Y-%m"): {"deepseek": "9e9+"}}}),
+            encoding="utf-8")
+        res = st.reserve_tier_slot("deepseek", 500, period="month")
+        self.assertFalse(res["granted"], "unreadable must fail closed on any period")
+
+    def test_non_finite_counters_degrade_instead_of_raising(self) -> None:
+        """`int(inf)` raises OverflowError, which `except ValueError` does not catch.
+
+        `json.loads('{"total": 1e999}')` produces inf, so one such byte re-bricked
+        on_pre_llm_call on EVERY turn — the exact failure the coercion was added to prevent.
+        """
+        root = str(pathlib.Path(__file__).resolve().parent.parent)
+        if root not in sys.path:
+            sys.path.insert(0, root)
+        from orchestrate import rules, store
+
+        for value in (float("inf"), float("-inf"), float("nan"), "1e999", "inf", "-inf"):
+            self.assertEqual(rules._coerce_counter(value), 0, f"rules: {value!r}")
+            self.assertEqual(store._as_int(value), 0, f"store: {value!r}")
+
+        from orchestrate.settings import load_settings
+
+        for field in ("consecutive_failures", "stop_count"):
+            conv = {"lane": "high", "conversation_id": "c1", field: float("inf")}
+            try:
+                rules.build_turn_context(conv, {}, load_settings(None), True)
+            except Exception as exc:                      # noqa: BLE001 - the assertion
+                self.fail(f"build_turn_context raised on {field}=inf: {type(exc).__name__}")
+
+    def test_rebase_exec_attached_payloads_are_gated_and_other_tools_are_not(self) -> None:
+        """`git rebase -x"CMD"` ran ungateed, while `rg -x "git commit"` demanded a release.
+
+        Both directions were wrong and both were live: the attached form commits with no verdict,
+        and merely SEARCHING for the words "git commit" was blocked as a commit.
+        """
+        root = str(pathlib.Path(__file__).resolve().parent.parent)
+        if root not in sys.path:
+            sys.path.insert(0, root)
+        from orchestrate import rules
+
+        gated = (
+            'git rebase -x"git commit --allow-empty -m X" HEAD~2',
+            "git rebase -x'git commit --amend' HEAD~3",
+            'git rebase -x "git commit --amend" HEAD~3',
+            'git rebase --exec "git commit --amend" HEAD~3',
+            'git rebase --exec="git commit --amend" HEAD~3',
+            "git -C /tmp/x rebase -x'git commit -am y' HEAD~2",
+        )
+        for cmd in gated:
+            self.assertTrue(rules.is_git_commit(cmd, ""), f"payload ran ungateed: {cmd}")
+
+        allowed = (
+            'rg -x "git commit" docs/',
+            'grep -x "git commit" CHANGELOG.md',
+            'grep -x git docs/notes.md',
+            'git rebase -x"npm test" HEAD~2',
+            "git status",
+        )
+        for cmd in allowed:
+            self.assertFalse(rules.is_git_commit(cmd, ""),
+                             f"read-only command blocked as a commit: {cmd}")
+
+    def test_push_cannot_target_a_different_repository_by_any_prefix(self) -> None:
+        """Six spellings selected another repo and were authorized.
+
+        `-C <other>` was stripped and discarded; `-C B -C .` kept only the last (git applies them
+        cumulatively); a relative `-C` was resolved against the released repo instead of the cwd;
+        `--git-dir` was discarded the same way; and a value-taking global option shifted the parse
+        so the push was never inspected at all.
+        """
+        repo = str(pathlib.Path(__file__).resolve().parent.parent)
+        if repo not in sys.path:
+            sys.path.insert(0, repo)
+        from orchestrate import gitstate, rules
+
+        base = pathlib.Path(self.tmp) / "base"
+        base.mkdir()
+
+        def make(name: str) -> pathlib.Path:
+            q = base / name
+            q.mkdir()
+            for args in (("init", "-q", "-b", "main"), ("config", "user.email", "t@t.t"),
+                         ("config", "user.name", "t")):
+                subprocess.run(["git", *args], cwd=str(q), check=True, capture_output=True)
+            (q / "f.txt").write_text(name + "\n", encoding="utf-8")
+            subprocess.run(["git", "add", "-A"], cwd=str(q), check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-qm", "c"], cwd=str(q), check=True, capture_output=True)
+            subprocess.run(["git", "remote", "add", "origin", "https://example.com/r.git"],
+                           cwd=str(q), check=True, capture_output=True)
+            return q
+
+        released = make("A")
+        other = make("B")
+        sha = gitstate.rev_parse_head(str(released))[:12]
+        cwd = os.getcwd()
+        os.chdir(str(base))          # a gateway cwd, i.e. the released repo's PARENT
+        try:
+            refused = (
+                f"git -C {other} push origin main",
+                f"git -C {other} -C . push origin main",
+                "git -C . push origin main",
+                f'git --git-dir="{other}/.git" push origin main',
+                f"git --git-dir {other}/.git push origin main",
+                "git --namespace evil push --force origin main",
+            )
+            for cmd in refused:
+                self.assertIsNotNone(
+                    rules.push_authorization_problem(cmd, str(released), sha),
+                    f"a push of a DIFFERENT repository was authorized: {cmd}")
+
+            allowed = (
+                f"git -C {released} push origin main",
+                "git -C A push origin main",
+                "git push origin main",
+            )
+            for cmd in allowed:
+                self.assertIsNone(
+                    rules.push_authorization_problem(cmd, str(released), sha),
+                    f"a legitimate push was refused: {cmd}")
+        finally:
+            os.chdir(cwd)
+
+    def test_an_aux_write_lands_even_when_the_section_has_comments(self) -> None:
+        """A column-0 comment under `auxiliary:` truncated the section and the write vanished.
+
+        The splice stopped at the first non-indented line, so the new block went ABOVE the live one,
+        safe_load resolved to the OLD values, and the caller still reported {"ok": true}. A green
+        save that changes nothing is worse than a visible failure.
+        """
+        root = str(pathlib.Path(__file__).resolve().parent.parent)
+        if root not in sys.path:
+            sys.path.insert(0, root)
+        import yaml
+        from orchestrate.dashboard import _aggregate as agg
+
+        new_section = {"approval": {"provider": "commandcode", "model": "deepseek/x"},
+                       "compression": {"provider": "commandcode", "model": "stealth/y"}}
+        cases = (
+            "m: 1\nauxiliary:\n# which judge\n  approval:\n    provider: auto\n\nother: 2\n",
+            "m: 1\nauxiliary:  # routes\n  approval:\n    provider: auto\nother: 2\n",
+            "m: 1\nauxiliary:\n  # approval: old\n  compression:\n    provider: auto\nother: 2\n",
+        )
+        for raw in cases:
+            out = agg._splice_top_level_map(raw, "auxiliary", new_section)
+            parsed = yaml.safe_load(out)
+            self.assertEqual(parsed.get("auxiliary", {}).get("compression", {}).get("model"),
+                             "stealth/y", f"the write was discarded for input: {raw!r}")
+            self.assertEqual(parsed.get("m"), 1, "unrelated keys must survive")
+            self.assertEqual(out.count("auxiliary:"), 1,
+                             "a trailing comment must not produce a duplicate section header")
 
 
 if __name__ == "__main__":
