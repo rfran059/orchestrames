@@ -294,9 +294,27 @@ class OrchestrateRuntime:
         cmd: str,
         settings: OrchestrateSettings,
     ) -> dict[str, Any] | None:
-        """Authorize a commit or push against the exact reviewed tree and the exact commit."""
+        """Authorize a commit or push against the exact reviewed tree and the exact commit.
+
+        A COMMAND CAN BE BOTH, and both halves must be checked. `git commit -m x && git push` is one
+        command string that commits AND pushes; this function used to branch on `is_push` alone, so
+        that composite took the push branch and never ran the commit checks — no plan gate, no
+        index-vs-worktree divergence check, no fingerprint comparison against the release. An
+        unreviewed staged change could be committed and pushed by joining the two commands with
+        `&&`. Measured: `is_git_push("git commit -m 'x' && git push")` is True while
+        `is_git_commit` is also True.
+
+        So: run the commit checks whenever the command commits, and the push checks whenever it
+        pushes. `git push` alone commits nothing and skips the commit half, as before.
+        """
         is_push = rules.is_git_push(cmd, settings.shell_wrapper_pattern)
+        is_commit = rules.is_git_commit(cmd, settings.shell_wrapper_pattern)
         repo_hint = conv.get("release_repo_path")
+
+        if is_commit:
+            problem = self._commit_gate_problem(conv_id, conv, cmd, settings, repo_hint)
+            if problem is not None:
+                return problem
 
         if is_push:
             approved_sha = str(conv.get("push_approved_sha") or "")
@@ -344,6 +362,21 @@ class OrchestrateRuntime:
                     return {"action": "block", "message": msg}
             return None
 
+        return self._commit_gate_problem(conv_id, conv, cmd, settings, repo_hint)
+
+    def _commit_gate_problem(
+        self,
+        conv_id: str,
+        conv: dict[str, Any],
+        cmd: str,
+        settings: OrchestrateSettings,
+        repo_hint: str | None,
+    ) -> dict[str, Any] | None:
+        """The COMMIT half of the release gate: nothing here may be skipped by a composite command.
+
+        Every check below answers "is the tree being committed the tree that was reviewed?" A push
+        moves an already-blessed commit, so these run only where a command actually commits.
+        """
         release_fp = conv.get("release_fingerprint")
         if conv.get("release_verdict") != "release" or not release_fp:
             msg = (
@@ -780,7 +813,10 @@ class OrchestrateRuntime:
         current = conv.get("lane", "standard")
 
         if current == "high" and target != "high":
-            if not self.store.is_unlocked() and not conv.get("committed_after_release"):
+            # The unlock is PER CONVERSATION (`is_conv_unlocked`). `is_unlocked()` is a deprecated
+            # compatibility shim hard-wired to return False, so reading it here made the documented
+            # "unlock, then leave high" flow impossible: the gate could never open.
+            if not self.store.is_conv_unlocked(conv_id) and not conv.get("committed_after_release"):
                 return json.dumps(
                     {
                         "ok": False,

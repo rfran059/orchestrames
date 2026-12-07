@@ -116,14 +116,6 @@ _BASE_ROUTE_KEYS = (
     "configured_model",
 )
 
-#: Minimum lifetime for an admission claim, in seconds.
-#:
-#: A configured `basalt_probe_ttl_s` of 0 means "do not let a claim outlive this call", NOT "do not
-#: track". Skipping the record made a burst unable to count its own members, so the hard ceiling and
-#: qwen4/swift exclusivity were unenforceable at exactly the moment they matter. This floor keeps that
-#: window measured without holding a lane.
-_MIN_ADMISSION_TTL_S = 0.75
-
 
 class OrchestrateDelegationProvider(DelegationProvider):
     """Routes delegate_task children across local (live-probed), flint, beam, and deepseek; never exposes Sol."""
