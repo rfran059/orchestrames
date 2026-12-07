@@ -77,6 +77,22 @@ class LargeUntrackedFileFingerprintTests(unittest.TestCase):
         self.assertIn("value = 42", snap.diff_text,
                       "files under the inline limit must still be shown to the judge")
 
+    def test_more_than_twenty_untracked_files_says_so(self) -> None:
+        """A capped listing must announce the remainder instead of looking complete.
+
+        `truncated` stays False for this case — the DIFF was not cut, only the untracked listing —
+        so the marker is the judge's only signal that files are missing from the review.
+        """
+        for i in range(25):
+            (self.repo / f"f{i:02d}.py").write_text(f"v = {i}\n", encoding="utf-8")
+        snap = self._snap()
+        self.assertIn("f00.py", snap.diff_text)
+        self.assertNotIn("f24.py", snap.diff_text,
+                         "precondition: the listing is capped at 20 files")
+        self.assertIn("more untracked file", snap.diff_text,
+                      "an omitted remainder must be named, not silently dropped")
+        self.assertIn("5 more", snap.diff_text, "the count of omitted files must be exact")
+
 
 if __name__ == "__main__":
     unittest.main()

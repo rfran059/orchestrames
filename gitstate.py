@@ -368,7 +368,13 @@ def collect_snapshot(
     untracked = [p.strip() for p in untracked_proc.stdout.splitlines() if p.strip()]
     if untracked:
         ut_lines = ["### Untracked files"]
-        for rel in untracked[:20]:
+        # SAY WHEN THE LISTING IS PARTIAL. The cap keeps the review bounded, but a bare `[:20]`
+        # presented 20 of 25 files as if that were the whole change: the judge saw no marker, and
+        # `truncated` stays False because the diff itself was not cut. Naming the remainder is the
+        # difference between "this is the change" and "this is the start of the change".
+        shown = untracked[:20]
+        omitted = len(untracked) - len(shown)
+        for rel in shown:
             full = Path(repo_root) / rel
             try:
                 if full.is_file() and full.stat().st_size <= 8192:
@@ -399,6 +405,12 @@ def collect_snapshot(
                     ut_lines.append(f"--- new file: {rel} (binary or >8KB){digest}")
             except OSError:
                 ut_lines.append(f"--- new file: {rel} (unreadable)")
+        if omitted > 0:
+            ut_lines.append(
+                f"--- {omitted} more untracked file(s) not listed here "
+                f"(the listing is capped at {len(shown)}); their content is still covered by the "
+                f"fingerprint, but it is NOT reviewed"
+            )
         parts.append("\n".join(ut_lines))
 
     combined = "\n\n".join(parts)
