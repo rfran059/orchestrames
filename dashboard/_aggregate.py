@@ -17,6 +17,7 @@ import datetime as dt
 import json
 import os
 import re
+import sys
 import time
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
@@ -44,6 +45,35 @@ def normalize_billing(value: Any) -> str:
     cls = BILLING_ALIASES.get(cls, cls)
     return cls if cls in BILLING_CLASSES else "metered"
 
+
+def _event_alias(ev: Mapping[str, Any]) -> Any:
+    """Read a ledger event's alias, accepting the pre-rename `tier` field.
+
+    Every route event written before the tier->alias rename carries `tier`, not `alias`. Reading only
+    the new name made all 60 historical rows report as unattributed ('?') and raised a health warning
+    that looked like a bug in the ledger rather than a rename that had not been applied to old data.
+    """
+    val = ev.get("alias")
+    if val:
+        return val
+    return ev.get("tier")
+
+
+def _event_judge(ev: Mapping[str, Any]) -> str:
+    """The alias that judged a gate event: prefer `judge_alias`, fall back to `judge_tier`.
+
+    Historical gate events carry `judge_tier`; new ones `judge_alias`. Reading only
+    `judge_alias` and defaulting a missing value to "sol" counted historical events as
+    Sol calls even when they were judged by another alias.
+    """
+    val = ev.get("judge_alias")
+    if val:
+        return str(val)
+    val = ev.get("judge_tier")
+    if val:
+        return str(val)
+    return "sol"
+
 #: Advertised to the frontend so it can render edit affordances without guessing.
 #:
 #: Writes go through exactly one function, `apply_setting`, which validates against the CURRENT
@@ -57,28 +87,37 @@ SETTINGS_WRITE_INTENT = {
     ),
     "planned": [],
     "editable": [
-        # Role/tier/model edits. These change where work actually goes, and switching a model
-        # inside a tier is validated against the live /v1/models list for the local rig.
-        "tier_assignment",
-        "tier_model",
-        "tier_rename",
-        "free_tier_monthly_cap",
-        # offline_role_tiers is settable on its own; role_default_tiers is NOT, because it is only
-        # ever written together with it by `tier_assignment`. Advertising it separately promised a
+        # Role/alias/model edits. These change where work actually goes, and switching a model
+        # inside a alias is validated against the live /v1/models list for the local rig.
+        "alias_assignment",
+        "alias_model",
+        "alias_vision",
+        # How many parallel tasks an alias can serve. The local rig is not uniform any more —
+        # qwen4 is configured for 4, swift for 1 — and the operator must be able to change that
+        # without hand-editing config.yaml.
+        "alias_channels",
+        "alias_rename",
+        "route_disable",
+        "free_alias_monthly_cap",
+        # offline_role_aliases is settable on its own; role_default_aliases is NOT, because it is only
+        # ever written together with it by `alias_assignment`. Advertising it separately promised a
         # control that does not exist — and a role edited in one map only is the defect that
-        # `tier_assignment` exists to prevent.
-        "offline_role_tiers",
-        "free_tier_cap_overflow",
+        # `alias_assignment` exists to prevent.
+        "offline_role_aliases",
+        "free_alias_cap_overflow",
         "max_parallel_subagents",
         "local_context_window",
-        "default_tier",
+        # How much of a diff the release gate may review. Without it a large change cannot be
+        # released at all: the gate sees a truncated diff and refuses, naming this as the remedy.
+        "max_diff_chars",
+        "default_alias",
         "escalation",
         "telemetry.escalation_ladder",
         # --- routing / probe -------------------------------------------------
         "basalt_health_url",
         "basalt_probe_timeout_s",
         "basalt_probe_ttl_s",
-        "local_offline_tier",
+        "local_offline_alias",
         "pass_context_length_in_route",
         # --- allowance -------------------------------------------------------
         "sol_budget.per_day",
@@ -101,6 +140,9 @@ SETTINGS_WRITE_INTENT = {
         # the model first leaves a route pointing a Nous model at Command Code until the second
         # write lands, and a refused second write leaves it there permanently.
         "aux_route",
+        # R20: compaction model (provider + model) is user-settable, following the aux_route
+        # shape. Stored under top-level `auxiliary.compression`.
+        "compression_model",
         # --- tooling ---------------------------------------------------------
         "edit_tools",
         "shell_tools",
@@ -158,6 +200,37 @@ def _load_sibling_module(name: str) -> Any:
     spec.loader.exec_module(module)
     _SIBLING_MODULES[name] = module
     return module
+
+
+def _usage_store() -> Any:
+    """The plugin's store, so the dashboard mutates usage THROUGH the one owner of that file.
+
+    The dashboard reads telemetry from disk (it runs out of process), but a WRITE like renaming an
+    alias' usage must go through `store.OrchestrateStore` — it owns the cross-process lock and the
+    legacy-mirror discipline. Returns None when the store cannot be imported, and the caller reports
+    that rather than pretending the counters moved.
+    """
+    try:
+        import importlib.util
+
+        parent = Path(__file__).resolve().parent.parent
+        for path in (parent / "store.py", Path(__file__).resolve().parent.parent / "orchestrate" / "store.py"):
+            if path.exists():
+                name = "_orchestrate_dash_store"
+                if name in _SIBLING_MODULES:
+                    mod = _SIBLING_MODULES[name]
+                    return getattr(mod, "OrchestrateStore")(data_dir=data_dir())
+                spec = importlib.util.spec_from_file_location(name, path)
+                if spec is None or spec.loader is None:
+                    continue
+                mod = importlib.util.module_from_spec(spec)
+                sys.modules.setdefault(name, mod)
+                spec.loader.exec_module(mod)
+                _SIBLING_MODULES[name] = mod
+                return getattr(mod, "OrchestrateStore")(data_dir=data_dir())
+    except Exception:
+        return None
+    return None
 
 
 def _read_json(path: Path, default: Any) -> Any:
@@ -281,16 +354,19 @@ def _fmt_iso(ts: Any) -> str | None:
 
 DEFAULT_LADDER = ["qwen4", "flint", "beam", "deepseek"]
 
-# Sol is NOT a subagent tier: it is the single-shot judge reached through sol_plan / sol_check. It
+# Sol is NOT a subagent alias: it is the single-shot judge reached through sol_plan / sol_check. It
 # never receives a dispatch, so it produces no `route` event — which is why it was invisible in
 # Routes, absent from the Config ladder, and unranked in the role strip despite judging every gate
 # call. Declared once here and appended to the places that should show it.
-SOL_TIER = {
+SOL_ALIAS = {
     "name": "sol",
     "model": "gpt-6.2-sol",
     "provider": "openai-codex",
     "context_length": 1050000,
     "supports_vision": False,
+    # R23: vision is no longer a headline column, but the capability claim is retained as
+    # underlying data (`trust_supports_vision`) so the override + health checks keep working.
+    "trust_supports_vision": False,
     # Codex Plus plan: consumes plan allowance (weekly + 5-hour caps), no monetary value.
     "billing": "plan",
     "allowance_unit": "plan",
@@ -302,14 +378,14 @@ SOL_TIER = {
     ),
 }
 
-# Tier names that no longer exist, mapped to what they mean now. The ladder once had a single
-# `local` tier plus a separate `deep` tier. Historical ledger rows still carry those names, and
-# showing a retired name — or worse, counting it as an unknown-tier defect — misreports what
+# Alias names that no longer exist, mapped to what they mean now. The ladder once had a single
+# `local` alias plus a separate `deep` alias. Historical ledger rows still carry those names, and
+# showing a retired name — or worse, counting it as an unknown-alias defect — misreports what
 # happened.
 #
 # `deep` is the OLD NAME FOR DEEPSEEK, not another local slot. Mapping it to qwen4 (as this once
 # did) reclassified paid DeepSeek dispatches as free local work, which inflated the free share.
-LEGACY_TIER_NAMES: dict[str, str] = {
+LEGACY_ALIAS_NAMES: dict[str, str] = {
     "local": "qwen4",
     "deep": "deepseek",
     "qwen4x4": "qwen4",
@@ -320,20 +396,20 @@ LEGACY_TIER_NAMES: dict[str, str] = {
 LADDER_ORDER = ["qwen4", "swift", "flint", "beam", "deepseek", "local", "deep", "sol"]
 DEFAULT_OFFLINE = {"scout": "flint", "worker": "flint", "coder": "flint", "thinker": "beam"}
 
-# Online role intent, mirroring `settings.ROLE_DEFAULT_TIERS`. Duplicated rather than imported: the
+# Online role intent, mirroring `settings.ROLE_DEFAULT_ALIASES`. Duplicated rather than imported: the
 # dashboard runs in a process that may not have loaded the plugin package, and this module states
 # explicitly that it duplicates the plugin rather than importing it.
 # Roles that do not dispatch a child at all. Shown in the role strip so the judge is visible
 # alongside the workers, but never counted as a dispatch target.
 SOL_ROLES = ("judge",)
 
-DEFAULT_ROLE_TIERS = {
+DEFAULT_ROLE_ALIASES = {
     "scout": "qwen4", "worker": "qwen4", "coder": "qwen4",
     "thinker": "beam", "specialist": "deepseek", "reviewer": "deepseek",
 }
 DEFAULT_CAPS = {"flint": 1000, "beam": 1000}
 
-#: Default cap WINDOWS. Matches settings.DEFAULT_FREE_TIER_CAP_PERIOD.
+#: Default cap WINDOWS. Matches settings.DEFAULT_FREE_ALIAS_CAP_PERIOD.
 DEFAULT_CAPS_PERIOD: dict[str, str] = {"flint": "day", "beam": "day", "solar": "month"}
 
 
@@ -355,7 +431,7 @@ def _load_raw_config() -> dict[str, Any]:
 
     `hermes_cli.config.load_config_readonly` is what `__init__._read_ctx_config` uses, so the
     dashboard and the router read one source. Guessing `HERMES_HOME`/`~/.hermes` gave an empty
-    config (that directory holds no config.yaml), which made every configured tier look unknown.
+    config (that directory holds no config.yaml), which made every configured alias look unknown.
     """
     try:
         from hermes_cli.config import load_config_readonly  # type: ignore
@@ -419,6 +495,143 @@ def codex_allowance() -> dict[str, Any]:
     return out
 
 
+def _explicit_basalt_url(backend: Mapping[str, Any], aliases: list[Any]) -> str:
+    """The Basalt `/models` URL the CONFIG names, or "" when none is configured.
+
+    Deliberately separate from the reported `basalt_health_url`: that one falls back to the
+    documented default so the tab can show where a probe WOULD go. Probing that default would make
+    an unconfigured install — and every fixture in the suite — depend on whatever happens to be
+    listening on 8081, which is both a test-fragility and a licence to invent truth.
+    """
+    raw = str(backend.get("basalt_health_url") or "").strip()
+    if raw:
+        return raw
+    for row in aliases:
+        if not isinstance(row, Mapping):
+            continue
+        if "basalt" not in str(row.get("provider") or "").lower():
+            continue
+        health = str(row.get("health_url") or "").strip()
+        if health:
+            return health
+        base = str(row.get("base_url") or "").strip()
+        if base:
+            return base.rstrip("/") + "/models"
+    return ""
+
+
+def _basalt_url(backend: Mapping[str, Any], aliases: list[Any]) -> str:
+    """The URL to REPORT (configured, else the documented default)."""
+    return _explicit_basalt_url(backend, aliases) or "http://127.0.0.1:8081/v1/models"
+
+
+def _settings_module() -> Any:
+    """The plugin's `settings` module, however this file was loaded.
+
+    This module is imported both as `orchestrate.dashboard._aggregate` and standalone by absolute
+    path (no package parent), so the relative import is tried first and the absolute one second.
+    """
+    try:
+        from .. import settings as _settings  # type: ignore[import-not-found]
+
+        return _settings
+    except Exception:
+        try:
+            from orchestrate import settings as _settings  # type: ignore[import-not-found]
+
+            return _settings
+        except Exception:
+            return None
+
+
+def _served_models_from_endpoint(url: str) -> list[str]:
+    """Live model ids from the rig, through the plugin's ALREADY-CACHED catalogue.
+
+    Reuses `settings._catalogue` — the 15s hit cache and 8s negative-miss window that
+    `load_settings()` itself uses — rather than opening a second HTTP client with its own cache.
+    A second client would double the probe cost on the hot path and, worse, let the dashboard and
+    the router disagree about what the engine serves.
+
+    Never raises: an unreachable or unparseable endpoint returns `[]`, which callers report as
+    "could not verify" rather than inventing a list.
+    """
+    if not url:
+        return []
+    module = _settings_module()
+    if module is None:
+        return []
+    try:
+        ids, _windows = module._catalogue(str(url))
+    except Exception:
+        return []
+    return [str(m) for m in (ids or []) if m]
+
+
+_CONTEXT_SUFFIX = re.compile(r"-\d+[kKmM]$")
+
+
+def _served_stem(model_id: str) -> str:
+    """*model_id* with ONE trailing context token removed (`-512k`, `-1m`, `-65536`).
+
+    A Basalt quant id carries its context size as a trailing token, so that one token is the part
+    that changes on a re-provision. Removing exactly one keeps the architecture significant:
+    `qwen4-35b-a3b-512k` -> `qwen4-35b-a3b`, while `swift15-iq3_xxs-np8-65k` -> `swift15-iq3_xxs-np8`.
+    """
+    return _CONTEXT_SUFFIX.sub("", str(model_id or "").strip())
+
+
+def _nearest_served_model(model: str, served: list[str]) -> str | None:
+    """The served id *model* most likely MEANT, or None when nothing is close or it is ambiguous.
+
+    Two passes, in order of confidence:
+      1. the same architecture stem once a trailing context suffix is stripped — this is the
+         operator's own case, `qwen4-35b-a3b-512k` typed against a rig serving `qwen4-35b-a3b`;
+      2. `difflib` near-miss, for a typo that is not merely a suffix.
+
+    An ambiguous stem (two served ids sharing it) suggests NOTHING: guessing between them is how
+    work lands on a model nobody chose.
+    """
+    text = str(model or "").strip()
+    if not text or not served:
+        return None
+    stem = _served_stem(text)
+    same_stem = [m for m in served if _served_stem(m) == stem]
+    if len(same_stem) == 1:
+        return same_stem[0]
+    if len(same_stem) > 1:
+        return None
+    try:
+        import difflib
+
+        close = difflib.get_close_matches(text, list(served), n=1, cutoff=0.6)
+    except Exception:
+        close = []
+    return close[0] if close else None
+
+
+def _model_refusal(model: str, served: list[str], alias: str,
+                   served_from: str = "endpoint") -> dict[str, Any]:
+    """The refusal for an id the rig genuinely does not serve — with what to use instead.
+
+    The old text ("is not served by Basalt") told the operator nothing they did not already know,
+    which is useless in the one case it fires: they are CORRECTING a stale id and need to see the
+    list. So it carries the served ids, the nearest match, and says which one is wrong.
+    """
+    suggestion = _nearest_served_model(model, served)
+    message = (f"{model!r} is not served by Basalt, so every dispatch to alias {alias!r} would fail "
+               f"with HTTP 404. Served ids: {', '.join(served)}.")
+    if suggestion:
+        message += (f" Did you mean {suggestion!r}? The value being replaced is usually the stale "
+                    f"one: a trailing context token (like '-512k') that the endpoint does not use.")
+    else:
+        message += " No close match was found; copy an id exactly as listed above."
+    out: dict[str, Any] = {"ok": False, "error": message, "served_models": list(served),
+                           "served_from": served_from}
+    if suggestion:
+        out["suggestion"] = suggestion
+    return out
+
+
 def read_settings() -> dict[str, Any]:
     """Effective orchestration settings, read from config.yaml with the plugin's defaults.
 
@@ -433,24 +646,48 @@ def read_settings() -> dict[str, Any]:
     if isinstance(backends, Mapping) and isinstance(backends.get("orchestrate"), Mapping):
         backend = dict(backends["orchestrate"])
 
-    tiers = backend.get("tiers") if isinstance(backend.get("tiers"), list) else []
-    tier_rows = []
-    for t in tiers:
+    # BACK-COMPAT READ: `aliases` is the current key; `tiers` is what every config.yaml written
+    # before the tier->alias rename uses. Reading only the new name silently produced ZERO aliases
+    # on a perfectly good config, which made the Config tab blank and every role look dangling.
+    # Accept both, prefer the new one, and migrate the file on the next write.
+    raw_aliases = backend.get("aliases")
+    if not isinstance(raw_aliases, list):
+        raw_aliases = backend.get("tiers")
+    aliases = raw_aliases if isinstance(raw_aliases, list) else []
+    # Per-route enable/disable. A legacy config without the key reads as "every alias
+    # enabled": an empty list, never a phantom disable. De-duplicated, stable-ordered.
+    raw_disabled = backend.get("disabled_aliases")
+    disabled_aliases: list[str] = []
+    if isinstance(raw_disabled, (list, tuple)):
+        seen_disabled: set[str] = set()
+        for item in raw_disabled:
+            name = str(item).strip()
+            if name and name not in seen_disabled:
+                seen_disabled.add(name)
+                disabled_aliases.append(name)
+    disabled_set = set(disabled_aliases)
+    alias_rows = []
+    for t in aliases:
         if not isinstance(t, Mapping):
             continue
-        tier_rows.append({
-            "name": str(t.get("name") or ""),
+        name = str(t.get("name") or "")
+        alias_rows.append({
+            "name": name,
             "model": str(t.get("model") or ""),
             "provider": str(t.get("provider") or ""),
             "context_length": t.get("context_length"),
-            "supports_vision": bool(t.get("supports_vision", False)),
-            # Billed per request. Surfaced so the Config table can mark paid tiers and the split can
-            # be computed from the tiers themselves rather than a hardcoded list.
+            # R23: vision is NOT a headline per-alias column. The capability claim survives as
+            # underlying data (`trust_supports_vision`) so the override + health checks keep
+            # working, but `supports_vision` is deliberately NOT emitted here.
+            "trust_supports_vision": bool(t.get("trust_supports_vision",
+                                                t.get("supports_vision", False))),
+            # Billed per request. Surfaced so the Config table can mark paid aliases and the split can
+            # be computed from the aliases themselves rather than a hardcoded list.
             # Authoritative: "free" | "metered" | "plan". `paid` is kept as the coarse boolean the
             # existing UI already reads.
             "billing": normalize_billing(t.get("billing") or ("metered" if t.get("paid") else "unmetered")),
             # Anything that consumes ANY allowance is "paid" in the coarse sense the old boolean
-            # meant. Only unmetered tiers are truly free to use.
+            # meant. Only unmetered aliases are truly free to use.
             "paid": normalize_billing(t.get("billing")) not in UNMETERED_CLASSES
                     or bool(t.get("paid", False)),
             # Paid allowances are configured quotas, not derived: Command Code meters money,
@@ -464,11 +701,12 @@ def read_settings() -> dict[str, Any]:
             "weekly_allowance": t.get("weekly_allowance"),
             "window_5h_allowance": t.get("window_5h_allowance"),
             "description": str(t.get("description") or ""),
+            "disabled": name in disabled_set,
         })
 
     caps = dict(DEFAULT_CAPS)
-    if isinstance(backend.get("free_tier_monthly_cap"), Mapping):
-        for k, v in backend["free_tier_monthly_cap"].items():
+    if isinstance(backend.get("free_alias_monthly_cap"), Mapping):
+        for k, v in backend["free_alias_monthly_cap"].items():
             try:
                 caps[str(k)] = max(0, int(v))
             except (TypeError, ValueError):
@@ -477,35 +715,72 @@ def read_settings() -> dict[str, Any]:
     # The WINDOW each cap is measured over, not just its size. flint and beam are 1000 requests PER
     # DAY; omitting this made every consumer read them out of a monthly bucket.
     cap_period = dict(DEFAULT_CAPS_PERIOD)
-    if isinstance(backend.get("free_tier_cap_period"), Mapping):
-        for k, v in backend["free_tier_cap_period"].items():
+    if isinstance(backend.get("free_alias_cap_period"), Mapping):
+        for k, v in backend["free_alias_cap_period"].items():
             period = str(v or "").strip().lower()
             if period in ("day", "daily", "month", "monthly"):
                 cap_period[str(k)] = "day" if period.startswith("day") else "month"
 
     offline = dict(DEFAULT_OFFLINE)
-    if isinstance(backend.get("offline_role_tiers"), Mapping):
-        for k, v in backend["offline_role_tiers"].items():
+    if isinstance(backend.get("offline_role_aliases"), Mapping):
+        for k, v in backend["offline_role_aliases"].items():
             offline[str(k)] = str(v)
 
     # The ONLINE intent. Omitting it made the role strip compare every role against the offline
-    # fallback, so a coder correctly served by local Basalt was labelled "not the configured tier".
-    online = dict(DEFAULT_ROLE_TIERS)
-    if isinstance(backend.get("role_default_tiers"), Mapping):
-        for k, v in backend["role_default_tiers"].items():
+    # fallback, so a coder correctly served by local Basalt was labelled "not the configured alias".
+    online = dict(DEFAULT_ROLE_ALIASES)
+    if isinstance(backend.get("role_default_aliases"), Mapping):
+        for k, v in backend["role_default_aliases"].items():
             online[str(k)] = str(v)
+    else:
+        # Before the tier->alias rename these lived under `role_default_tiers`. Reading only the new
+        # key made the Config UI show built-in DEFAULTS for a legacy config, so a subsequent save
+        # wrote those defaults back over the operator's actual overrides.
+        _legacy_online = backend.get(_legacy_key_for("role_default_aliases") or "")
+        if isinstance(_legacy_online, Mapping):
+            for k, v in _legacy_online.items():
+                online[str(k)] = str(v)
+
+    # The OFFLINE fallbacks need the same treatment. A read that shows a built-in default for a role the
+    # operator configured makes the desktop SEND that default back on the next primary-role save, which
+    # overwrites the real legacy fallback even though the write path preserves other roles.
+    offline: dict[str, str] = {}
+    if isinstance(backend.get("offline_role_aliases"), Mapping):
+        for k, v in backend["offline_role_aliases"].items():
+            offline[str(k)] = str(v)
+    else:
+        _legacy_offline = backend.get(_legacy_key_for("offline_role_aliases") or "")
+        if isinstance(_legacy_offline, Mapping):
+            for k, v in _legacy_offline.items():
+                offline[str(k)] = str(v)
 
     models = raw.get("model") if isinstance(raw.get("model"), Mapping) else {}
+    # PROBE the rig for what it serves, through the plugin's cached catalogue. Narrow on purpose:
+    # only when the config NAMES a Basalt endpoint (see `_explicit_basalt_url`), so a fixture with
+    # no endpoint does not silently acquire a dependency on whatever listens on 8081.
+    basalt_url = _explicit_basalt_url(backend, aliases)
+    served_models = _served_models_from_endpoint(basalt_url)
+    served_source = "endpoint" if served_models else ("unavailable" if basalt_url else "unconfigured")
+    # R20: surface the compaction model (auxiliary.compression) read-side.
+    _aux_cfg = raw.get("auxiliary") if isinstance(raw.get("auxiliary"), Mapping) else {}
+    _comp = _aux_cfg.get("compression") if isinstance(_aux_cfg.get("compression"), Mapping) else {}
+    compression_provider = str(_comp.get("provider") or "")
+    compression_model = str(_comp.get("model") or "")
     return {
         "config_path": str(_config_path()),
+
         # Ask the FILE whether a config exists. `_load_raw_config` merges built-in defaults in when
         # the file is absent, so `bool(raw)` was always true and the view claimed to have read a
         # config it never had.
         "config_found": _config_path().exists(),
         "main_model": str((models or {}).get("default") or ""),
         "main_provider": str((models or {}).get("provider") or ""),
+        # R20: compaction model, surfaced read-side. `compression` keeps the full pair.
+        "compression_provider": compression_provider,
+        "compression_model": compression_model,
+        "compression": {"provider": compression_provider, "model": compression_model},
         "backend": str(deleg.get("backend") or "") if isinstance(deleg, Mapping) else "",
-        "default_tier": str(backend.get("default_tier") or ""),
+        "default_alias": str(backend.get("default_alias") or ""),
         "max_parallel_subagents": backend.get("max_parallel_subagents"),
         "local_context_window": backend.get("local_context_window"),
         # Probe and fallback knobs. Without these in the payload the Config tab can write them but
@@ -514,7 +789,7 @@ def read_settings() -> dict[str, Any]:
         "basalt_health_url": str(backend.get("basalt_health_url") or ""),
         "basalt_probe_timeout_s": backend.get("basalt_probe_timeout_s"),
         "basalt_probe_ttl_s": backend.get("basalt_probe_ttl_s"),
-        "local_offline_tier": str(backend.get("local_offline_tier") or ""),
+        "local_offline_alias": str(backend.get("local_offline_alias") or ""),
         "pass_context_length_in_route": backend.get("pass_context_length_in_route"),
         "edit_tools": list(backend.get("edit_tools") or []),
         "shell_tools": list(backend.get("shell_tools") or []),
@@ -523,24 +798,32 @@ def read_settings() -> dict[str, Any]:
         "telemetry": dict(backend.get("telemetry") or {}),
         "sol_budget_per_day": (backend.get("sol_budget") or {}).get("per_day"),
         "sol_budget_per_week": (backend.get("sol_budget") or {}).get("per_week"),
-        "free_tier_monthly_cap": caps,
-        "free_tier_cap_period": cap_period,
-        "free_tier_cap_overflow": str(backend.get("free_tier_cap_overflow") or ""),
-        "offline_role_tiers": offline,
-        "role_default_tiers": online,
+        "free_alias_monthly_cap": caps,
+        "free_alias_cap_period": cap_period,
+        "free_alias_cap_overflow": str(backend.get("free_alias_cap_overflow") or ""),
+        "offline_role_aliases": offline,
+        "role_default_aliases": online,
         "escalation_ladder": (backend.get("telemetry") or {}).get("escalation_ladder")
         or DEFAULT_LADDER,
         "escalation": backend.get("escalation") or {},
         "max_parallel_subagents": backend.get("max_parallel_subagents"),
-        # Sol is appended as a NON-SUBAGENT tier: it judges, it never receives a dispatch. Shown in
+        # Sol is appended as a NON-SUBAGENT alias: it judges, it never receives a dispatch. Shown in
         # the ladder so the paid side of the stack is visible, with `single_shot` explaining why it
         # has no monthly cap or role of its own.
-        # Sol is appended only alongside a real ladder: with no config, tier_rows is empty and
-        # appending it produced tiers == ['sol'], making every role look dangling.
-        "tiers": (tier_rows + [dict(SOL_TIER)]) if tier_rows else [],
-        "basalt_health_url": str(
-            backend.get("basalt_health_url") or "http://127.0.0.1:8081/v1/models"
-        ),
+        # Sol is appended only alongside a real ladder: with no config, alias_rows is empty and
+        # appending it produced aliases == ['sol'], making every role look dangling.
+        "aliases": (alias_rows + [dict(SOL_ALIAS, disabled=("sol" in disabled_set))]) if alias_rows else [],
+        "disabled_aliases": list(disabled_aliases),
+        "basalt_health_url": _basalt_url(backend, aliases) or "http://127.0.0.1:8081/v1/models",
+        # What the rig ACTUALLY serves. The Config view posts this list with every write, and
+        # omitting it made every local model edit blind: the browser sent `[]`, and the writer
+        # refused with "Cannot verify ... Basalt's model list is unavailable". The list comes from
+        # the plugin's own cached catalogue (settings._catalogue: 15s TTL, 8s negative window), not
+        # from a second HTTP client. An endpoint that is NOT explicitly configured yields `[]`
+        # rather than a probe of the built-in default, so a fixture or an unconfigured install
+        # cannot acquire a dependency on whatever happens to listen on 8081.
+        "served_models": served_models,
+        "served_models_source": served_source,
     }
 
 
@@ -734,12 +1017,53 @@ REMEDIES: dict[str, str] = {
 }
 
 
+def _strict_bool(raw: Any) -> tuple[bool | None, str]:
+    """Coerce a payload value to a strict boolean.
+
+    Only real booleans and the obvious 0/1 and true/false words are coercible; anything else
+    returns (None, reason) so the caller can reject it. A string 'false' MUST coerce to False:
+    treating it as truthy is how a text-only alias ends up receiving images and failing every
+    dispatch.
+    """
+    if isinstance(raw, bool):
+        return raw, ""
+    if isinstance(raw, int) and raw in (0, 1):
+        return bool(raw), ""
+    if isinstance(raw, str):
+        text = raw.strip().lower()
+        if text in ("true", "yes", "on", "1"):
+            return True, ""
+        if text in ("false", "no", "off", "0"):
+            return False, ""
+    return None, f"{raw!r} is not a boolean"
+
+
+def _legacy_key_for(new_key: str) -> str:
+    """The pre-rename config key that *new_key* replaced, or "" — read from settings' own table.
+
+    Imported lazily and defensively because this module is also loaded standalone by the render
+    harness, where a package-relative import fails. A migration that guesses its own key names is a
+    migration that silently does nothing.
+    """
+    try:
+        try:
+            from ..settings import LEGACY_KEY_RENAMES  # type: ignore[import-not-found]
+        except Exception:
+            from orchestrate.settings import LEGACY_KEY_RENAMES  # type: ignore[import-not-found]
+        for old, new in dict(LEGACY_KEY_RENAMES).items():
+            if new == new_key:
+                return str(old)
+    except Exception:
+        pass
+    return ""
+
+
 def apply_setting(key: str, value: Any,
                   payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """Validate and persist ONE orchestrate setting. The only write path in this plugin.
 
     Validation is deliberately strict and reads the CURRENT config, so a write cannot invent keys
-    or tiers that do not exist. Returns a structured result rather than raising, because the caller
+    or aliases that do not exist. Returns a structured result rather than raising, because the caller
     is an HTTP endpoint that must answer with a reason.
 
     `payload` carries request-scoped context that is NOT in config.yaml — currently the live
@@ -749,6 +1073,10 @@ def apply_setting(key: str, value: Any,
         return {"ok": False, "error": f"{key!r} is not editable",
                 "editable": sorted(_EDITABLE_KEYS)}
     payload = dict(payload or {})
+    # Filled in only by the `alias_model` branch: how the model id was verified, so the response can
+    # distinguish a live-verified save from an accepted-unverified one instead of leaving the caller
+    # to infer it from the absence of an error.
+    alias_model_meta: dict[str, Any] = {}
 
     path = _config_path()
     if not path.exists():
@@ -768,58 +1096,102 @@ def apply_setting(key: str, value: Any,
         if not isinstance(block, dict):
             return {"ok": False, "error": "orchestrate config block is not a mapping"}
         block = dict(block)
-        tier_names = {str(t.get("name")) for t in (block.get("tiers") or []) if t.get("name")}
-        block_tier_providers = {
+        # Same back-compat read as settings.load_settings: a config written before the rename has
+        # `tiers`, and the health checks must inspect the aliases that are ACTUALLY configured
+        # rather than reporting an empty ladder as healthy.
+        file_aliases = block.get("aliases")
+        if not isinstance(file_aliases, list) or not file_aliases:
+            legacy_aliases = block.get("tiers")
+            if isinstance(legacy_aliases, list) and legacy_aliases:
+                file_aliases = legacy_aliases
+        file_aliases = file_aliases if isinstance(file_aliases, list) else []
+        alias_names = {str(t.get("name")) for t in file_aliases if t.get("name")}
+        block_alias_providers = {
             str(t.get("name")): str(t.get("provider") or "")
-            for t in (block.get("tiers") or []) if t.get("name")
+            for t in file_aliases if t.get("name")
         }
 
         before = block.get(key)
 
-        if key in ("free_tier_monthly_cap",):
+        if key in ("free_alias_monthly_cap",):
             if not isinstance(value, Mapping):
-                return {"ok": False, "error": "free_tier_monthly_cap must be an object {tier: cap}"}
-            merged = dict(block.get("free_tier_monthly_cap") or {})
-            for tier, cap in value.items():
-                if str(tier) not in tier_names:
-                    return {"ok": False, "error": f"unknown tier {tier!r}",
-                            "configured": sorted(tier_names)}
+                return {"ok": False, "error": "free_alias_monthly_cap must be an object {alias: cap}"}
+            # Migrate the legacy key IN, then merge. Without this, a one-alias edit created a fresh
+            # `free_alias_monthly_cap` containing only that alias, and because the runtime prefers the
+            # new key WHOLESALE, every untouched `free_tier_monthly_cap` override was silently
+            # discarded (an operator's Beam cap of 25 quietly became the default). Partial edits must
+            # preserve the sibling values they did not mention.
+            legacy = block.get("free_tier_monthly_cap")
+            merged = dict(block.get("free_alias_monthly_cap") or {})
+            if isinstance(legacy, Mapping):
+                for la, lc in legacy.items():
+                    merged.setdefault(str(la), lc)
+            for alias, cap in value.items():
+                if str(alias) not in alias_names:
+                    return {"ok": False, "error": f"unknown alias {alias!r}",
+                            "configured": sorted(alias_names)}
                 try:
                     n = int(cap)
                 except (TypeError, ValueError):
-                    return {"ok": False, "error": f"cap for {tier!r} is not an integer"}
+                    return {"ok": False, "error": f"cap for {alias!r} is not an integer"}
                 if n < 0:
-                    return {"ok": False, "error": f"cap for {tier!r} must be >= 0 (0 = unlimited)"}
-                merged[str(tier)] = n
+                    return {"ok": False, "error": f"cap for {alias!r} must be >= 0 (0 = unlimited)"}
+                merged[str(alias)] = n
             block[key] = merged
 
-        elif key in ("offline_role_tiers", "role_default_tiers"):
+        elif key in ("offline_role_aliases", "role_default_aliases"):
             if not isinstance(value, Mapping):
-                return {"ok": False, "error": f"{key} must be an object {{role: tier}}"}
+                return {"ok": False, "error": f"{key} must be an object {{role: alias}}"}
             valid_roles = {"scout", "worker", "coder", "thinker", "specialist", "reviewer"}
             merged = dict(block.get(key) or {})
-            for role, tier in value.items():
+            # Use the plugin's OWN rename table. Guessing key names here is how a migration silently
+            # does nothing: a hand-written pair that does not match a real legacy key passes review and
+            # migrates nothing.
+            _legacy_key = _legacy_key_for(key)
+            if _legacy_key:
+                _legacy_map = block.get(_legacy_key)
+                if isinstance(_legacy_map, Mapping):
+                    for _lr, _la in _legacy_map.items():
+                        merged.setdefault(str(_lr), _la)
+            for role, alias in value.items():
                 if str(role) not in valid_roles:
                     return {"ok": False, "error": f"unknown role {role!r}",
                             "valid_roles": sorted(valid_roles)}
-                text = str(tier or "").strip()
+                text = str(alias or "").strip()
                 if text == "":
                     # "no fallback configured" must be expressible; storing "" would look like a
-                    # tier named empty and would fail the dangling-tier health check.
+                    # alias named empty and would fail the dangling-alias health check.
                     merged.pop(str(role), None)
                     continue
-                if text not in tier_names:
-                    return {"ok": False, "error": f"unknown tier {text!r} for role {role!r}",
-                            "configured": sorted(tier_names)}
+                if text not in alias_names:
+                    return {"ok": False, "error": f"unknown alias {text!r} for role {role!r}",
+                            "configured": sorted(alias_names)}
                 merged[str(role)] = text
             block[key] = merged
 
-        elif key == "free_tier_cap_overflow":
+        elif key == "free_alias_cap_overflow":
             text = str(value or "").strip()
-            if text and text not in tier_names:
-                return {"ok": False, "error": f"unknown overflow tier {text!r}",
-                        "configured": sorted(tier_names), "note": "empty string means refuse"}
+            if text and text not in alias_names:
+                return {"ok": False, "error": f"unknown overflow alias {text!r}",
+                        "configured": sorted(alias_names), "note": "empty string means refuse"}
             block[key] = text
+
+        elif key == "max_diff_chars":
+            # How much of a diff the release gate may REVIEW. When a change is larger, the gate sees a
+            # truncated diff and (correctly) refuses to release; the remedy it names is to raise this or
+            # split the change. It belongs here so the operator can unblock a large audit without
+            # hand-editing config.yaml.
+            try:
+                n = int(value)
+            except (TypeError, ValueError):
+                return {"ok": False, "error": "max_diff_chars must be an integer"}
+            from ..settings import MIN_MAX_DIFF_CHARS
+
+            if n < MIN_MAX_DIFF_CHARS:
+                return {"ok": False,
+                        "error": (f"max_diff_chars must be at least {MIN_MAX_DIFF_CHARS:,}; a lower "
+                                  f"cap guarantees the gate reviews a truncated change")}
+            block[key] = n
 
         elif key == "max_parallel_subagents":
             try:
@@ -839,11 +1211,11 @@ def apply_setting(key: str, value: Any,
                 return {"ok": False, "error": "local_context_window must be >= 1024"}
             block[key] = n
 
-        elif key == "default_tier":
+        elif key == "default_alias":
             text = str(value or "").strip()
-            if text not in tier_names:
-                return {"ok": False, "error": f"unknown tier {text!r}",
-                        "configured": sorted(tier_names)}
+            if text not in alias_names:
+                return {"ok": False, "error": f"unknown alias {text!r}",
+                        "configured": sorted(alias_names)}
             block[key] = text
 
         elif key == "basalt_health_url":
@@ -865,14 +1237,14 @@ def apply_setting(key: str, value: Any,
                 return {"ok": False, "error": f"{key} must be 0-3600 seconds"}
             block[key] = n
 
-        elif key == "local_offline_tier":
+        elif key == "local_offline_alias":
             text = str(value or "").strip()
-            if text and text not in tier_names:
-                return {"ok": False, "error": f"unknown tier {text!r}",
-                        "configured": sorted(tier_names)}
-            if text and str((block_tier_providers.get(text)) or "").lower().find("basalt") >= 0:
+            if text and text not in alias_names:
+                return {"ok": False, "error": f"unknown alias {text!r}",
+                        "configured": sorted(alias_names)}
+            if text and str((block_alias_providers.get(text)) or "").lower().find("basalt") >= 0:
                 return {"ok": False,
-                        "error": (f"{text!r} is a Basalt tier. This is the fallback used WHEN Basalt "
+                        "error": (f"{text!r} is a Basalt alias. This is the fallback used WHEN Basalt "
                                   "is down, so pointing it at Basalt reroutes onto the thing that "
                                   "just failed. Use a separate provider (flint/beam/deepseek).")}
             block[key] = text
@@ -898,7 +1270,7 @@ def apply_setting(key: str, value: Any,
             block[key] = names
 
         elif key.startswith("telemetry.") and key != "telemetry.escalation_ladder":
-            # escalation_ladder has its OWN branch below (it validates tier names and dedupe).
+            # escalation_ladder has its OWN branch below (it validates alias names and dedupe).
             # Without the exclusion this generic branch claimed it first and rejected the key,
             # because the ladder is a list and every scalar type check here refused it.
             # One branch for the whole telemetry map: every key is a scalar with an obvious type,
@@ -976,107 +1348,289 @@ def apply_setting(key: str, value: Any,
             aux_all = dict(file_cfg.get("auxiliary") or {})
             task_block = dict(aux_all.get(task) or {})
             task_block["provider"] = provider
+            # The persisted key is `model`. Writing "ml" here reported a successful save while the
+            # auxiliary model silently kept its old value, paired with the NEWLY saved provider — a
+            # corrupt pair the operator cannot see and the UI reports as saved.
             task_block["model"] = model
             aux_all[task] = task_block
             file_cfg["auxiliary"] = aux_all
             block["__aux_handled__"] = True
 
-        elif key == "tier_model":
-            # Swap the model inside an existing tier. Validated against what the provider actually
-            # serves when that list is reachable, because a tier pointing at a model id the server
-            # does not offer fails every dispatch to it instantly (HTTP 404) before any work starts —
-            # that is not a hypothesis, it killed three subagents in 1.4s.
+        elif key == "compression_model":
+            # R20: user-settable compaction model (provider + model). Follows the aux_route
+            # shape: provider and model are validated and written TOGETHER, top-level
+            # `auxiliary.compression`, so a half-applied write can never leave compaction
+            # pointed at a provider/model pair that does not exist.
             if not isinstance(value, Mapping):
-                return {"ok": False, "error": "tier_model must be an object {tier: model}"}
-            tiers = list(block.get("tiers") or [])
-            # The served list is not in config.yaml (it comes from the live probe), so it must be
-            # passed IN on the request rather than read from `settings` -- which does not exist in
-            # this function's scope. Without it we cannot tell a valid model id from a stale one,
-            # and a stale id 404s every dispatch to that tier.
-            served = [str(m) for m in (payload.get("served_models") or [])]
-            by_name = {str(t.get("name")): i for i, t in enumerate(tiers)}
-            for tier, model in value.items():
-                name = str(tier)
-                if name not in by_name:
-                    return {"ok": False, "error": f"unknown tier {name!r}",
-                            "configured": sorted(by_name)}
-                text = str(model or "").strip()
-                if not text:
-                    return {"ok": False, "error": f"model for {name!r} cannot be empty"}
-                idx = by_name[name]
-                provider = str(tiers[idx].get("provider") or "")
-                # The local rig is the case we CAN verify, so there we refuse anything not in its
-                # catalogue: a tier pointing at an absent model id fails every dispatch instantly
-                # with HTTP 404, which is how three subagents died in 1.4s. Cloud providers expose a
-                # catalogue far larger than we fetch here, so for those an unverified id is allowed
-                # and simply reported — refusing would make a legitimate model swap impossible.
-                is_local = "basalt" in provider.lower()
-                if is_local and served and text not in served:
+                return {"ok": False,
+                        "error": "compression_model must be an object {provider, model}"}
+            model = str(value.get("model") or "").strip()
+            if not model:
+                return {"ok": False,
+                        "error": "model cannot be empty: set an explicit model"}
+            provider_raw = value.get("provider")
+            aux_all = dict(file_cfg.get("auxiliary") or {})
+            current = dict(aux_all.get("compression") or {})
+            if provider_raw is None or str(provider_raw).strip() == "":
+                provider = str(current.get("provider") or "").strip()
+                if not provider:
+                    provider = "auto"
+            else:
+                provider = str(provider_raw).strip()
+                if not provider:
                     return {"ok": False,
-                            "error": f"{text!r} is not served by Basalt",
-                            "served_models": list(served)}
-                if is_local and not served:
-                    # We could not reach /v1/models, so we cannot tell a valid id from a typo. Saying
-                    # only "Basalt is not answering" blamed the server for what is usually a WRONG
-                    # ALIAS — a real case: `swift15-nvfp4-lamina-256k` does not exist, the server
-                    # does, and the message pointed the user at the wrong thing.
-                    return {"ok": False,
-                            "error": (f"Cannot verify {text!r}: Basalt's model list is unavailable "
-                                      "right now. This is usually a mistyped alias rather than a "
-                                      "down server — check the exact alias against /v1/models "
-                                      "before retrying."),
-                            "hint": "curl -s http://127.0.0.1:8081/v1/models"}
-                before_model = tiers[idx].get("model")
-                tiers[idx] = {**tiers[idx], "model": text}
-                block["tiers"] = tiers
-                if before_model == text:
-                    continue
-            block["tiers"] = tiers
+                            "error": "provider cannot be empty (use 'auto' to inherit)"}
+            if provider != "auto" and "/" not in model:
+                return {"ok": False,
+                        "error": (f"model {model!r} has no vendor prefix; provider {provider!r} "
+                                  "expects a fully-qualified id like 'vendor/model'")}
+            aux_all["compression"] = {"provider": provider, "model": model}
+            file_cfg["auxiliary"] = aux_all
+            block["__aux_handled__"] = True
 
-        elif key == "tier_rename":
-            # Renaming a tier is a MULTI-KEY change, not a text edit. The old name is referenced by
-            # default_tier, both role maps, the free-tier caps, the overflow target and the
-            # escalation ladder. Renaming only the tier leaves every one of those pointing at a name
+        elif key == "alias_model":
+            # Swap the model inside an existing alias, and optionally its provider. The Config UI
+            # sends {alias: name, provider: provider, model: model}; the legacy {aliasName: modelId}
+            # is still accepted so an old client keeps working.
+            if not isinstance(value, Mapping):
+                return {"ok": False,
+                        "error": "alias_model must be an object {alias: model} or {alias: provider?, model}"}
+            # Read the list the file ACTUALLY has (`tiers` before the rename), and write it back under
+            # the same key so an edit to a legacy config does not silently create a second block.
+            block_alias_key = "aliases" if isinstance(block.get("aliases"), list) and block.get("aliases") \
+                else ("tiers" if isinstance(block.get("tiers"), list) and block.get("tiers") else "aliases")
+            aliases = list(block.get(block_alias_key) or [])
+            # THE SERVER PROBES; THE BROWSER DOES NOT DECIDE. The posted list is request context
+            # and can be empty (it always was, before `read_settings()` exposed `served_models`),
+            # stale, or simply wrong. So the live catalogue is preferred and the payload is only a
+            # fallback when the probe cannot answer.
+            #
+            # DELIBERATE DECISION — an unverifiable id is ACCEPTED with a warning rather than
+            # refused. Refusing made the Config UI unusable exactly when an operator was correcting
+            # a stale id (the reported bug: "it says it cant do it and throws an error"), and an id
+            # we cannot check is no worse than the stale id already in the file. It is never
+            # silent: the response carries `warning` and `served_from: "none"`.
+            posted = [str(m) for m in (payload.get("served_models") or []) if str(m).strip()]
+            probed = _served_models_from_endpoint(
+                _explicit_basalt_url(block, aliases))
+            served = probed or posted
+            served_from = "endpoint" if probed else ("posted" if posted else "none")
+            by_name = {str(t.get("name")): i for i, t in enumerate(aliases)}
+
+            # One entry per alias name: {"model": text, "provider": text-or-None}. `provider` is only
+            # set for the new payload, so an omitted provider keeps the alias's current one.
+            edits: dict[str, dict[str, Any]] = {}
+            if "alias" in value or "model" in value or "provider" in value:
+                # New shape: a single {alias: name, provider?: str, model: model} entry.
+                if not ("alias" in value and "model" in value):
+                    return {"ok": False,
+                            "error": "alias_model must be an object {alias: name, model: model} "
+                                      "(provider is optional)"}
+                name = str(value.get("alias") or "").strip()
+                if not name:
+                    return {"ok": False, "error": "alias_model needs an alias name"}
+                if name not in by_name:
+                    return {"ok": False, "error": f"unknown alias {name!r}",
+                            "configured": sorted(by_name)}
+                model = str(value.get("model") or "").strip()
+                if not model:
+                    return {"ok": False, "error": f"model for {name!r} cannot be empty"}
+                provider_value = value.get("provider")
+                if provider_value is None or str(provider_value).strip() == "":
+                    # provider omitted: keep the alias's current provider.
+                    edits[name] = {"model": model, "provider": None}
+                else:
+                    provider = str(provider_value).strip()
+                    if not provider:
+                        return {"ok": False,
+                                "error": "provider cannot be empty (use 'auto' to inherit)"}
+                    edits[name] = {"model": model, "provider": provider}
+            else:
+                # Legacy shape: {aliasName: modelId}.
+                for alias, model in value.items():
+                    name = str(alias)
+                    if name not in by_name:
+                        return {"ok": False, "error": f"unknown alias {name!r}",
+                                "configured": sorted(by_name)}
+                    text = str(model or "").strip()
+                    if not text:
+                        return {"ok": False, "error": f"model for {name!r} cannot be empty"}
+                    edits.setdefault(name, {})["model"] = text
+            # Validate every edit BEFORE writing any: the file is spliced and written only after
+            # the whole payload is accepted, so a refused second alias leaves the file untouched.
+            warnings_out: list[str] = []
+            for name, edit in edits.items():
+                if name not in by_name:
+                    return {"ok": False, "error": f"unknown alias {name!r}",
+                            "configured": sorted(by_name)}
+                idx = by_name[name]
+                model = str(edit.get("model") or "").strip()
+                if not model:
+                    return {"ok": False, "error": f"model for {name!r} cannot be empty"}
+                provider = str(edit.get("provider") or (aliases[idx].get("provider") or "")).strip()
+                # Only a Basalt alias can be checked against Basalt's catalogue. A cloud provider's
+                # namespace is different entirely, so `deepseek/deepseek-v4-pro` is not "unserved"
+                # just because this rig does not list it.
+                is_local = "basalt" in provider.lower()
+                if not is_local:
+                    continue
+                if served:
+                    if model in served:
+                        edit["served_from"] = "endpoint" if served_from == "endpoint" else "posted"
+                        continue
+                    return _model_refusal(model, served, name, served_from)
+                # No list from either source: accept, and SAY it is unverified.
+                #
+                # This is NOT a weakening of the stale-id guard. That guard lives entirely in the
+                # branch above: whenever the catalogue is reachable, an id it does not serve is
+                # refused — which is exactly what caught the stale `np8` id. This branch only runs
+                # when there is NO catalogue to check against, so refusing here buys no knowledge
+                # and costs the operator their only way to correct a known-bad id during a rig
+                # restart (the reported "it says it can't do it and throws an error" dead end).
+                edit["served_from"] = "none"
+                warnings_out.append("could not verify model id against Basalt (its model list is "
+                                    "unavailable right now); saved unverified")
+            # Apply: each alias entry gets its model and provider in ONE dict update, so the pair can
+            # never be half-applied (the atomicity pattern `aux_route` exists for).
+            for name, edit in edits.items():
+                idx = by_name[name]
+                entry = dict(aliases[idx])
+                entry["model"] = str(edit.get("model") or "").strip()
+                if edit.get("provider") is not None:
+                    entry["provider"] = str(edit["provider"]).strip()
+                aliases[idx] = entry
+            block[block_alias_key] = aliases
+            # Provenance for the response. `served_from` says HOW the id was checked: "endpoint"
+            # (live catalogue), "posted" (browser list, probe unavailable) or "none" (nothing to
+            # check against — accepted with a warning by design, or a non-local alias which is out
+            # of scope for this rig's catalogue).
+            checked_local = any(edit.get("served_from") for edit in edits.values())
+            alias_model_meta["served_from"] = served_from if checked_local else "none"
+
+            alias_model_meta["models"] = {
+                n: str(e.get("model") or "") for n, e in edits.items()
+            }
+            if warnings_out:
+                alias_model_meta["warning"] = "; ".join(warnings_out)
+
+        elif key == "alias_vision":
+            # Toggle an alias's vision claim. Two payload shapes are accepted:
+            #   {alias: bool} — the Config UI's current shape (one alias, the new state)
+            #   {alias: name, vision: bool} — explicit
+            # The value is coerced STRICTLY: a string 'false' must not become True, or a
+            # text-only alias ends up receiving images and failing every dispatch.
+            if not isinstance(value, Mapping):
+                return {"ok": False,
+                        "error": "alias_vision must be an object {alias: bool} or {alias: name, vision: bool}"}
+            if "alias" in value or "vision" in value or "supports_vision" in value or "value" in value:
+                name = str(value.get("alias") or "").strip()
+                if not name:
+                    return {"ok": False, "error": "alias_vision needs an alias name"}
+                if "vision" in value:
+                    # NOT `raw`: that name holds the config.yaml TEXT in this function's scope, and
+                    # rebinding it here made the splice below call `.splitlines()` on a bool —
+                    # every vision toggle failed with a misleading AttributeError while reporting
+                    # "not editable" to the user.
+                    raw_vision: Any = value["vision"]
+                elif "supports_vision" in value:
+                    raw_vision = value["supports_vision"]
+                elif "value" in value:
+                    raw_vision = value["value"]
+                else:
+                    return {"ok": False, "error": "alias_vision needs a vision value"}
+            else:
+                if len(value) != 1:
+                    return {"ok": False, "error": "alias_vision must name exactly one alias"}
+                name, raw_vision = next(iter(value.items()))
+                name = str(name).strip()
+            vision, bad = _strict_bool(raw_vision)
+            if vision is None:
+                return {"ok": False,
+                        "error": f"vision for alias {name!r} is not a boolean: {bad}"}
+            block_alias_key = "aliases" if isinstance(block.get("aliases"), list) and block.get("aliases") \
+                else ("tiers" if isinstance(block.get("tiers"), list) and block.get("tiers") else "aliases")
+            aliases = list(block.get(block_alias_key) or [])
+            by_name = {str(t.get("name")): i for i, t in enumerate(aliases)}
+            if name not in by_name:
+                return {"ok": False, "error": f"unknown alias {name!r}",
+                        "configured": sorted(by_name)}
+            idx = by_name[name]
+            # Update BOTH supports_vision and trust_supports_vision together, in ONE dict
+            # update: the codebase learned that writing only one of the pair left the
+            # two drifting (a claim that says vision while trust says text-only, or the
+            # reverse).
+            aliases[idx] = {**aliases[idx], "supports_vision": vision, "trust_supports_vision": vision}
+            block[block_alias_key] = aliases
+
+        elif key == "alias_rename":
+            # Renaming a alias is a MULTI-KEY change, not a text edit. The old name is referenced by
+            # default_alias, both role maps, the free-alias caps, the overflow target and the
+            # escalation ladder. Renaming only the alias leaves every one of those pointing at a name
             # that no longer exists — silent misrouting rather than an error, which is worse.
             if not isinstance(value, Mapping):
-                return {"ok": False, "error": "tier_rename must be an object {old: new}"}
-            tiers = list(block.get("tiers") or [])
-            names = {str(t.get("name")) for t in tiers}
+                return {"ok": False, "error": "alias_rename must be an object {old: new}"}
+            block_alias_key = "aliases" if isinstance(block.get("aliases"), list) and block.get("aliases")                 else ("tiers" if isinstance(block.get("tiers"), list) and block.get("tiers") else "aliases")
+            aliases = list(block.get(block_alias_key) or [])
+            names = {str(t.get("name")) for t in aliases}
             renamed: dict[str, str] = {}
             for old, new in value.items():
                 o, n = str(old).strip(), str(new or "").strip()
                 if o not in names:
-                    return {"ok": False, "error": f"unknown tier {o!r}", "configured": sorted(names)}
+                    return {"ok": False, "error": f"unknown alias {o!r}", "configured": sorted(names)}
                 if not n:
                     return {"ok": False, "error": f"new name for {o!r} cannot be empty"}
                 if n in names and n != o:
-                    return {"ok": False, "error": f"tier {n!r} already exists"}
+                    return {"ok": False, "error": f"alias {n!r} already exists"}
                 renamed[o] = n
             if not renamed:
                 return {"ok": False, "error": "nothing to rename"}
 
-            for i, t in enumerate(tiers):
+            for i, t in enumerate(aliases):
                 cur = str(t.get("name"))
                 if cur in renamed:
-                    tiers[i] = {**t, "name": renamed[cur]}
-            block["tiers"] = tiers
+                    aliases[i] = {**t, "name": renamed[cur]}
+            block[block_alias_key] = aliases
 
             # Cascade through every reference.
-            if str(block.get("default_tier")) in renamed:
-                block["default_tier"] = renamed[str(block["default_tier"])]
-            if str(block.get("free_tier_cap_overflow")) in renamed:
-                block["free_tier_cap_overflow"] = renamed[str(block["free_tier_cap_overflow"])]
-            for map_key in ("role_default_tiers", "offline_role_tiers"):
+            if str(block.get("default_alias")) in renamed:
+                block["default_alias"] = renamed[str(block["default_alias"])]
+            if str(block.get("free_alias_cap_overflow")) in renamed:
+                block["free_alias_cap_overflow"] = renamed[str(block["free_alias_cap_overflow"])]
+            for map_key in ("role_default_aliases", "offline_role_aliases"):
                 current = dict(block.get(map_key) or {})
                 block[map_key] = {r: renamed.get(str(v), str(v)) for r, v in current.items()}
-            caps = dict(block.get("free_tier_monthly_cap") or {})
+            caps = dict(block.get("free_alias_monthly_cap") or {})
             if caps:
-                block["free_tier_monthly_cap"] = {
+                block["free_alias_monthly_cap"] = {
                     renamed.get(str(k), str(k)): v for k, v in caps.items()
                 }
+            # `disabled_aliases` names aliases too. It was NOT cascaded, so renaming a DISABLED route
+            # left the old name disabled — which no longer exists, so the toggle did nothing — while
+            # the new name was absent from the list and therefore ENABLED. A route the operator had
+            # deliberately switched off silently came back into rotation under its new name.
+            if isinstance(block.get("disabled_aliases"), list):
+                block["disabled_aliases"] = sorted({
+                    renamed.get(str(x), str(x)) for x in block["disabled_aliases"]
+                })
+            # The CAP PERIOD is part of the alias' quota identity, exactly like the cap amount. It was
+            # not cascaded, so renaming a DAY-capped alias left its period behind: routing then fell
+            # back to the default (month) for the new name, read the monthly counter (which the rename
+            # had correctly moved as 0) and saw a FRESH allowance for a model that had spent its day.
+            # Moving the counters without the window re-opened the same cap by a different door.
+            period_cfg = dict(block.get("free_alias_cap_period") or {})
+            if period_cfg:
+                block["free_alias_cap_period"] = {
+                    renamed.get(str(k), str(k)): v for k, v in period_cfg.items()
+                }
+            for _legacy_period_key in ("free_tier_cap_period",):
+                _legacy_periods = dict(block.get(_legacy_period_key) or {})
+                if _legacy_periods:
+                    block[_legacy_period_key] = {
+                        renamed.get(str(k), str(k)): v for k, v in _legacy_periods.items()
+                    }
             # The ladder is `delegation.backends.orchestrate.telemetry.escalation_ladder` — INSIDE
             # the block this function rewrites, not a top-level key. Writing it to file_cfg would
-            # have been silently discarded by the splice, leaving a ladder naming a retired tier
+            # have been silently discarded by the splice, leaving a ladder naming a retired alias
             # (which the health check then reports as a dangling escalation target).
             tel = dict(block.get("telemetry") or {})
             if isinstance(tel.get("escalation_ladder"), list):
@@ -1085,33 +1639,219 @@ def apply_setting(key: str, value: Any,
                 ]
                 block["telemetry"] = tel
 
-        elif key == "tier_assignment":
-            # Which tier each ROLE dispatches to, for both Basalt-up and Basalt-down states.
-            # This is the pair that actually decides where work goes; editing one without the other
-            # leaves a role that routes sensibly at noon and nonsensically when the rig is offline.
+            # Carry the QUOTA USAGE across with the name, or a rename launders an exhausted cap.
+            #
+            # Every reference above is config-shaped; none of them is the record of what has already
+            # been spent. The provider meters by MODEL, so renaming an alias that had used its whole
+            # day did not refresh anything upstream — it just orphaned the local counter and started
+            # the new name at 0, letting the same model be dispatched again past a cap it had met.
+            #
+            # ORDER MATTERS, and it was wrong: this ran AFTER the config write and treated any
+            # failure as a note on a successful save. So a rename whose usage migration failed
+            # reported success while the config already pointed at a name with no accrued usage —
+            # the cap silently reopened, which is the exact outcome the migration exists to prevent.
+            # Moving usage first is the only order that fails closed: if the migration cannot run,
+            # nothing is written and the operator is told, leaving config and counters consistent.
+            usage_note: dict[str, Any] = {}
+            if renamed:
+                try:
+                    store = _usage_store()
+                except Exception as exc:
+                    return {"ok": False,
+                            "error": (f"refusing to rename: usage store unavailable ({exc}); "
+                                      "renaming now would orphan the accrued quota and reopen a "
+                                      "spent cap")}
+                if store is None:
+                    return {"ok": False,
+                            "error": ("refusing to rename: no usage store, so accrued quota could "
+                                      "not be carried across and a spent cap would reopen")}
+                try:
+                    for _o, _n in renamed.items():
+                        moved = store.rename_alias_usage(_o, _n)
+                        if moved:
+                            usage_note.update({f"{_o}->{_n}": moved})
+                except Exception as exc:
+                    return {"ok": False,
+                            "error": (f"refusing to rename: usage migration failed ({exc}); the "
+                                      "config was not changed")}
+
+        elif key == "route_disable":
+            # Flip membership of `disabled_aliases`. Cascades NOTHING else: it is not a
+            # rename, so role maps, caps, models and the ladder stay exactly as they were.
+            # Accepted payloads:
+            #   {"alias": "swift", "disabled": true}            (single)
+            #   {"swift": true, "solar": false}                 (bulk map)
+            # `value` is the operation payload (the UI sends it under `value`).
+            op = dict(value) if isinstance(value, Mapping) else {}
+            # Allow the request context to carry the operation when `value` is empty.
+            if "alias" not in op and "disabled" not in op and isinstance(payload, Mapping):
+                if "alias" in payload or "disabled" in payload:
+                    op = dict(payload)
+            # Normalize into a list of (alias, disabled) pairs.
+            toggles: list[tuple[str, bool]] = []
+            if "alias" in op:
+                alias_name = str(op.get("alias") or "").strip()
+                if "disabled" not in op:
+                    return {"ok": False, "error": "route_disable needs a 'disabled' boolean"}
+                db, bad = _strict_bool(op.get("disabled"))
+                if db is None:
+                    return {"ok": False, "error": f"disabled for alias {alias_name!r} is not a boolean: {bad}"}
+                toggles.append((alias_name, bool(db)))
+            else:
+                # Bulk form {alias: bool}. Ignore request-context keys that are not aliases.
+                for a, raw_d in op.items():
+                    if str(a) in ("served_models",):
+                        continue
+                    db, bad = _strict_bool(raw_d)
+                    if db is None:
+                        return {"ok": False,
+                                "error": f"disabled for alias {a!r} is not a boolean: {bad}"}
+                    toggles.append((str(a).strip(), bool(db)))
+            if not toggles:
+                return {"ok": False, "error": "route_disable needs at least one alias"}
+            # Validate aliases first (all-or-nothing), like alias_rename.
+            for alias_name, _ in toggles:
+                if alias_name not in alias_names:
+                    return {"ok": False, "error": f"unknown alias {alias_name!r}",
+                            "configured": sorted(alias_names)}
+            # Read current disabled list (stable-ordered, de-duplicated).
+            current_raw = block.get("disabled_aliases")
+            current: list[str] = []
+            seen_cur: set[str] = set()
+            if isinstance(current_raw, (list, tuple)):
+                for item in current_raw:
+                    n = str(item).strip()
+                    if n and n not in seen_cur:
+                        seen_cur.add(n)
+                        current.append(n)
+            # Apply toggles.
+            disabled_set_new = set(current)
+            for alias_name, db in toggles:
+                if db:
+                    disabled_set_new.add(alias_name)
+                else:
+                    disabled_set_new.discard(alias_name)
+            # Safety rail: never leave the ladder with zero enabled candidates.
+            enabled_after = [a for a in alias_names if a not in disabled_set_new]
+            if not enabled_after:
+                return {"ok": False,
+                        "error": ("refusing to disable: that would leave zero enabled routes. "
+                                  "At least one alias must stay enabled."),
+                        "configured": sorted(alias_names),
+                        "disabled_aliases": sorted(disabled_set_new)}
+            # Rebuild stable-ordered list: keep existing order for survivors, then append
+            # newly-disabled in configured-alias order.
+            new_list: list[str] = [a for a in current if a in disabled_set_new]
+            for a in alias_names:
+                if a in disabled_set_new and a not in new_list:
+                    new_list.append(a)
+            # Also preserve any toggled alias order not in alias_names (already validated, so none).
+            block["disabled_aliases"] = new_list
+
+        elif key == "alias_assignment":
+            # Which alias each ROLE dispatches to. Two payload shapes are accepted:
+            #   {"role": alias} — the displayed pair is (alias, alias): the legacy shape.
+            #   {"role": {"primary": alias, "offline": alias}} — the full displayed pair.
+            # CHOICE (documented): the Config UI's chain box shows a primary and a basalt-offline
+            # fallback side by side, so the UI sends the full pair when it saves a primary.
+            # That keeps a primary-only save from silently destroying the offline fallback the
+            # user set separately; the legacy shape still moves both maps to the same alias for
+            # old clients.
             if not isinstance(value, Mapping):
-                return {"ok": False, "error": "tier_assignment must be an object {role: tier}"}
+                return {"ok": False,
+                        "error": "alias_assignment must be an object {role: alias} or "
+                                  "{role: {primary: alias, offline: alias}}"}
             valid_roles = {"scout", "worker", "coder", "thinker", "specialist", "reviewer"}
-            online_map = dict(block.get("role_default_tiers") or {})
-            offline_map = dict(block.get("offline_role_tiers") or {})
-            for role, tier in value.items():
+            online_map = dict(block.get("role_default_aliases") or {})
+            offline_map = dict(block.get("offline_role_aliases") or {})
+            # Same legacy hazard as the caps, using the plugin's rename table rather than a guess:
+            # a pre-rename config keeps role overrides under `role_default_tiers`, and the runtime
+            # prefers the new key wholesale, so editing ONE role dropped every other override.
+            _legacy_online = block.get(_legacy_key_for("role_default_aliases") or "")
+            if isinstance(_legacy_online, Mapping):
+                for _lr, _la in _legacy_online.items():
+                    online_map.setdefault(str(_lr), _la)
+            # The OFFLINE map has the same hazard. Saving one role creates `offline_role_aliases`,
+            # which shadows the whole legacy `offline_role_tiers` map, silently changing every role the
+            # operator did not touch. Migrate it in first.
+            _legacy_offline = block.get(_legacy_key_for("offline_role_aliases") or "")
+            if isinstance(_legacy_offline, Mapping):
+                for _lr, _la in _legacy_offline.items():
+                    offline_map.setdefault(str(_lr), _la)
+            for role, spec in value.items():
                 r = str(role)
                 if r not in valid_roles:
                     return {"ok": False, "error": f"unknown role {r!r}",
                             "valid_roles": sorted(valid_roles)}
-                text = str(tier or "").strip()
-                if text == "":
-                    # Empty means "no explicit intent"; drop the key rather than storing "".
+                if isinstance(spec, Mapping):
+                    if not ("primary" in spec and "offline" in spec):
+                        return {"ok": False,
+                                "error": f"alias_assignment for role {r!r} needs 'primary' and 'offline'"}
+                    primary, offline = spec["primary"], spec["offline"]
+                else:
+                    # Legacy shape: the same alias is the primary and the offline fallback.
+                    primary = offline = spec
+                p = str(primary or "").strip()
+                o = str(offline or "").strip()
+                if p and p not in alias_names:
+                    return {"ok": False,
+                            "error": f"unknown alias {p!r} for role {r!r}",
+                            "configured": sorted(alias_names)}
+                if o and o not in alias_names:
+                    return {"ok": False,
+                            "error": f"unknown alias {o!r} for role {r!r}",
+                            "configured": sorted(alias_names)}
+                # Empty means "no explicit intent"; drop the key rather than storing "".
+                if p:
+                    online_map[r] = p
+                else:
                     online_map.pop(r, None)
+                if o:
+                    offline_map[r] = o
+                else:
                     offline_map.pop(r, None)
-                    continue
-                if text not in tier_names:
-                    return {"ok": False, "error": f"unknown tier {text!r} for role {r!r}",
-                            "configured": sorted(tier_names)}
-                online_map[r] = text
-                offline_map[r] = text
-            block["role_default_tiers"] = online_map
-            block["offline_role_tiers"] = offline_map
+            block["role_default_aliases"] = online_map
+            block["offline_role_aliases"] = offline_map
+
+        elif key == "alias_channels":
+            # How many PARALLEL tasks this alias can serve. The user asked to be able to change it
+            # (qwen4 now runs 4, swift 1) without hand-editing config.yaml, which the agent is
+            # forbidden from touching — so it belongs in the audited settings path.
+            #
+            # This is a CAPACITY claim, not a limit the router invents: `delegation._probe_load` still
+            # reads the live /slots count and saturates on that. Channels describe what the engine is
+            # configured for (and what the dashboard reports as local capacity); the probe is what
+            # decides whether a dispatch can go now. Keeping both is deliberate — a lazy-loaded engine
+            # reports no slots until the first prompt, so the configured number is the only signal
+            # available before any traffic.
+            if not isinstance(value, Mapping):
+                return {"ok": False, "error": "alias_channels must be an object {alias: int}"}
+            block_alias_key = "aliases" if isinstance(block.get("aliases"), list) and block.get("aliases") \
+                else ("tiers" if isinstance(block.get("tiers"), list) and block.get("tiers") else "aliases")
+            aliases_list = list(block.get(block_alias_key) or [])
+            by_alias = {str(t.get("name")): i for i, t in enumerate(aliases_list)}
+            changed: dict[str, int] = {}
+            for name, raw_n in value.items():
+                alias_name = str(name).strip()
+                if alias_name not in by_alias:
+                    return {"ok": False, "error": f"unknown alias {alias_name!r}",
+                            "configured": sorted(by_alias)}
+                try:
+                    count = int(raw_n)
+                except (TypeError, ValueError):
+                    return {"ok": False,
+                            "error": f"channels for {alias_name!r} must be an integer, got {raw_n!r}"}
+                # Bounded deliberately: 0 would mean "cannot serve anything" and an unbounded value
+                # would promise capacity no engine here has. 64 is far beyond any local profile and
+                # stops a typo (e.g. 1000) from being recorded as truth.
+                if not 1 <= count <= 64:
+                    return {"ok": False,
+                            "error": (f"channels for {alias_name!r} must be between 1 and 64, "
+                                      f"got {count}")}
+                idx = by_alias[alias_name]
+                aliases_list[idx] = {**aliases_list[idx], "channels": count}
+                changed[alias_name] = count
+            block[block_alias_key] = aliases_list
 
         elif key == "escalation":
             if not isinstance(value, Mapping):
@@ -1134,16 +1874,16 @@ def apply_setting(key: str, value: Any,
 
         elif key == "telemetry.escalation_ladder":
             if not isinstance(value, (list, tuple)):
-                return {"ok": False, "error": "escalation_ladder must be a list of tier names"}
+                return {"ok": False, "error": "escalation_ladder must be a list of alias names"}
             cleaned = [str(v).strip() for v in value if str(v).strip()]
             if not cleaned:
                 return {"ok": False, "error": "escalation_ladder cannot be empty"}
-            unknown = [t for t in cleaned if t not in tier_names]
+            unknown = [t for t in cleaned if t not in alias_names]
             if unknown:
-                return {"ok": False, "error": f"unknown tiers in ladder: {unknown}",
-                        "configured": sorted(tier_names)}
+                return {"ok": False, "error": f"unknown aliases in ladder: {unknown}",
+                        "configured": sorted(alias_names)}
             if len(set(cleaned)) != len(cleaned):
-                return {"ok": False, "error": "escalation_ladder has duplicate tiers"}
+                return {"ok": False, "error": "escalation_ladder has duplicate aliases"}
             telemetry = dict(block.get("telemetry") or {})
             telemetry["escalation_ladder"] = cleaned
             block["telemetry"] = telemetry
@@ -1166,7 +1906,7 @@ def apply_setting(key: str, value: Any,
 
         backup = _backup_config(path)
         path.write_text(new_raw, encoding="utf-8")
-        return {
+        out: dict[str, Any] = {
             "ok": True,
             "key": key,
             "before": before,
@@ -1174,6 +1914,11 @@ def apply_setting(key: str, value: Any,
             "backup": str(backup) if backup else None,
             "note": "Reload the dashboard (or the gateway) for the router to pick this up.",
         }
+        # Alias-model provenance rides on the response so a caller can distinguish a live-verified
+        # save from one accepted unverified, instead of inferring it from the absence of an error.
+        if key == "alias_model" and alias_model_meta:
+            out.update(alias_model_meta)
+        return out
     except Exception as exc:
         return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
@@ -1193,25 +1938,46 @@ def read_telemetry(limit: int = 50000) -> list[dict[str, Any]]:
     return _tail_jsonl(data_dir() / "telemetry.jsonl", limit)
 
 
+def _normalize_budget_raw(raw: dict[str, Any]) -> dict[str, Any]:
+    """Mirror the store's read-side budget migration (store._load_budget).
+
+    The counters were called `tier_requests` / `tier_requests_day` / `tier_requests_month`
+    before the tier->alias rename. An untouched legacy budget.json must read the same
+    counters the store reads, so fold the legacy keys into the new ones (new data wins
+    if both exist) instead of showing zero usage.
+    """
+    for old_key, new_key in (("tier_requests", "alias_requests"),
+                             ("tier_requests_day", "alias_requests_day"),
+                             ("tier_requests_month", "alias_requests_month")):
+        if old_key in raw:
+            old_value = raw.pop(old_key)
+            if isinstance(old_value, Mapping):
+                merged = dict(old_value)
+                merged.update(raw.get(new_key) or {})  # new data wins if both exist
+                raw[new_key] = merged
+    return raw
+
+
 def read_budget() -> dict[str, Any]:
     raw = _read_json(data_dir() / "budget.json", {})
     if not isinstance(raw, dict):
         raw = {}
+    raw = _normalize_budget_raw(raw)
     return {
         "daily": raw.get("daily") if isinstance(raw.get("daily"), dict) else {},
         "weekly": raw.get("weekly") if isinstance(raw.get("weekly"), dict) else {},
         "total": int(raw.get("total") or 0),
-        "tier_requests": raw.get("tier_requests")
-        if isinstance(raw.get("tier_requests"), dict)
+        "alias_requests": raw.get("alias_requests")
+        if isinstance(raw.get("alias_requests"), dict)
         else {},
-        "tier_requests_month": raw.get("tier_requests_month")
-        if isinstance(raw.get("tier_requests_month"), dict)
+        "alias_requests_month": raw.get("alias_requests_month")
+        if isinstance(raw.get("alias_requests_month"), dict)
         else {},
         # flint and beam are capped PER DAY, and their reservations live here. This whitelist
-        # silently dropped the key, so a daily-capped tier always read as 0 used — the cap looked
+        # silently dropped the key, so a daily-capped alias always read as 0 used — the cap looked
         # permanently fresh no matter how much had been spent that day.
-        "tier_requests_day": raw.get("tier_requests_day")
-        if isinstance(raw.get("tier_requests_day"), dict)
+        "alias_requests_day": raw.get("alias_requests_day")
+        if isinstance(raw.get("alias_requests_day"), dict)
         else {},
     }
 
@@ -1233,24 +1999,26 @@ def read_state() -> dict[str, Any]:
 
 def _route_rows(ledger: Iterable[Mapping[str, Any]],
                 settings: Mapping[str, Any] | None = None) -> list[dict[str, Any]]:
-    """One row per (tier, model) with recorded dispatches, restricted to tiers that EXIST.
+    """One row per CONFIGURED route, with ledger counts LEFT JOINed onto it.
 
-    Only current configuration is shown. A historical row for a tier or model the config no longer
-    declares is dropped: the Routes table answers "what is dispatching now", and a retired tier
-    sitting in it reads as if that route were still live. `settings=None` keeps every row (used by
-    tests and by callers that want the raw history).
+    The route table is keyed on the CONFIG, not on ledger history (R10 + R29): every alias the
+    config declares appears -- uncalled ones with zeros -- and a (alias, model) pair the config
+    no longer declares is absent, even if the ledger still carries traffic for it. settings=None
+    keeps the raw ledger-derived behaviour (used by tests and callers that want the history).
     """
+    # Aggregate ledger route events by (alias, model). Legacy alias names are normalised so
+    # historical rows attribute to their current alias where the model still matches.
     agg: dict[tuple[str, str], dict[str, Any]] = {}
     for ev in ledger:
         if ev.get("event") != "route":
             continue
-        tier = LEGACY_TIER_NAMES.get(
-            str(ev.get("tier") or "?").lower(), str(ev.get("tier") or "?")
+        alias = LEGACY_ALIAS_NAMES.get(
+            str(_event_alias(ev) or "?").lower(), str(_event_alias(ev) or "?")
         )
         model = str(ev.get("model") or "?")
         row = agg.setdefault(
-            (tier, model),
-            {"tier": tier, "model": model, "dispatches": 0, "reroutes": 0,
+            (alias, model),
+            {"alias": alias, "model": model, "dispatches": 0, "reroutes": 0,
              "vision_reroutes": 0, "overflows": 0, "escalations": 0,
              "last_ts": None, "labels": Counter()},
         )
@@ -1270,66 +2038,68 @@ def _route_rows(ledger: Iterable[Mapping[str, Any]],
         if ts is not None and (row["last_ts"] is None or ts > row["last_ts"]):
             row["last_ts"] = ts
 
-    # Which (tier, model) pairs the CURRENT config declares. A tier that exists but whose recorded
-    # model predates a model swap is still shown — that traffic really went somewhere — but a tier
-    # the config no longer declares is not.
-    live_tiers: set[str] | None = None
-    if settings is not None:
-        declared = {
-            str(t.get("name")) for t in (settings.get("tiers") or []) if t.get("name")
-        }
-        # An empty set means "unknown", not "nothing is valid" — filtering against it would hide
-        # every route on a config-less install.
-        live_tiers = declared or None
+    # Raw-history mode: no config to key on, so return every recorded (alias, model).
+    if settings is None:
+        out = []
+        for row in agg.values():
+            out.append({
+                "alias": row["alias"],
+                "model": row["model"],
+                "dispatches": row["dispatches"],
+                "reroutes": row["reroutes"],
+                "vision_reroutes": row["vision_reroutes"],
+                "overflows": row["overflows"],
+                "escalations": row["escalations"],
+                "last_used": _fmt_iso(row["last_ts"]),
+                "top_label": row["labels"].most_common(1)[0][0] if row["labels"] else "",
+            })
+        for r in out:
+            r.setdefault("has_traffic", bool(r.get("dispatches")))
+        return out
+
+    # Configured alias list. The `"tiers"` fallback below reads a pre-rename config that used the
+    # old key; it is a migration read, not a second concept.
+    raw_aliases = settings.get("aliases")
+    if not isinstance(raw_aliases, list):
+        raw_aliases = settings.get("tiers")
+    configured = []
+    seen_cfg = set()
+    for t in (raw_aliases or []):
+        if not isinstance(t, Mapping):
+            continue
+        name = str(t.get("name") or "").strip()
+        model = str(t.get("model") or "").strip()
+        if not name:
+            continue
+        # Sol is the judge: its row is built from gate calls, not route events, and is
+        # appended by the caller. Do not duplicate it here.
+        if name == "sol":
+            continue
+        pair = (name, model)
+        if pair in seen_cfg:
+            continue
+        seen_cfg.add(pair)
+        configured.append(pair)
+
+    # LEFT JOIN: one row per configured (alias, model), counts from the ledger where the
+    # (alias, model) matches. Retired pairs never enter configured, so they vanish.
+    #
+    # If the config declares NO aliases, keying on config would blank the whole table and silently
+    # discard real dispatch history — worse than showing a retired row. Fall back to the recorded
+    # pairs so history is never hidden by a missing or unparsable config.
+    if not configured:
+        configured = list(agg.keys())
+        if not configured:
+            return []
 
     out = []
-    for row in agg.values():
-        if live_tiers is not None:
-            # Routes shows CURRENT routes only. A row whose model predates a swap is dropped: it
-            # describes a route that no longer exists, and listing it beside the live one invites
-            # reading retired traffic as present capability. The tier itself still appears — the
-            # zero-traffic fill below guarantees that — so a repointed tier is never invisible.
-            if row["tier"] not in live_tiers:
-                continue
-            current_model = _tier_model(settings, row["tier"])
-            if current_model is not None and current_model != row["model"]:
-                continue
-        out.append({
-            "tier": row["tier"],
-            "model": row["model"],
-            # False = this tier exists, but the model recorded here is not the one it serves now.
-            # The row is shown and labelled rather than dropped.
-            "dispatches": row["dispatches"],
-            "reroutes": row["reroutes"],
-            "vision_reroutes": row["vision_reroutes"],
-            "overflows": row["overflows"],
-            "escalations": row["escalations"],
-            "last_used": _fmt_iso(row["last_ts"]),
-            "top_label": row["labels"].most_common(1)[0][0] if row["labels"] else "",
-        })
-    # Every CONFIGURED tier appears, even with zero dispatches. Routes is the inventory of where work
-    # CAN go, so a tier that has not been used yet is missing information, not noise: a newly added
-    # or newly repointed tier was invisible until its first dispatch, which made it impossible to
-    # confirm the config took effect. Zero rows carry `has_traffic: false`.
-    if settings is not None:
-        seen = {(r["tier"], r["model"]) for r in out}
-        for tier_cfg in (settings.get("tiers") or []):
-            name = str(tier_cfg.get("name") or "")
-            model = str(tier_cfg.get("model") or "")
-            if not name or (name, model) in seen:
-                continue
-            # A tier already represented must not gain an empty duplicate.
-            if any(r["tier"] == name and r["model"] == model for r in out):
-                continue
-            # Sol's row is built from GATE events by `_sol_route_row` and appended AFTER this
-            # function returns, so it can never be seen here. Skip it here and let the caller
-            # synthesise a zero-traffic judge row when there are no gate calls at all.
-            if name == "sol":
-                continue
+    for name, model in configured:
+        row = agg.get((name, model))
+        if row is None:
             out.append({
-                "tier": name,
+                "alias": name,
                 "model": model,
-                    "dispatches": 0,
+                "dispatches": 0,
                 "reroutes": 0,
                 "vision_reroutes": 0,
                 "overflows": 0,
@@ -1338,19 +2108,24 @@ def _route_rows(ledger: Iterable[Mapping[str, Any]],
                 "top_label": "",
                 "has_traffic": False,
             })
+        else:
+            out.append({
+                "alias": name,
+                "model": model,
+                "dispatches": row["dispatches"],
+                "reroutes": row["reroutes"],
+                "vision_reroutes": row["vision_reroutes"],
+                "overflows": row["overflows"],
+                "escalations": row["escalations"],
+                "last_used": _fmt_iso(row["last_ts"]),
+                "top_label": row["labels"].most_common(1)[0][0] if row["labels"] else "",
+                "has_traffic": bool(row["dispatches"]),
+            })
 
     for r in out:
         r.setdefault("has_traffic", bool(r.get("dispatches")))
-
-    # Live routes first, then by traffic. A zero-traffic row must never outrank a used one, but it
-    # should still sort above another tier's historical rows so the current picture reads top-down.
-    # Used routes first, then the ones still waiting for work. Nothing historical survives the
-    # filter, so there is no third bucket.
-    out.sort(key=lambda r: (
-        1 if not r.get("has_traffic") else 0,
-        -int(r.get("dispatches") or 0),
-        r["tier"],
-    ))
+    # Config order is deterministic (the order aliases are declared). No re-sorting, so a
+    # newly added alias keeps its declared position.
     return out
 
 
@@ -1364,7 +2139,7 @@ def _sol_route_row(ledger: Iterable[Mapping[str, Any]]) -> dict[str, Any] | None
     gates = [
         ev for ev in ledger
         if ev.get("event") == "gate"
-        and str(ev.get("judge_tier") or "sol").lower() == "sol"
+        and _event_judge(ev).lower() == "sol"
     ]
     if not gates:
         return None
@@ -1389,8 +2164,8 @@ def _sol_route_row(ledger: Iterable[Mapping[str, Any]]) -> dict[str, Any] | None
         )
         reason = str(latest_stop.get("blocking_reason") or "")             or str(latest_stop.get("summary") or "")             or issues
     return {
-        "tier": "sol",
-        "model": SOL_TIER["model"],
+        "alias": "sol",
+        "model": SOL_ALIAS["model"],
         "dispatches": len(gates),
         "reroutes": 0,
         "vision_reroutes": 0,
@@ -1409,9 +2184,9 @@ def _sol_route_row(ledger: Iterable[Mapping[str, Any]]) -> dict[str, Any] | None
     }
 
 
-def _tier_model(settings: Mapping[str, Any], tier: str) -> str | None:
-    for t in (settings.get("tiers") or []):
-        if str(t.get("name")) == tier:
+def _alias_model(settings: Mapping[str, Any], alias: str) -> str | None:
+    for t in (settings.get("aliases") or []):
+        if str(t.get("name")) == alias:
             return str(t.get("model") or "") or None
     return None
 
@@ -1499,7 +2274,7 @@ def _timeline(ledger: Iterable[Mapping[str, Any]], limit: int = 200) -> list[dic
             "ts": _fmt_iso(ev.get("ts")),
             "kind": kind,
             "reason": ev.get("reason"),
-            "tier": ev.get("tier"),
+            "alias": _event_alias(ev),
             "label": ev.get("label"),
             "model": ev.get("model"),
             "tool": ev.get("tool"),
@@ -1534,7 +2309,7 @@ def _gates(ledger: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
                 "ts": _fmt_iso(ev.get("ts")),
                 "gate": ev.get("gate"),
                 "verdict": ev.get("verdict"),
-                "judge": ev.get("judge_tier"),
+                "judge": _event_judge(ev),
                 "fallback": bool(ev.get("fallback_used")),
                 "fingerprint": (str(ev.get("fingerprint"))[:12] if ev.get("fingerprint") else None),
             })
@@ -1556,7 +2331,7 @@ def _gates(ledger: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
 #: Mirrors orchestrate.settings.BANNED_MODEL_ALIASES. Duplicated rather than imported because this
 #: module is loaded by file path in a process that may not have the plugin package. Matched as WHOLE
 #: alias names: the legitimate `qwen4-35b-a3b-np4-512k` contains "-np4", so substring matching
-#: flagged the tier that is actually in use.
+#: flagged the alias that is actually in use.
 BANNED_ALIASES_FOR_DASHBOARD: frozenset[str] = frozenset({
     "swift15-iq3_xxs-np8-65k",
     "qwen3.8-fn-nvfp4-dq6_k",
@@ -1568,59 +2343,59 @@ def _capacity_view(settings: Mapping[str, Any]) -> dict[str, Any]:
 
     THE LOCAL PROFILE IS EXCLUSIVE. Basalt loads ONE model pack at a time, so `qwen4` (1 slot) and
     `swift` (1 slot) are alternatives, not additive: the local ceiling is 4 OR 1 depending on which
-    profile is resident, never 5. Summing channels across Basalt tiers overstated capacity and was
+    profile is resident, never 5. Summing channels across Basalt aliases overstated capacity and was
     the wording that told the user "5 run at once locally" when 4 is the most the rig can do.
 
     Two other numbers are separate and were previously conflated:
       * `max_parallel_subagents` — how many children may be ASSIGNED at once.
       * concurrent execution — how many can actually run now, which is the resident profile's slots.
-    Children beyond that queue; beyond the queue the router overflows to a free or paid tier.
+    Children beyond that queue; beyond the queue the router overflows to a free or paid alias.
     """
-    tiers = settings.get("tiers") or []
+    aliases = settings.get("aliases") or []
     max_parallel = int(settings.get("max_parallel_subagents") or 0)
 
-    local_tiers: list[dict[str, Any]] = []
-    for t in tiers:
+    local_aliases: list[dict[str, Any]] = []
+    for t in aliases:
         provider = str(t.get("provider") or "")
         name = str(t.get("name") or "")
         if "basalt" in provider.lower() or name in ("qwen4", "swift", "qwen4x4", "swiftx1"):
-            local_tiers.append({
-                "tier": name,
+            local_aliases.append({
+                "alias": name,
                 "channels": int(t.get("channels") or 0),
                 "model": t.get("model"),
             })
 
     # Exclusive, so the ceiling is the LARGEST profile, not the sum.
-    local_ceiling = max((t["channels"] for t in local_tiers), default=0)
-    exclusive = len(local_tiers) > 1
+    local_ceiling = max((t["channels"] for t in local_aliases), default=0)
+    exclusive = len(local_aliases) > 1
 
-    overflow = settings.get("free_tier_cap_overflow") or ""
-    offline_tiers = settings.get("offline_role_tiers") or {}
-    overflow_targets = sorted({str(v) for v in offline_tiers.values() if v})
+    overflow = settings.get("free_alias_cap_overflow") or ""
+    offline_aliases = settings.get("offline_role_aliases") or {}
+    overflow_targets = sorted({str(v) for v in offline_aliases.values() if v})
     if overflow:
         overflow_targets = sorted(set(overflow_targets) | {overflow})
 
     return {
         "max_parallel_subagents": max_parallel,
         # Total slots IF every profile could be resident at once. Only meaningful when not exclusive.
-        "local_slots": local_ceiling if exclusive else sum(t["channels"] for t in local_tiers),
-        "local_tiers": local_tiers,
-        # Basalt loads one pack at a time, so these tiers are alternatives.
+        "local_slots": local_ceiling if exclusive else sum(t["channels"] for t in local_aliases),
+        "local_aliases": local_aliases,
+        # Basalt loads one pack at a time, so these aliases are alternatives.
         "local_exclusive": exclusive,
         "local_ceiling": local_ceiling,
         "queues_beyond_slots": max(0, max_parallel - local_ceiling),
         "overflow_targets": overflow_targets,
-        "default_tier": settings.get("default_tier"),
-        # Stated explicitly so the UI never has to infer it: the two local tiers are ALTERNATIVES.
+        "default_alias": settings.get("default_alias"),
+        # Stated explicitly so the UI never has to infer it: the two local aliases are ALTERNATIVES.
         # Dispatch must not target both, and each one's escalation must skip the other.
-        "exclusive_tiers": ([t["tier"] for t in local_tiers] if exclusive else []),
+        "exclusive_aliases": ([t["alias"] for t in local_aliases] if exclusive else []),
         # MEASURED, not assumed: this engine DOES swap profiles on demand. Alternating requests
         # between the two models returned HTTP 200 every time, at ~20-25s per swap (24.8 / 19.9 /
         # 24.5s over three round trips). So the constraint is not "never both" — it is that only one
         # profile is RESIDENT, and alternating any of them keeps paying the reload.
         "exclusive_rule": (
             "Basalt holds one profile at a time: "
-            + " OR ".join(f"{t['tier']} ({t['channels']})" for t in local_tiers)
+            + " OR ".join(f"{t['alias']} ({t['channels']})" for t in local_aliases)
             + ". It swaps on demand (~20-25s per switch), so mixing them wastes that on every "
             "alternation. Flint and Beam are separate providers and run in parallel freely."
         ) if exclusive else "",
@@ -1628,8 +2403,38 @@ def _capacity_view(settings: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _budget_day_key(when: float | None = None) -> str:
-    """Day key, matching store._day_key()."""
-    return time.strftime("%Y-%m-%d", time.gmtime(when if when is not None else time.time()))
+    """Day key, matching store._day_key() exactly — the LOCAL calendar day.
+
+    This used to compute a UTC day (`time.gmtime`), which stopped matching the moment store.py moved
+    the per-day counter to local midnight. A second implementation is a second chance to disagree,
+    and these two disagreed silently: the store booked usage into the user's today while the view
+    looked it up under a different date and reported 0 used / full allowance.
+    """
+    stamp = (dt.datetime.fromtimestamp(when, dt.timezone.utc) if when is not None
+             else dt.datetime.now(dt.timezone.utc))
+    # astimezone() with no argument converts to the host's local zone, same rule store._local_tz uses.
+    return stamp.astimezone().strftime("%Y-%m-%d")
+
+
+def _budget_day_start_ts(when: float | None = None) -> float | None:
+    """Epoch seconds of LOCAL midnight for the day key `_budget_day_key()` names.
+
+    `_budget_day_key()` returns a LOCAL calendar date. Re-tagging that string as UTC
+    (`.replace(tzinfo=timezone.utc)`) sets the cutoff 7h off in PST: the window then ends at 07:00
+    local, so the view can count yesterday's requests and miss today's. The cutoff must be the real
+    local-midnight instant, which is what the operator's "reset every night at midnight" means and
+    what the store books usage against.
+
+    Returns None when the key cannot be parsed, so callers fall back to their previous window.
+    """
+    try:
+        key = _budget_day_key(when)
+        naive = datetime.strptime(key, "%Y-%m-%d")
+    except (TypeError, ValueError):
+        return None
+    # Attach local tz on a NAIVE value: that is midnight in the operator's zone, correctly resolved
+    # through DST, rather than midnight UTC relabelled.
+    return naive.astimezone().timestamp()
 
 
 def _budget_week_key(when: float | None = None) -> str:
@@ -1651,13 +2456,13 @@ def _budget_week_key(when: float | None = None) -> str:
 
 
 
-def _api_requests_per_tier(settings: Mapping[str, Any]) -> dict[str, int]:
-    """Real provider request counts per tier, from telemetry — not dispatches.
+def _api_requests_per_alias(settings: Mapping[str, Any]) -> dict[str, int]:
+    """Real provider request counts per alias, from telemetry — not dispatches.
 
-    THE CAP COUNTS API REQUESTS, NOT TASKS. `reserve_tier_slot` increments once per dispatch, so
+    THE CAP COUNTS API REQUESTS, NOT TASKS. `reserve_alias_slot` increments once per dispatch, so
     eleven flint dispatches recorded eleven. The provider charged 242 for those same children: a
     child that greps, reads and retries issues a request per tool turn. Counting dispatches against
-    a request cap under-reports by an order of magnitude, so the tier looks idle right up until it
+    a request cap under-reports by an order of magnitude, so the alias looks idle right up until it
     is refused mid-run.
 
     Telemetry has one row per actual call, so it is the only honest numerator. The dispatch
@@ -1670,27 +2475,22 @@ def _api_requests_per_tier(settings: Mapping[str, Any]) -> dict[str, int]:
     if not rows:
         return {}
     cycle_start = _cycle_start_epoch()
-    # A tier capped PER DAY must be counted from midnight, not from the billing cycle: measuring a
+    # A alias capped PER DAY must be counted from midnight, not from the billing cycle: measuring a
     # day's allowance against a month of requests would show it permanently exhausted.
-    periods = dict(settings.get("free_tier_cap_period") or {})
-    day_start = None
-    try:
-        day_start = datetime.strptime(_budget_day_key(), "%Y-%m-%d").replace(
-            tzinfo=timezone.utc).timestamp()
-    except (TypeError, ValueError):
-        day_start = None
+    periods = dict(settings.get("free_alias_cap_period") or {})
+    day_start = _budget_day_start_ts()
     start = cycle_start
-    # Map each tier to every model id it has ever served, so a renamed or requantised tier is not
+    # Map each alias to every model id it has ever served, so a renamed or requantised alias is not
     # undercounted for the history it already spent.
-    tier_models: dict[str, set[str]] = {}
-    for tier_cfg in (settings.get("tiers") or []):
-        name = str(tier_cfg.get("name") or "")
-        model = str(tier_cfg.get("model") or "")
+    alias_models: dict[str, set[str]] = {}
+    for alias_cfg in (settings.get("aliases") or []):
+        name = str(alias_cfg.get("name") or "")
+        model = str(alias_cfg.get("model") or "")
         if name and model:
-            tier_models.setdefault(name, set()).add(model)
+            alias_models.setdefault(name, set()).add(model)
     out: dict[str, int] = {}
-    for tier, models in tier_models.items():
-        if str(periods.get(tier, "month")).lower() == "day" and day_start is not None:
+    for alias, models in alias_models.items():
+        if str(periods.get(alias, "month")).lower() == "day" and day_start is not None:
             start = day_start
         else:
             start = cycle_start
@@ -1702,7 +2502,7 @@ def _api_requests_per_tier(settings: Mapping[str, Any]) -> dict[str, int]:
             if str(r.get("model") or "") in models:
                 n += 1
         if n:
-            out[tier] = n
+            out[alias] = n
     return out
 
 
@@ -1747,45 +2547,45 @@ def _command_code_key() -> str:
     return ""
 
 #: Fallback cap windows when the settings payload does not carry them. Kept identical to
-#: settings.DEFAULT_FREE_TIER_CAP_PERIOD; the settings value always wins.
+#: settings.DEFAULT_FREE_ALIAS_CAP_PERIOD; the settings value always wins.
 _DEFAULT_CAP_PERIOD: dict[str, str] = {"flint": "day", "beam": "day", "solar": "month"}
 
 
-def _tier_used_now(budget: Mapping[str, Any], settings: Mapping[str, Any]) -> dict[str, int]:
-    """Requests used in each capped tier's CURRENT window, honouring that tier's own period.
+def _alias_used_now(budget: Mapping[str, Any], settings: Mapping[str, Any]) -> dict[str, int]:
+    """Requests used in each capped alias's CURRENT window, honouring that alias's own period.
 
-    flint and beam are 1000 requests PER DAY; solar is monthly. Reading every tier out of the monthly
+    flint and beam are 1000 requests PER DAY; solar is monthly. Reading every alias out of the monthly
     bucket made a daily cap look like a month's budget — the dashboard could show flint at 25% while
     it was in fact 25% of the way through one DAY's allowance.
     """
     periods = {str(k): str(v) for k, v in
-               (settings.get("free_tier_cap_period") or _DEFAULT_CAP_PERIOD).items()}
-    configured = settings.get("free_tier_cap_period")
+               (settings.get("free_alias_cap_period") or _DEFAULT_CAP_PERIOD).items()}
+    configured = settings.get("free_alias_cap_period")
     if isinstance(configured, Mapping):
         periods.update({str(k): str(v).lower() for k, v in configured.items()})
-    daily = budget.get("tier_requests_day")
+    daily = budget.get("alias_requests_day")
     daily = dict(daily) if isinstance(daily, Mapping) else {}
-    monthly = budget.get("tier_requests_month")
+    monthly = budget.get("alias_requests_month")
     monthly = dict(monthly) if isinstance(monthly, Mapping) else {}
     dk = _budget_day_key()
     mk = _month_key()
     out: dict[str, int] = {}
-    for tier in (settings.get("free_tier_monthly_cap") or {}):
-        period = periods.get(tier, "month")
+    for alias in (settings.get("free_alias_monthly_cap") or {}):
+        period = periods.get(alias, "month")
         bucket = daily.get(dk) if str(period).lower() == "day" else monthly.get(mk)
         bucket = dict(bucket) if isinstance(bucket, Mapping) else {}
         try:
-            out[tier] = int(bucket.get(tier, 0) or 0)
+            out[alias] = int(bucket.get(alias, 0) or 0)
         except (TypeError, ValueError):
-            out[tier] = 0
+            out[alias] = 0
     return out
 
 
 def _budget_view(budget: Mapping[str, Any], settings: Mapping[str, Any],
                  ledger: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
     month = _month_key()
-    used_map = _tier_used_now(budget, settings)
-    caps = settings.get("free_tier_monthly_cap") or {}
+    used_map = _alias_used_now(budget, settings)
+    caps = settings.get("free_alias_monthly_cap") or {}
     reset_day = int(settings.get("billing_reset_day") or BILLING_RESET_DAY)
     cycle_start_iso, _ = _cycle_start(reset_day=reset_day)
     # Cycle start as epoch, so the ledger can be filtered against it.
@@ -1795,18 +2595,15 @@ def _budget_view(budget: Mapping[str, Any], settings: Mapping[str, Any],
     except ValueError:
         cycle_start_ts = 0.0
 
-    # Count dispatches this tier made WITHIN the current billing cycle, straight from the ledger.
+    # Count dispatches this alias made WITHIN the current billing cycle, straight from the ledger.
     # The previous version used the lifetime dispatch total, which could never fall back to zero —
-    # so a provider reset on the 4th left every tier permanently showing its all-time usage, and the
+    # so a provider reset on the 4th left every alias permanently showing its all-time usage, and the
     # cap could never recover. Counting the cycle is what the provider actually enforces.
-    # Daily-capped tiers (flint, beam) are counted from midnight; the billing cycle would credit a
+    # Daily-capped aliases (flint, beam) are counted from midnight; the billing cycle would credit a
     # whole month's dispatches to a single day's allowance.
-    periods_map = dict(settings.get("free_tier_cap_period") or {})
-    try:
-        day_start_ts = datetime.strptime(_budget_day_key(), "%Y-%m-%d").replace(
-            tzinfo=timezone.utc).timestamp()
-    except (TypeError, ValueError):
-        day_start_ts = cycle_start_ts
+    periods_map = dict(settings.get("free_alias_cap_period") or {})
+    _ds = _budget_day_start_ts()
+    day_start_ts = _ds if _ds is not None else cycle_start_ts
     cycle_counts: dict[str, int] = {}
     for ev in ledger:
         if ev.get("event") != "route":
@@ -1814,37 +2611,44 @@ def _budget_view(budget: Mapping[str, Any], settings: Mapping[str, Any],
         ts = _to_epoch(ev.get("ts"))
         if ts is None:
             continue
-        tier_name = str(ev.get("tier") or "")
-        cutoff = (day_start_ts if str(periods_map.get(tier_name, "month")).lower() == "day"
+        alias_name = str(_event_alias(ev) or "")
+        cutoff = (day_start_ts if str(periods_map.get(alias_name, "month")).lower() == "day"
                   else cycle_start_ts)
         if ts < cutoff:
             continue
-        cycle_counts[tier_name] = cycle_counts.get(tier_name, 0) + 1
+        cycle_counts[alias_name] = cycle_counts.get(alias_name, 0) + 1
 
-    tiers = []
+    aliases = []
     # The provider bills REQUESTS, and telemetry has one row per call. The reservation counter and
     # the ledger both count DISPATCHES, so 11 flint dispatches read as 11 while the provider charged
     # 242 for the same children. Take the largest of the three: telemetry is the honest numerator,
     # the others survive a pruned telemetry file and cover dispatches whose rows have not landed.
-    api_requests = _api_requests_per_tier(settings)
-    for tier, cap in sorted(caps.items()):
+    api_requests = _api_requests_per_alias(settings)
+    for alias, cap in sorted(caps.items()):
         cap = int(cap or 0)
-        reserved = int(used_map.get(tier, 0) or 0)
-        from_ledger = int(cycle_counts.get(tier, 0) or 0)
-        from_api = int(api_requests.get(tier, 0) or 0)
+        reserved = int(used_map.get(alias, 0) or 0)
+        from_ledger = int(cycle_counts.get(alias, 0) or 0)
+        from_api = int(api_requests.get(alias, 0) or 0)
         used = max(reserved, from_ledger, from_api)
-        tiers.append({
-            "tier": tier,
+        # R18: a denominator of 0 must NEVER render as a ratio. An uncapped alias carries
+        # `cap: None` + `capped: False` + a human `display` string, so no renderer can produce N/0.
+        cap_value = cap if cap else None
+        aliases.append({
+            "alias": alias,
             "used": used,
-            "cap": cap,
-            "pct": round((used / cap) * 100.0, 1) if cap else 0.0,
-            "exhausted": bool(cap and used >= cap),
+            "cap": cap_value,
+            "capped": bool(cap_value),
+            "display": (f"{used}/{cap_value}" if cap_value else f"{used} used · no cap"),
+            "pct": round((used / cap_value) * 100.0, 1) if cap_value else 0.0,
+            "exhausted": bool(cap_value and used >= cap_value),
             "cycle_start": cycle_start_iso,
+            # R25: the real dispatch total is always carried, even pre-cap.
+            "dispatched": from_ledger,
+            "dispatches": from_ledger,
+            "api_requests": from_api,
             # Which basis won, so a number that looks wrong can be traced to its source.
             "counted_from": ("api_requests" if used == from_api else
                              "ledger" if used == from_ledger else "reservations"),
-            "dispatches": from_ledger,
-            "api_requests": from_api,
         })
 
     daily = budget.get("daily") or {}
@@ -1861,20 +2665,20 @@ def _budget_view(budget: Mapping[str, Any], settings: Mapping[str, Any],
     # Codex Plus meters in plan allowance, and neither resets monthly-only. Declared so the panel
     # can show headroom instead of implying paid usage is unbounded.
     paid_allowances = []
-    for tier_cfg in (settings.get("tiers") or []):
-        cls = str(tier_cfg.get("billing") or "")
+    for alias_cfg in (settings.get("aliases") or []):
+        cls = str(alias_cfg.get("billing") or "")
         if cls not in ("metered", "plan"):
             continue
-        # Paid usage is reported per cycle too — same reason as the free tiers: a lifetime figure
+        # Paid usage is reported per cycle too — same reason as the free aliases: a lifetime figure
         # never falls back after a reset and would show a permanently "overspent" allowance.
-        used = int(cycle_counts.get(str(tier_cfg.get("name")), 0) or 0)
+        used = int(cycle_counts.get(str(alias_cfg.get("name")), 0) or 0)
         paid_allowances.append({
-            "tier": str(tier_cfg.get("name")),
+            "alias": str(alias_cfg.get("name")),
             "billing": cls,
-            "unit": str(tier_cfg.get("allowance_unit") or ("usd" if cls == "metered" else "plan")),
-            "monthly_cap": tier_cfg.get("monthly_allowance"),
-            "weekly_cap": tier_cfg.get("weekly_allowance"),
-            "window_5h_cap": tier_cfg.get("window_5h_allowance"),
+            "unit": str(alias_cfg.get("allowance_unit") or ("usd" if cls == "metered" else "plan")),
+            "monthly_cap": alias_cfg.get("monthly_allowance"),
+            "weekly_cap": alias_cfg.get("weekly_allowance"),
+            "window_5h_cap": alias_cfg.get("window_5h_allowance"),
             "used_dispatches": used,
             "note": ("billed against a monthly API allowance with weekly and 5-hour windows"
                      if cls == "metered"
@@ -1927,18 +2731,18 @@ def _budget_view(budget: Mapping[str, Any], settings: Mapping[str, Any],
         "cycle_start": _cycle_start()[0],
         "resets": _cycle_start()[1],
         "reset_day": int(settings.get("billing_reset_day") or BILLING_RESET_DAY),
-        "tiers": tiers,
+        "aliases": aliases,
         "paid_allowances": paid_allowances,
         "command_code": command_code,
         "codex": codex_allowance(),
-        "overflow_tier": settings.get("free_tier_cap_overflow"),
+        "overflow_alias": settings.get("free_alias_cap_overflow"),
         "overflow_events": overflow_events,
         "sol_today": int(daily.get(today, 0) or 0),
         "sol_week": int(weekly.get(week, 0) or 0),
         "sol_budget_per_day": settings.get("sol_budget_per_day"),
         "sol_budget_per_week": settings.get("sol_budget_per_week"),
         "sol_total": int(budget.get("total") or 0),
-        "dispatches_by_tier": budget.get("tier_requests") or {},
+        "dispatches_by_alias": budget.get("alias_requests") or {},
     }
 
 
@@ -1947,7 +2751,7 @@ def _health(settings: Mapping[str, Any], budget: Mapping[str, Any],
             loaded_models: list[str] | None = None) -> dict[str, Any]:
     """Invariant checks. Each is a claim that MUST hold; a failure is a real defect, not a metric."""
     ladder = [str(t).lower() for t in (settings.get("escalation_ladder") or DEFAULT_LADDER)]
-    caps = settings.get("free_tier_monthly_cap") or {}
+    caps = settings.get("free_alias_monthly_cap") or {}
     checks: list[dict[str, Any]] = []
 
     def add(check_id: str, label: str, ok: bool, detail: str,
@@ -1956,7 +2760,7 @@ def _health(settings: Mapping[str, Any], budget: Mapping[str, Any],
         """Record one invariant.
 
         ``advisory`` marks a check that reports a fact without failing health — a small ledger or an
-        unconfigured tier list is not a defect, so it must not raise an error banner that implies
+        unconfigured alias list is not a defect, so it must not raise an error banner that implies
         something is broken.
 
         ``why`` explains the consequence in plain language and ``fix`` says what to do about it.
@@ -1969,55 +2773,59 @@ def _health(settings: Mapping[str, Any], budget: Mapping[str, Any],
             "why": why, "fix": fix, "action": action,
         })
 
-    # 1. Every routed tier is a CONFIGURED tier. Checking against the escalation ladder was too
-    #    strict: an operator may add a tier that is not on the ladder (a vision-capable local
-    #    tier, a specialist route), and flagging those as defects produced a false failure.
+    # 1. Every routed alias is a CONFIGURED alias. Checking against the escalation ladder was too
+    #    strict: an operator may add a alias that is not on the ladder (a vision-capable local
+    #    alias, a specialist route), and flagging those as defects produced a false failure.
     #
     #    LEGACY names are mapped first. The ladder renamed `local` (the 65k Swift slot) into
     #    `qwen4`, and `deep` was a mislabelled duplicate of it; those names persist in historical
     #    ledger rows and are a vocabulary change, not an invariant failure.
-    known = {str(t.get("name")).lower() for t in (settings.get("tiers") or []) if t.get("name")}
+    known = {str(t.get("name")).lower() for t in (settings.get("aliases") or []) if t.get("name")}
     known |= set(ladder)
     known |= {"", "sol"}
 
-    def _canonical_tier(raw: Any) -> str:
+    def _canonical_alias(raw: Any) -> str:
         name = str(raw or "").lower()
-        return LEGACY_TIER_NAMES.get(name, name)
+        return LEGACY_ALIAS_NAMES.get(name, name)
 
     unknown = sorted({
-        str(ev.get("tier")) for ev in ledger
-        if ev.get("event") == "route" and _canonical_tier(ev.get("tier")) not in known
+        str(_event_alias(ev)) for ev in ledger
+        if ev.get("event") == "route" and _canonical_alias(_event_alias(ev)) not in known
     })
-    add("tier_in_ladder", "Every routed tier is a configured tier",
-        not unknown, ("unexpected: " + ", ".join(unknown)) if unknown else "all dispatches on known tiers",
-        why=("Traffic went to a tier this config does not define, so the routing decision that sent "
+    add("alias_in_ladder", "Every routed alias is a configured alias",
+        not unknown, ("unexpected: " + ", ".join(unknown)) if unknown else "all dispatches on known aliases",
+        why=("Traffic went to a alias this config does not define, so the routing decision that sent "
              "it there is not reproducible from the current settings."),
-        fix=("Either the config lost a tier (check for a revert) or a stale ledger row names a "
-             "retired one. Compare the Route table's tiers against the Config ladder."))
+        fix=("Either the config lost a alias (check for a revert) or a stale ledger row names a "
+             "retired one. Compare the Route table's aliases against the Config ladder."))
 
-    # 2. No image task on a text-only tier.
+    # 2. No image task on a text-only alias.
     text_only = {
-        str(t.get("name")) for t in (settings.get("tiers") or [])
-        if t.get("name") and not t.get("supports_vision")
+        str(t.get("name")) for t in (settings.get("aliases") or [])
+        if t.get("name") and not (
+            t.get("trust_supports_vision")
+            if t.get("trust_supports_vision") is not None
+            else t.get("supports_vision", False)
+        )
     }
     leaked = [
-        f"{ev.get('tier')}/{ev.get('model')}" for ev in ledger
+        f"{ev.get('alias')}/{ev.get('model')}" for ev in ledger
         if ev.get("event") == "route" and ev.get("vision_required")
-        and str(ev.get("tier")) in text_only
+        and str(_event_alias(ev)) in text_only
     ]
-    add("vision_not_on_text_only", "No image task dispatched to a text-only tier",
+    add("vision_not_on_text_only", "No image task dispatched to a text-only alias",
         not leaked, ("leaked: " + ", ".join(leaked[:3])) if leaked else "none observed",
         why=("An image was sent to a model that cannot read it, so the child received no image and "
              "answered without the visual context it was given."),
-        fix="A vision-reroute guard failed. Check VISION_CAPABLE_TIERS and the tier's supports_vision flag.")
+        fix="A vision-reroute guard failed. Check VISION_CAPABLE_ALIASES and the alias's supports_vision flag.")
 
-    # 3. Reservations never exceed the cap, measured over each tier's OWN window.
-    used_map = _tier_used_now(budget, settings)
+    # 3. Reservations never exceed the cap, measured over each alias's OWN window.
+    used_map = _alias_used_now(budget, settings)
     over = [
-        f"{tier} {int(used_map.get(tier, 0) or 0)}/{cap}"
-        for tier, cap in caps.items() if cap and int(used_map.get(tier, 0) or 0) > int(cap)
+        f"{alias} {int(used_map.get(alias, 0) or 0)}/{cap}"
+        for alias, cap in caps.items() if cap and int(used_map.get(alias, 0) or 0) > int(cap)
     ]
-    add("quota_not_overshot", "Reservations stay within each tier's cap window",
+    add("quota_not_overshot", "Reservations stay within each alias's cap window",
         not over, ("overshot: " + ", ".join(over)) if over else "within cap",
         why=("More requests were reserved than the monthly cap allows, so the provider's own limit "
              "may be hit and dispatches will start failing instead of overflowing cleanly."),
@@ -2055,15 +2863,15 @@ def _health(settings: Mapping[str, Any], budget: Mapping[str, Any],
              "not loaded, disabled, or unable to write."),
         fix="Confirm orchestrate mode is ON (/orchestrate on) and that the data directory is writable.")
 
-    # 6. Caps are configured for the free tiers — an absent cap means UNMETERED.
-    free_tiers = [t for t in ladder if t in {"flint", "beam"}]
-    unmetered = [t for t in free_tiers if not caps.get(t)]
-    add("free_tiers_metered", "Free tiers have a monthly cap configured",
+    # 6. Caps are configured for the free aliases — an absent cap means UNMETERED.
+    free_aliases = [t for t in ladder if t in {"flint", "beam"}]
+    unmetered = [t for t in free_aliases if not caps.get(t)]
+    add("free_aliases_metered", "Free aliases have a monthly cap configured",
         not unmetered,
-        ("unmetered: " + ", ".join(unmetered)) if unmetered else "all free tiers capped",
-        why=("An uncapped free tier can run past the provider's monthly allowance and start failing "
-             "mid-session instead of overflowing to a tier you chose."),
-        fix="Set a cap for the tier on the Config tab.",
+        ("unmetered: " + ", ".join(unmetered)) if unmetered else "all free aliases capped",
+        why=("An uncapped free alias can run past the provider's monthly allowance and start failing "
+             "mid-session instead of overflowing to a alias you chose."),
+        fix="Set a cap for the alias on the Config tab.",
         action={"kind": "goto", "payload": {"view": "config"}})
 
     # 7. No conversation is stuck in the high lane without a lane reason.
@@ -2081,34 +2889,34 @@ def _health(settings: Mapping[str, Any], budget: Mapping[str, Any],
     # These assert the pieces that silently degrade: an accounting counter that stopped moving, a
     # hook that stopped receiving its payload, a router that stopped recording what it chose.
 
-    # 8. Every configured tier names a model. A tier with no model routes nowhere.
+    # 8. Every configured alias names a model. A alias with no model routes nowhere.
     modelless = [
-        str(t.get("name")) for t in (settings.get("tiers") or [])
+        str(t.get("name")) for t in (settings.get("aliases") or [])
         if t.get("name") and not t.get("model")
     ]
-    add("tiers_have_models", "Every configured tier names a model",
+    add("aliases_have_models", "Every configured alias names a model",
         not modelless, ("missing model: " + ", ".join(modelless)) if modelless else "all named",
-        why="A tier with no model has nothing to route to, so any task assigned to it fails at dispatch.",
-        fix="Add the model id to that tier in config.yaml. Editable settings cover caps and routes, "
-            "not tier definitions — this one needs a file edit.")
+        why="A alias with no model has nothing to route to, so any task assigned to it fails at dispatch.",
+        fix="Add the model id to that alias in config.yaml. Editable settings cover caps and routes, "
+            "not alias definitions — this one needs a file edit.")
 
-    # 9. Every role's intended tier exists in this config. A role pointing at a retired tier would
+    # 9. Every role's intended alias exists in this config. A role pointing at a retired alias would
     #    fall back silently — correct at dispatch, but the config is wrong and should say so.
-    configured = {str(t.get("name")) for t in (settings.get("tiers") or []) if t.get("name")}
+    configured = {str(t.get("name")) for t in (settings.get("aliases") or []) if t.get("name")}
     dangling = sorted({
-        f"{role}->{tier}"
-        for mapping in (settings.get("role_default_tiers") or {},
-                        settings.get("offline_role_tiers") or {})
-        for role, tier in mapping.items()
-        if tier and str(tier) not in configured
+        f"{role}->{alias}"
+        for mapping in (settings.get("role_default_aliases") or {},
+                        settings.get("offline_role_aliases") or {})
+        for role, alias in mapping.items()
+        if alias and str(alias) not in configured
     })
-    add("roles_resolve", "Every role maps to a configured tier",
+    add("roles_resolve", "Every role maps to a configured alias",
         (not dangling) or not configured,
         ("dangling: " + ", ".join(dangling)) if dangling
-        else ("all resolve" if configured else "no tiers configured — not checked"),
-        why=("A role points at a tier this config does not define. Dispatch falls back to the default "
-             "tier, so the role silently stops getting the model you intended for it."),
-        fix="Point the role at a configured tier. role_default_tiers and offline_role_tiers are both "
+        else ("all resolve" if configured else "no aliases configured — not checked"),
+        why=("A role points at a alias this config does not define. Dispatch falls back to the default "
+             "alias, so the role silently stops getting the model you intended for it."),
+        fix="Point the role at a configured alias. role_default_aliases and offline_role_aliases are both "
             "editable on the Config tab.",
         action={"kind": "goto", "payload": {"view": "config"}})
 
@@ -2158,45 +2966,54 @@ def _health(settings: Mapping[str, Any], budget: Mapping[str, Any],
              "records the reconciliation so the gap is acknowledged rather than silently retried."),
         action={"kind": "reconcile_silent_dispatch", "payload": {"count": silent}})
 
-    # 12. Route events name their tier and model. Missing values make every table row '?'.
+    # 12. Route events name their alias and model. Missing values make every table row '?'.
     vague = [
         ev for ev in ledger
         if ev.get("event") == "route"
-        and (not ev.get("tier") or ev.get("model") in (None, "", "?"))
+        and (not _event_alias(ev) or ev.get("model") in (None, "", "?"))
     ]
-    add("routes_fully_described", "Route events record their tier and model",
-        not vague, (f"{len(vague)} route event(s) missing tier or model")
+    add("routes_fully_described", "Route events record their alias and model",
+        not vague, (f"{len(vague)} route event(s) missing alias or model")
         if vague else "all described",
-        why="A route event without a tier or model cannot be attributed, so every table shows it as '?'.",
+        why="A route event without a alias or model cannot be attributed, so every table shows it as '?'.",
         fix="Historical rows written by an older build. New dispatches record both; nothing to fix.")
 
-    # 13. Monthly counters are only meaningful if they can advance. A tier with dispatches and a
-    #     zero counter means reserve_tier_slot is not being reached.
-    lifetime = budget.get("tier_requests") or {}
-    now_used = _tier_used_now(budget, settings)
+    # 13. Monthly counters are only meaningful if they can advance. A alias with dispatches and a
+    #     zero counter means reserve_alias_slot is not being reached.
+    #
+    #     The comparison must be LIFETIME vs LIFETIME. It used to compare a lifetime count against
+    #     today's bucket, so on every new day (before any dispatch) an alias that had ever been used
+    #     reported "stalled" — a warning that fired on a perfectly healthy counter and taught the
+    #     operator to ignore the check. Today's window is the one that legitimately starts at zero.
+    lifetime = budget.get("alias_requests") or {}
+    now_used = _alias_used_now(budget, settings)
+    # Each capped alias is judged in its own active window: flint/beam are per day and solar
+    # per month, and `_alias_used_now` already reads each alias from the bucket of ITS OWN
+    # period. The previous code disabled the check for EVERY alias when any period was
+    # daily, which is how a healthy daily-capped alias got skipped.
     stalled = sorted(
-        t for t in (settings.get("free_tier_monthly_cap") or {})
+        t for t in (settings.get("free_alias_monthly_cap") or {})
         if int(lifetime.get(t, 0) or 0) > 0 and now_used.get(t, 0) == 0
     )
     add("cap_counter_advancing", "Cap counters advance with dispatch",
         not stalled,
         ("stalled for: " + ", ".join(stalled)) if stalled
-        else ("counters moving" if settings.get("free_tier_monthly_cap") else "no caps configured"),
+        else ("counters moving" if settings.get("free_alias_monthly_cap") else "no caps configured"),
         advisory=routed_n < 20,
-        why=("A tier has dispatches recorded but a zero monthly counter, so the cap reports far more "
+        why=("A alias has dispatches recorded but a zero monthly counter, so the cap reports far more "
              "headroom than you actually have and will not stop before the provider does."),
         fix=("The reservation path was not reached for those dispatches (pre-cap or a failed "
              "reserve). The cap now counts total dispatches, so new traffic self-corrects."))
 
-    # 13b. Billing classes must be explicit and known. A tier silently defaulting to "free" when it
+    # 13b. Billing classes must be explicit and known. A alias silently defaulting to "free" when it
     #      actually bills is the failure that made paid usage look free in every report.
     known_classes = set(BILLING_CLASSES)
     bad_billing = [
         f"{t.get('name')}:{t.get('billing') or 'unset'}"
-        for t in (settings.get("tiers") or [])
+        for t in (settings.get("aliases") or [])
         if str(t.get("billing") or "unmetered").strip().lower() not in known_classes
     ]
-    add("billing_classes_valid", "Every tier declares a known billing class",
+    add("billing_classes_valid", "Every alias declares a known billing class",
         not bad_billing,
         ("unknown: " + ", ".join(bad_billing)) if bad_billing else "all declared",
         why=("An unknown or missing billing class is treated as free, so metered or plan usage is "
@@ -2207,31 +3024,32 @@ def _health(settings: Mapping[str, Any], budget: Mapping[str, Any],
             "monetary value.",
         action={"kind": "goto", "payload": {"view": "config"}})
 
-    # 13b-2. No tier may point at a retired profile. Matched as WHOLE alias names: the legitimate
-    #        a legitimate alias contains a `-np`-like segment, and a substring ban took out the tier we
+    # 13b-2. No alias may point at a retired profile. Matched as WHOLE alias names: the legitimate
+    #        a legitimate alias contains a `-np`-like segment, and a substring ban took out the alias we
     #        actually run.
     banned_hits = [
         f"{t.get('name')}:{t.get('model')}"
-        for t in (settings.get("tiers") or [])
+        for t in (settings.get("aliases") or [])
         if str(t.get("model") or "").strip().lower() in BANNED_ALIASES_FOR_DASHBOARD
     ]
-    add("no_banned_local_profiles", "No tier targets a retired Basalt profile",
+    add("no_banned_local_profiles", "No alias targets a retired Basalt profile",
         not banned_hits,
         ("targets: " + ", ".join(banned_hits)) if banned_hits
         else "no np>=1 profiles referenced",
-        why=("np>=1 aliases are the retired multi-slot experiments. A tier pointing at one requests a "
-             "profile the rig no longer runs, so those dispatches fail instead of falling back."),
-        fix="Point the tier at a live alias — check /v1/models.",
+        why=("np>=1 profiles are the retired multi-slot experiments. A model alias pointing at one "
+             "requests a profile the rig no longer runs, so those dispatches fail instead of "
+             "falling back."),
+        fix="Point the model alias at a live profile — check /v1/models.",
         action={"kind": "goto", "payload": {"view": "config"}})
 
-    # 13b-3. The two Basalt tiers must never be advertised as concurrently runnable. They are ONE
+    # 13b-3. The two Basalt aliases must never be advertised as concurrently runnable. They are ONE
     #        profile at a time: qwen4 OR swift. Reporting 4+1=5 invented capacity the hardware cannot
     #        provide, and a batch mixing them deadlocks on the KV pool.
-    local_tiers = [t for t in (settings.get("tiers") or [])
+    local_aliases = [t for t in (settings.get("aliases") or [])
                    if "basalt" in str(t.get("provider") or "").lower()]
-    slot_list = [int(t.get("channels") or 0) for t in local_tiers]
+    slot_list = [int(t.get("channels") or 0) for t in local_aliases]
     # What must be TRUE is that the capacity view reports the CEILING, not the sum. Declaring two
-    # Basalt tiers is correct and expected (they are alternatives); the failure mode is a panel that
+    # Basalt aliases is correct and expected (they are alternatives); the failure mode is a panel that
     # adds them and advertises 4+1=5 concurrent slots, which the rig cannot deliver. So compare the
     # view's own reported capacity against the two candidate answers.
     capacity_sum = sum(slot_list)
@@ -2240,39 +3058,58 @@ def _health(settings: Mapping[str, Any], budget: Mapping[str, Any],
     exclusive_ok = (len(slot_list) <= 1
                     or reported == capacity_ceiling
                     or reported != capacity_sum)
-    add("local_tiers_are_exclusive", "Local tiers are alternatives, not additive",
+    add("local_aliases_are_exclusive", "Local aliases are alternatives, not additive",
         exclusive_ok,
         ("one profile resident at a time — ceilings " +
-         " / ".join(f"{t.get('name')}={int(t.get('channels') or 0)}" for t in local_tiers)
-         if len(slot_list) > 1 else "single local tier"),
-        why=("Both Basalt tiers load the same engine and only one model pack is resident at a time. "
+         " / ".join(f"{t.get('name')}={int(t.get('channels') or 0)}" for t in local_aliases)
+         if len(slot_list) > 1 else "single local alias"),
+        why=("Both Basalt aliases load the same engine and only one model pack is resident at a time. "
              "A dispatch to the non-resident model DOES swap it in, measured at ~20-25s per switch, "
              "so mixing them is expensive rather than impossible: every alternation pays a reload."),
         fix="Do not alternate qwen4 and swift in one batch; a reload per switch costs more than the "
             "work. Flint may run in parallel.")
 
-    # 13c. A tier's declared model must be one the provider actually serves. This is the failure that
+    # 13c. A alias's declared model must be one the provider actually serves. This is the failure that
     #      killed three subagents in 1.4s: config said qwen4-...-np8-512k while Basalt offered
     #      ...-np4-512k, so every local dispatch 404'd before it could do any work.
-    declared_models = [
-        (str(t.get("name")), str(t.get("model") or ""), str(t.get("provider") or ""))
-        for t in (settings.get("tiers") or [])
-        if t.get("model")
-    ]
+    #
+    #      Compare the RESOLVED id, not the configured one. Routing resolves a Basalt alias against
+    #      the live catalogue (`_resolve_for_display` shares `resolve_model`), so a re-provision
+    #      (`...-256k` -> `...-512k`) dispatches fine. Judging the raw configured value made this
+    #      check fire on a host where every route worked — measured: configured `qwen4-35b-a3b-256k`
+    #      reported "not served" while the router was correctly dispatching `qwen4-35b-a3b-512k`.
+    #      A health check that cries wolf on a healthy host trains the operator to ignore it.
+    declared_models = []
+    for row in (settings.get("aliases") or []):
+        if not row.get("model"):
+            continue
+        name = str(row.get("name"))
+        resolved, source = _resolve_for_display(settings, name)
+        declared_models.append((name, resolved, str(row.get("provider") or ""),
+                                 str(row.get("model") or ""), source))
     served = settings.get("served_models") or []
     missing_models = [
-        f"{name}:{model}" for name, model, prov in declared_models
+        f"{name}:{model}" for name, model, prov, _cfg, _src in declared_models
         if "basalt" in prov.lower() and served and model not in served
+    ]
+    # Report re-provisioned aliases separately: they are HEALTHY (the router self-corrects) but the
+    # stored config is behind the endpoint, which is worth saying rather than hiding.
+    reprovisioned = [
+        f"{name}: {cfg} -> {model}" for name, model, prov, cfg, src in declared_models
+        if "basalt" in prov.lower() and src == "endpoint" and cfg and cfg != model
     ]
     add("local_models_served", "Declared local models exist on the Basalt server",
         not missing_models,
         ("not served: " + ", ".join(missing_models)) if missing_models
-        else (f"{len([m for _, m, p in declared_models if 'basalt' in p.lower()])} local model(s) verified"
+        else ((f"{len([m for _, m, p, _c, _s in declared_models if 'basalt' in p.lower()])} "
+               "local model(s) verified")
+              + (f"; endpoint superseded stored ids ({'; '.join(reprovisioned)})"
+                 if reprovisioned else "")
               if served else "Basalt not reachable — not checked"),
         advisory=not served,
-        why=("A tier pointing at a model id the server does not offer fails every dispatch assigned to "
+        why=("A alias pointing at a model id the server does not offer fails every dispatch assigned to "
              "it, immediately and with a 404, before the child does any work."),
-        fix="Update the tier's model to one the server serves. Check /v1/models on the Basalt host.")
+        fix="Update the alias's model to one the server serves. Check /v1/models on the Basalt host.")
 
     # 13b-1b. A RETIRED profile must not be RESIDENT. Those aliases are not merely absent: each
     #         carries its own engine geometry, so loading one reconfigures the whole server.
@@ -2298,18 +3135,18 @@ def _health(settings: Mapping[str, Any], budget: Mapping[str, Any],
         fix="Request one of the live profiles (qwen4/swift) to swap the engine back, and do not "
             "call a retired alias.")
 
-    # 14a. Every tier named in the escalation ladder must still exist. The ladder is walked when a
-    #      task fails, so a retired name there means the retry targets a tier that cannot route.
+    # 14a. Every alias named in the escalation ladder must still exist. The ladder is walked when a
+    #      task fails, so a retired name there means the retry targets a alias that cannot route.
     ladder_names = [str(t).lower() for t in (settings.get("escalation_ladder") or [])]
-    ladder_known = {c.lower() for c in configured} | set(LEGACY_TIER_NAMES) | {"sol"}
+    ladder_known = {c.lower() for c in configured} | set(LEGACY_ALIAS_NAMES) | {"sol"}
     ladder_stale = [t for t in ladder_names if t and t not in ladder_known]
-    add("ladder_tiers_exist", "Escalation ladder names only configured tiers",
+    add("ladder_aliases_exist", "Escalation ladder names only configured aliases",
         (not ladder_stale) or not configured,
-        ("retired tier(s) in ladder: " + ", ".join(ladder_stale)) if ladder_stale
+        ("retired alias(s) in ladder: " + ", ".join(ladder_stale)) if ladder_stale
         else (f"{len(ladder_names)} rungs resolve" if ladder_names else "no ladder configured"),
         why=("A failed task escalates by walking this list. A retired name means the retry targets a "
-             "tier that cannot route, so the escalation fails instead of recovering the task."),
-        fix="Remove the retired tier from the ladder, or re-add it as a configured tier.",
+             "alias that cannot route, so the escalation fails instead of recovering the task."),
+        fix="Remove the retired alias from the ladder, or re-add it as a configured alias.",
         action={"kind": "goto", "payload": {"view": "config"}})
 
     # 14b. The ladder must not contain duplicates: a repeated rung silently shortens the climb.
@@ -2341,6 +3178,15 @@ def _health(settings: Mapping[str, Any], budget: Mapping[str, Any],
              "not been exercised, so the checks have had no chance to catch anything."),
         fix="Not a defect — expected on a fresh install. It clears once 20 dispatches are recorded.")
 
+    disabled = [str(x) for x in (settings.get("disabled_aliases") or []) if str(x).strip()]
+    add("disabled_routes", "Disabled routes are declared, not defects",
+        True,
+        (f"disabled: {', '.join(disabled)}") if disabled else "none disabled",
+        advisory=True,
+        why=("These aliases are switched off on the Config page and are skipped by delegation, "
+             "so effective capacity is lower than the model list."),
+        fix="Re-enable a route on the Config page if you need the capacity back.")
+
     failed = [c for c in checks if not c["ok"] and not c.get("advisory")]
     advisory = [c for c in checks if not c["ok"] and c.get("advisory")]
     return {
@@ -2352,6 +3198,12 @@ def _health(settings: Mapping[str, Any], budget: Mapping[str, Any],
     }
 
 
+# R19 decision: the compaction model ("glyph"/stealth/glyph-cluster:free) is an AUXILIARY
+#: (single-shot) route, NOT a routable alias. It is therefore intentionally absent from the alias
+#: list and the Routes table; it lives in `auxiliary.compression` and is editable via
+#: `compression_model`. The overview names it under `aux_routes`, never as a dispatch alias, so
+#: every view agrees. Do not "restore" it to the alias ladder.
+#:
 #: The auxiliary (single-shot) tasks this plugin routes, and what each one is FOR. Named `judge_*`
 #: rather than `orchestrate_*`: these are the release-gate judges, and the old names described the
 #: plugin instead of the job. Compression is included because it is the one aux route that runs on
@@ -2364,7 +3216,7 @@ AUX_ROUTES: tuple[tuple[str, str, str], ...] = (
     ("compression", "Compaction", "Summarises the conversation when the context window fills."),
     ("judge_sol", "Judge (Sol)", "Release gate: single-shot sol_plan / sol_check."),
     ("judge_fallback", "Judge (fallback)", "Release gate when Sol is unavailable."),
-    ("vision", "Vision", "Image understanding for the auxiliary tier."),
+    ("vision", "Vision", "Image understanding for the auxiliary alias."),
     ("title_generation", "Title generation", "Names a conversation on its first turn."),
 )
 
@@ -2395,7 +3247,7 @@ def read_auxiliary_config() -> dict[str, Any]:
 def _rate_limit_cooldowns() -> list[dict[str, Any]]:
     """Routes currently parked after an HTTP 429, for the status/dashboard view.
 
-    These need to be VISIBLE: a free tier that silently disappears from rotation looks like a
+    These need to be VISIBLE: a free alias that silently disappears from rotation looks like a
     routing bug, and the operator has no other way to learn that solar's allowance is gone — the
     provider publishes no usage counter for it.
     """
@@ -2493,18 +3345,18 @@ def _aux_routes(config: Mapping[str, Any] | None,
 def _role_matrix(ledger: Iterable[Mapping[str, Any]],
                  settings: Mapping[str, Any],
                  basalt_online: bool | None = None) -> list[dict[str, Any]]:
-    """Which tier actually served each agent role, and the intended one.
+    """Which alias actually served each agent role, and the intended one.
 
-    The one-glance question for this plugin: is `scout` really on the cheap tier, or has something
+    The one-glance question for this plugin: is `scout` really on the cheap alias, or has something
     quietly promoted it? Modelled on Session Lens's "best evidence by task type" strip.
 
     The intent depends on whether Basalt is UP. Comparing every role against
-    `offline_role_tiers` unconditionally marked `coder` as "not the configured tier" while Basalt was
-    serving it — the online intent is `role_default_tiers` (qwen4), not the offline fallback (flint).
+    `offline_role_aliases` unconditionally marked `coder` as "not the configured alias" while Basalt was
+    serving it — the online intent is `role_default_aliases` (qwen4), not the offline fallback (flint).
     `basalt_online=None` means the caller does not know, so one intent is picked and stated.
     """
-    online_intent = settings.get("role_default_tiers") or {}
-    offline_intent = settings.get("offline_role_tiers") or DEFAULT_OFFLINE
+    online_intent = settings.get("role_default_aliases") or {}
+    offline_intent = settings.get("offline_role_aliases") or DEFAULT_OFFLINE
     if basalt_online is True:
         intended, intent_state = online_intent, "online"
     elif basalt_online is False:
@@ -2527,18 +3379,18 @@ def _role_matrix(ledger: Iterable[Mapping[str, Any]],
             role = tail.split("(", 1)[0].strip().lower()
         if not role:
             continue
-        tier = LEGACY_TIER_NAMES.get(str(ev.get("tier") or "?").lower(),
-                                     str(ev.get("tier") or "?").lower())
+        alias = LEGACY_ALIAS_NAMES.get(str(_event_alias(ev) or "?").lower(),
+                                     str(_event_alias(ev) or "?").lower())
         row = roles.setdefault(role, {
-            "role": role, "tiers": Counter(), "tasks": 0, "reroutes": 0, "escalations": 0,
+            "role": role, "aliases": Counter(), "tasks": 0, "reroutes": 0, "escalations": 0,
         })
-        row["tiers"][tier] += 1
+        row["aliases"][alias] += 1
         row["tasks"] += 1
         # Keep the events so the verdict can be computed from DELIBERATE routing only.
         rows_by_role.setdefault(role, []).append(ev)
         if ev.get("basalt_offline_reroute"):
             row["reroutes"] += 1
-        # A VISION REROUTE IS NOT A ROUTING MISMATCH. The task was sent to a text-only tier and the
+        # A VISION REROUTE IS NOT A ROUTING MISMATCH. The task was sent to a text-only alias and the
         # image forced it elsewhere; that is the guard working, not the router disobeying. Counting
         # it made `coder` show amber for 3 events that were all correct behaviour.
         if ev.get("vision_rerouted"):
@@ -2548,51 +3400,51 @@ def _role_matrix(ledger: Iterable[Mapping[str, Any]],
 
     out = []
     for role, row in roles.items():
-        top_tier, top_n = row["tiers"].most_common(1)[0]
+        top_alias, top_n = row["aliases"].most_common(1)[0]
         want = str(intended.get(role) or "").lower()
-        # Which tiers a role genuinely CHOSE to use. A vision reroute or an offline fallback lands
+        # Which aliases a role genuinely CHOSE to use. A vision reroute or an offline fallback lands
         # the task somewhere else legitimately, so those events must not decide the verdict.
         deliberate = Counter()
         for ev in rows_by_role.get(role, []):
             if ev.get("vision_rerouted") or ev.get("basalt_offline_reroute") or ev.get("task_escalated"):
                 continue
-            deliberate[LEGACY_TIER_NAMES.get(str(ev.get("tier") or "?").lower(),
-                                             str(ev.get("tier") or "?").lower())] += 1
+            deliberate[LEGACY_ALIAS_NAMES.get(str(_event_alias(ev) or "?").lower(),
+                                             str(_event_alias(ev) or "?").lower())] += 1
         deliberate_top = deliberate.most_common(1)[0][0] if deliberate else None
         out.append({
             "role": role,
-            "tier": top_tier,
-            "tier_counts": dict(row["tiers"]),
+            "alias": top_alias,
+            "alias_counts": dict(row["aliases"]),
             "tasks": row["tasks"],
             "reroutes": row["reroutes"],
             "escalations": row["escalations"],
-            "intended_tier": want or None,
+            "intended_alias": want or None,
             "intent_state": intent_state,
-            # The verdict uses the DELIBERATE tier: still a mismatch if the router chose an
-            # unintended tier, not a mismatch when a guard moved the task and said so.
-            "deliberate_tier": deliberate_top,
+            # The verdict uses the DELIBERATE alias: still a mismatch if the router chose an
+            # unintended alias, not a mismatch when a guard moved the task and said so.
+            "deliberate_alias": deliberate_top,
             "vision_reroutes": row.get("vision_reroutes", 0),
             # None when the role has no configured intent, so the UI shows no verdict rather than
             # a false "mismatch" for a role nobody wrote a rule for.
             "matches_intended": (
-                (deliberate_top or top_tier) == want
+                (deliberate_top or top_alias) == want
             ) if want else None,
         })
     # The judge never routes a child, so add it explicitly from gate events. Without this the role
     # strip showed every worker but not the model that approves their releases.
     gates = [ev for ev in ledger
              if ev.get("event") == "gate"
-             and str(ev.get("judge_tier") or "sol").lower() == "sol"]
+             and _event_judge(ev).lower() == "sol"]
     if gates:
         verdicts = Counter(str(ev.get("verdict") or "?") for ev in gates)
         out.append({
             "role": "judge",
-            "tier": "sol",
-            "tier_counts": {"sol": len(gates)},
+            "alias": "sol",
+            "alias_counts": {"sol": len(gates)},
             "tasks": len(gates),
             "reroutes": 0,
             "escalations": 0,
-            "intended_tier": "sol",
+            "intended_alias": "sol",
             "intent_state": intent_state,
             "matches_intended": True,
             # Distinguishes judge calls from delegated children everywhere this row is summarised.
@@ -2619,20 +3471,20 @@ def _alerts(health: Mapping[str, Any], budget: Mapping[str, Any],
             "view": "health",
         })
 
-    for tier in budget.get("tiers") or []:
-        if tier.get("exhausted"):
+    for alias in budget.get("aliases") or []:
+        if alias.get("exhausted"):
             alerts.append({
                 "level": "warn",
-                "title": f"{tier['tier']} monthly allowance exhausted",
-                "detail": f"{tier['used']}/{tier['cap']} used; new work overflows to "
-                          f"{budget.get('overflow_tier') or 'refusal'}",
+                "title": f"{alias['alias']} monthly allowance exhausted",
+                "detail": f"{alias['used']}/{alias['cap']} used; new work overflows to "
+                          f"{budget.get('overflow_alias') or 'refusal'}",
                 "view": "budget",
             })
-        elif tier.get("pct", 0) >= 80:
+        elif alias.get("pct", 0) >= 80:
             alerts.append({
                 "level": "warn",
-                "title": f"{tier['tier']} at {tier['pct']}% of its monthly allowance",
-                "detail": f"{tier['used']}/{tier['cap']} used, resets {budget.get('resets')}",
+                "title": f"{alias['alias']} at {alias['pct']}% of its monthly allowance",
+                "detail": f"{alias['used']}/{alias['cap']} used, resets {budget.get('resets')}",
                 "view": "budget",
             })
 
@@ -2641,8 +3493,8 @@ def _alerts(health: Mapping[str, Any], budget: Mapping[str, Any],
             "level": "info",
             "title": (f"{budget['overflow_events']} "
                       f"{'dispatch' if budget['overflow_events'] == 1 else 'dispatches'} "
-                      f"overflowed to a paid tier"),
-            "detail": f"free-tier cap reached; overflow target {budget.get('overflow_tier') or 'none'}",
+                      f"overflowed to a paid alias"),
+            "detail": f"free-alias cap reached; overflow target {budget.get('overflow_alias') or 'none'}",
             "view": "budget",
         })
 
@@ -2653,16 +3505,137 @@ def _alerts(health: Mapping[str, Any], budget: Mapping[str, Any],
             "title": (f"{sum(r['vision_reroutes'] for r in misrouted)} "
                       f"image {'task' if sum(r['vision_reroutes'] for r in misrouted) == 1 else 'tasks'} "
                       f"rerouted for vision"),
-            "detail": "the requested tier was text-only and the image was moved to a capable tier",
+            "detail": "the requested alias was text-only and the image was moved to a capable alias",
             "view": "routes",
+        })
+
+    disabled = [str(x) for x in (settings.get("disabled_aliases") or []) if str(x).strip()]
+    if disabled:
+        alerts.append({
+            "level": "info",
+            "title": f"{len(disabled)} route{'s' if len(disabled) != 1 else ''} disabled",
+            "detail": ("disabled: " + ", ".join(disabled)
+                       + " — excluded from delegation, so capacity is lower than the model list"),
+            "view": "config",
         })
 
     return alerts
 
 
+def _with_live_context(settings: Mapping[str, Any],
+                       served_models: list[str] | None,
+                       served_context: dict[str, int] | None,
+                       served_parallel: dict[str, int] | None = None) -> dict[str, Any]:
+    """Config payload where each alias carries the CONTEXT ITS ENDPOINT REPORTS.
+
+    A stored per-alias `context_length` is a snapshot of a decision that changes whenever the engine
+    is re-provisioned — measured here: config said 262,144 while the endpoint reported 524,288 for the
+    same model, so every view was reporting half the real window. The endpoint is authoritative, so
+    the live value wins and the stored one is kept only as the fallback.
+
+    `context_source` says which one a reader is looking at. Without it a stale configured number and a
+    live one are indistinguishable, which is the failure this replaces.
+    """
+    out = dict(settings)
+    # The caller's probe result wins, but `read_settings()` now carries the live catalogue itself.
+    # Falling straight to `[]` discarded it, so the Config view showed an empty picker — and posted
+    # an empty list with every write — even though the endpoint had answered.
+    effective_served = list(served_models) if served_models else list(settings.get("served_models") or [])
+    out["served_models"] = effective_served
+    live = dict(served_context or {})
+    # Give the resolver the catalogue it needs. `read_settings()` carries the aliases but not the live
+    # catalogue, so resolving against a bare copy silently fell back to config — the dashboard would
+    # then show the stale id while dispatch used the fresh one.
+    resolvable = {**dict(settings),
+                  "served_models": effective_served,
+                  "served_context": live}
+    rows: list[dict[str, Any]] = []
+    for alias in (settings.get("aliases") or []):
+        if not isinstance(alias, Mapping):
+            continue
+        row = dict(alias)
+        name = str(row.get("name") or "")
+        configured = str(row.get("model") or "")
+        # RESOLVE THE ID FIRST, then look up its window. Joining on the configured id means a
+        # re-provision (256k -> 512k) leaves the dashboard showing the old id AND the old window while
+        # dispatch already uses the new one — the exact drift this replaces.
+        model, model_source = _resolve_for_display(resolvable, name)
+        row["model"] = model
+        if model != configured:
+            row["configured_model"] = configured
+        row["model_source"] = model_source
+        tokens = live.get(model) or (live.get(configured) if model_source == "config" else None)
+        if isinstance(tokens, int) and tokens > 0:
+            row["context_live"] = tokens
+            row["context_length"] = tokens
+            row["context_source"] = "endpoint"
+        else:
+            row["context_live"] = None
+            try:
+                cfg_ctx = int(row.get("context_length") or 0)
+            except (TypeError, ValueError):
+                cfg_ctx = 0
+            if cfg_ctx > 0:
+                row["context_source"] = "config"
+            else:
+                row["context_length"] = None
+                row["context_source"] = "unknown"
+        # Parallel capacity: effective channels + provenance, mirroring context.
+        try:
+            from ..settings import OrchestrateSettings, load_settings
+
+            ls = load_settings({"aliases": list(settings.get("aliases") or [])})
+            if isinstance(settings.get("aliases"), list):
+                ls.aliases = [dict(r) for r in settings["aliases"] if isinstance(r, Mapping)]
+            ls.served_models = list(effective_served)
+            ls.served_context = dict(live)
+            sp = served_parallel if served_parallel is not None else settings.get("served_parallel")
+            if isinstance(sp, Mapping):
+                ls.served_parallel = dict(sp)
+            eff_ch, ch_src = ls.effective_channels(name)
+            row["channels"] = eff_ch
+            row["channels_source"] = ch_src
+            row["channels_live"] = ls.live_parallel_capacity(name)
+        except Exception:
+            row["channels_source"] = "config"
+        rows.append(row)
+    out["aliases"] = rows
+    out["served_context"] = live
+    return out
+
+
+def _resolve_for_display(settings: Mapping[str, Any], alias: str) -> tuple[str, str]:
+    """(model_id, source) using the SAME resolver the router uses.
+
+    Shares `OrchestrateSettings.resolve_model` rather than re-implementing the rule, so the dashboard
+    cannot drift from dispatch — the failure mode being that one says 512k and the other sends 256k.
+    Falls back to the configured id if settings cannot be rebuilt (a partial payload must not crash).
+    """
+    for row in (settings.get("aliases") or []):
+        if isinstance(row, Mapping) and str(row.get("name")) == alias:
+            configured = str(row.get("model") or "")
+            break
+    else:
+        configured = ""
+    try:
+        from ..settings import OrchestrateSettings, load_settings
+
+        live_settings = load_settings({"aliases": list(settings.get("aliases") or [])})
+        if isinstance(settings.get("aliases"), list):
+            live_settings.aliases = [dict(r) for r in settings["aliases"] if isinstance(r, Mapping)]
+        live_settings.served_models = list(settings.get("served_models") or [])
+        live_settings.served_context = dict(settings.get("served_context") or {})
+        if isinstance(live_settings, OrchestrateSettings):
+            return live_settings.resolve_model(alias)
+    except Exception:
+        pass
+    return configured, "config"
+
+
 def overview(basalt_online: bool | None = None,
              served_models: list[str] | None = None,
-             loaded_models: list[str] | None = None) -> dict[str, Any]:
+             loaded_models: list[str] | None = None,
+             served_context: dict[str, int] | None = None) -> dict[str, Any]:
     """Everything the tab needs, in one payload. Each panel degrades independently.
 
     ``basalt_online`` is passed in rather than probed here: this function must not make a network
@@ -2679,12 +3652,12 @@ def overview(basalt_online: bool | None = None,
     # Sol never appears in a `route` event; its row is derived from gate calls so the judge is
     # visible in the same table as the workers, clearly marked as single-shot.
     sol_row = _sol_route_row(ledger)
-    if sol_row is None and any(str(t.get("name")) == "sol" for t in (settings.get("tiers") or [])):
+    if sol_row is None and any(str(t.get("name")) == "sol" for t in (settings.get("aliases") or [])):
         # Configured but never called: still list it, at zero, so the table shows every route the
         # config declares rather than only the ones that happen to have traffic.
-        sol_cfg = next(t for t in settings["tiers"] if str(t.get("name")) == "sol")
+        sol_cfg = next(t for t in settings["aliases"] if str(t.get("name")) == "sol")
         sol_row = {
-            "tier": "sol", "model": str(sol_cfg.get("model") or ""),
+            "alias": "sol", "model": str(sol_cfg.get("model") or ""),
             "dispatches": 0, "reroutes": 0, "vision_reroutes": 0, "overflows": 0,
             "escalations": 0, "last_used": None, "top_label": "",
             "single_shot": True, "counted_from": "gate_calls", "has_traffic": False,
@@ -2698,25 +3671,25 @@ def overview(basalt_online: bool | None = None,
     # free/paid split by every judge call, so single-shot rows are excluded here and reported apart.
     total_dispatches = sum(r["dispatches"] for r in routes if not r.get("single_shot"))
     total_judge_calls = sum(r["dispatches"] for r in routes if r.get("single_shot"))
-    tier_totals = Counter()
+    alias_totals = Counter()
     for r in routes:
-        tier_totals[r["tier"]] += r["dispatches"]
+        alias_totals[r["alias"]] += r["dispatches"]
 
     # THREE-way split by billing class. Collapsing "metered" (Command Code, real money against a
     # monthly allowance) with "plan" (Codex Plus entitlement, no monetary value) reported plan usage
     # as if it were spend, and reported both as if they were free before this.
-    billing_by_tier: dict[str, str] = {}
-    for t in (settings.get("tiers") or []):
+    billing_by_alias: dict[str, str] = {}
+    for t in (settings.get("aliases") or []):
         name = str(t.get("name"))
-        billing_by_tier[name] = normalize_billing(
+        billing_by_alias[name] = normalize_billing(
             t.get("billing") or ("metered" if t.get("paid") else "unmetered"))
-    billing_by_tier.setdefault("sol", "plan")
+    billing_by_alias.setdefault("sol", "plan")
 
-    dispatch_totals = {t: n for t, n in tier_totals.items() if t != "sol"}
+    dispatch_totals = {t: n for t, n in alias_totals.items() if t != "sol"}
     metered_dispatches = sum(
-        n for t, n in dispatch_totals.items() if billing_by_tier.get(t, "unmetered") == "metered"
+        n for t, n in dispatch_totals.items() if billing_by_alias.get(t, "unmetered") == "metered"
     )
-    # PLAN WORK IS THE JUDGE. Sol never emits a `route` event, so summing dispatched tiers reported
+    # PLAN WORK IS THE JUDGE. Sol never emits a `route` event, so summing dispatched aliases reported
     # plan=0 even with 20 gate calls in the ledger — a "0 where we know there is activity" number,
     # which is the fastest way to lose trust in the whole panel. Gate calls ARE plan work: they
     # spend the entitlement. Counted from gate events.
@@ -2742,7 +3715,7 @@ def overview(basalt_online: bool | None = None,
     budget_view = _budget_view(budget, settings, ledger)
     capacity_view = _capacity_view(settings)
     # The probe's advertised model list rides on settings so the health check can compare declared
-    # tier models against what the server actually offers.
+    # alias models against what the server actually offers.
     if served_models:
         settings = {**settings, "served_models": list(served_models)}
     health_view = _health(settings, budget, ledger, state, loaded_models=loaded_models)
@@ -2758,12 +3731,12 @@ def overview(basalt_online: bool | None = None,
             "ledger_events": len(ledger),
             "dispatches_total": total_dispatches,
             "judge_calls_total": total_judge_calls,
-            "dispatches_by_tier": dict(tier_totals),
+            "dispatches_by_alias": dict(alias_totals),
             "free_dispatches": free_dispatches,
             "paid_dispatches": paid_dispatches,
             "metered_dispatches": metered_dispatches,
             "plan_dispatches": plan_dispatches,
-            "billing_by_tier": billing_by_tier,
+            "billing_by_alias": billing_by_alias,
             # All model work, routed children + judge calls. The share below divides by this.
             "model_work_total": model_work_total,
             "free_share_pct": round((free_dispatches / model_work_total) * 100.0, 1)
@@ -2784,5 +3757,9 @@ def overview(basalt_online: bool | None = None,
         "gates": _gates(ledger),
         "health": health_view,
         # settings, plus the live catalogue so the model picker can only offer ids that exist.
-        "config": {**settings, "served_models": list(served_models or [])},
+        # settings, plus the live catalogue so the model picker can only offer ids that exist and the
+        # Config table can show the CONTEXT THE ENDPOINT REPORTS rather than a stored value. Each
+        # alias carries `context_live` (from the endpoint) and `context_source` so the UI can say
+        # which number it is showing instead of passing one off as the other.
+        "config": _with_live_context(settings, served_models, served_context),
     }

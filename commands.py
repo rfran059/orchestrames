@@ -10,19 +10,7 @@ from .health import BasaltHealthMonitor
 from .settings import OrchestrateSettings
 from .store import OrchestrateStore, next_month_start
 from .telemetry.commands import handle_tokens_command
-
-_HELP = """/orchestrate commands:
-  /orchestrate status                      Show mode, lane, Basalt status, gates, Sol budget, tier counts, and telemetry
-  /orchestrate tokens [session|24h|reset]  Show token spread, cache hit rate, compactions, loop blocks, and escalations
-  /orchestrate probe                       Force an immediate live health check against local Basalt
-  /orchestrate on | off                    Enable or disable orchestration mode
-  /orchestrate lane <quick|standard|high>  Manually set the active lane
-  /orchestrate unlock | lock               Temporarily bypass or re-enforce high-lane edit/commit gates
-  /orchestrate budget [reset|reset-all]    Inspect or reset Sol budget (reset-all also clears tier counts)
-  /orchestrate ledger [N]                  Show the last N route/gate/block events (default 15)
-  /orchestrate reset                       Reset lane, gates, failure counter, and session token counters
-  /orchestrate help                        Show this message"""
-
+from .store_compat import alias_counts, alias_windows, reset_budget
 
 class OrchestrateCommand:
     def __init__(
@@ -69,35 +57,36 @@ class OrchestrateCommand:
                 force=True,
             )
             # Report the EFFECTIVE map, not the defaults: an operator override of
-            # offline_role_tiers is honoured by the router, so naming only the defaults would lie.
+            # offline_role_aliases is honoured by the router, so naming only the defaults would lie.
             offline_summary = ", ".join(
-                f"{role}->{tier}"
-                for role, tier in sorted((settings.offline_role_tiers or {}).items())
+                f"{role}->{alias}"
+                for role, alias in sorted((settings.offline_role_aliases or {}).items())
             ) or "(none configured)"
             if p.online:
-                # Name the local tier and its REAL shape. This line used to print
+                # Name the local alias and its REAL shape. This line used to print
                 # `max_parallel_subagents` (the subagent cap) as the engine's slot count, so a
                 # 4-slot Basalt read as "8 x 131072" — wrong in a way that matters, because the
                 # cap and the engine's concurrency are different numbers.
-                tiers = settings.tier_map()
+                aliases = settings.alias_map()
                 local = (
-                    settings.role_default_tiers.get("scout")
-                    if settings.role_default_tiers
-                    else settings.default_tier
+                    settings.role_default_aliases.get("scout")
+                    if settings.role_default_aliases
+                    else settings.default_alias
                 )
-                if not local or local not in tiers or not settings.is_basalt_tier(local):
-                    local = (settings.basalt_tier_names() or [settings.default_tier])[0]
-                cfg_local = tiers.get(local, {})
-                ctx = int(cfg_local.get("context_length") or settings.local_context_window)
+                if not local or local not in aliases or not settings.is_basalt_alias(local):
+                    local = (settings.basalt_alias_names() or [settings.default_alias])[0]
+                cfg_local = aliases.get(local, {})
+                ctx_val, _ctx_src = settings.effective_context_length(local)
+                ctx = f"{int(ctx_val) // 1024}k" if ctx_val else "—"
                 slots = self._local_slots(local, settings)
                 rch = ", ".join(
-                    f"{role}->{tier}"
-                    for role, tier in sorted(settings.role_default_tiers.items())
-                    if settings.is_basalt_tier(tier)
+                    f"{role}->{alias}"
+                    for role, alias in sorted(settings.role_default_aliases.items())
+                    if settings.is_basalt_alias(alias)
                 ) or "(none)"
                 return (
                     f"Basalt ONLINE at {p.url} (HTTP {p.status_code}, {p.latency_ms}ms). "
-                    f"Local tier `{local}`: {slots} channel(s) x {ctx} ctx. "
+                    f"Local alias `{local}`: {slots} channel(s) x {ctx_val} ctx ({ctx} ctx). "
                     f"Local roles: {rch}. "
                     f"Up to {settings.max_parallel_subagents} subagents in parallel."
                 )
@@ -226,17 +215,17 @@ class OrchestrateCommand:
         self.store.append_ledger("lane_change", conv_id=conv_id, from_lane=current.get("lane"), to_lane=target, reason="user_command")
         return f"Lane set to '{target}' for session {conv_id}."
 
-    def _tier_dispatch_summary(self, settings: OrchestrateSettings, counts: dict[str, Any],
+    def _alias_dispatch_summary(self, settings: OrchestrateSettings, counts: dict[str, Any],
                                limit: int = 4) -> str:
-        """Per-tier lifetime dispatch counts, named from the CONFIGURED ladder.
+        """Per-alias lifetime dispatch counts, named from the CONFIGURED ladder.
 
-        The counter was hardcoded as `local/flint/beam/deepseek`, so once the local tiers were
+        The counter was hardcoded as `local/flint/beam/deepseek`, so once the local aliases were
         renamed (local -> qwen4/qwen4x4, and later to qwen4) every local dispatch vanished and 0 was reported
-        0 forever. Retired names are folded into their current tier so historical counts are not
-        lost, and only tiers with traffic are listed to keep the line short.
+        0 forever. Retired names are folded into their current alias so historical counts are not
+        lost, and only aliases with traffic are listed to keep the line short.
         """
         merged: dict[str, int] = {}
-        # `deep` was the OLD NAME FOR DEEPSEEK, not a local tier. Folding it into qwen4 made
+        # `deep` was the OLD NAME FOR DEEPSEEK, not a local alias. Folding it into qwen4 made
         # historical DeepSeek dispatches read as free local work — inflating the free share.
         legacy = {"local": "qwen4", "deep": "deepseek", "qwen4x4": "qwen4", "swiftx1": "swift"}
         for name, value in (counts or {}).items():
@@ -250,44 +239,50 @@ class OrchestrateCommand:
             merged[key] = merged.get(key, 0) + n
         if not merged:
             return "none"
-        order = [t.get("name") for t in settings.tiers] + ["sol"]
+        order = [t.get("name") for t in settings.aliases] + ["sol"]
         ranked = sorted(
             merged.items(),
             key=lambda kv: (order.index(kv[0]) if kv[0] in order else len(order), -kv[1]),
         )
-        shown = [f"{tier}={n}" for tier, n in ranked[:limit]]
+        shown = [f"{alias}={n}" for alias, n in ranked[:limit]]
         if len(ranked) > limit:
             shown.append(f"+{len(ranked) - limit} more")
         return ", ".join(shown)
 
-    def _local_slots(self, tier: str, settings: OrchestrateSettings) -> int:
-        """How many channels the local engine serves for this tier.
+    def _local_slots(self, alias: str, settings: OrchestrateSettings) -> int:
+        """How many channels the local engine serves for this alias.
 
         Not `max_parallel_subagents`: that is how many children the AGENT may run, not how many
         slots the engine has. Conflating them reported the assigned-child cap as local parallelism.
 
-        A single-channel tier reports 1. Otherwise the tier's own `channels`/`slots` key wins, then
-        the tier-name convention (``qwen4`` -> 4), then the configured `qwen4_channels`.
+        A single-channel alias reports 1. Otherwise the alias's own `channels`/`slots` key wins, then
+        the alias-name convention (``qwen4`` -> 4), then the configured `qwen4_channels`.
         """
-        cfg = settings.tier_map().get(tier, {})
-        for key in ("channels", "slots", "parallel"):
-            try:
-                value = int(cfg.get(key))  # type: ignore[arg-type]
-                if value > 0:
-                    return value
-            except (TypeError, ValueError):
-                continue
-        # `qwen4` names its channel count; trust the tier before the flat default.
-        m = re.search(r"x(\d+)$", str(tier))
-        if m:
-            try:
-                return int(m.group(1))
-            except ValueError:
-                pass
-        return max(1, int(settings.qwen4_channels))
+        cfg = settings.alias_map().get(alias, {})
+        # Effective channels: explicit config wins, then endpoint discovery, then default 1.
+        eff, _src = settings.effective_channels(alias)
+        # Keep legacy behaviour: an alias-level `channels` key already handled by effective_channels.
+        # Fall back to the alias-name convention only if effective gave the bare default.
+        if eff == 1:
+            for key in ("channels", "slots", "parallel"):
+                try:
+                    value = int(cfg.get(key))  # type: ignore[arg-type]
+                    if value > 0:
+                        return value
+                except (TypeError, ValueError):
+                    continue
+            m = re.search(r"x(\d+)$", str(alias))
+            if m:
+                try:
+                    return int(m.group(1))
+                except ValueError:
+                    pass
+            if alias.startswith("qwen4"):
+                return max(1, int(settings.qwen4_channels))
+        return max(1, int(eff))
 
     def _format_budget(self, settings: OrchestrateSettings) -> str:
-        """Sol spend plus the monthly free-tier allowances and where overflow goes."""
+        """Sol spend plus the monthly free-alias allowances and where overflow goes."""
         b = self.store.budget_status(settings.sol_budget_per_day, settings.sol_budget_per_week)
         if b.get("unlimited"):
             budget_block = (
@@ -312,16 +307,16 @@ class OrchestrateCommand:
         return f"{budget_block}\n{self._format_monthly_caps(settings)}"
 
     def _format_offline_routes(self, settings: OrchestrateSettings) -> str:
-        """The role -> tier map actually in force while Basalt is down.
+        """The role -> alias map actually in force while Basalt is down.
 
         Status printed only `OFFLINE` plus a hardcoded 'Beam/Flint' label, which went stale the
-        moment the ladder was re-tiered and never reflected an `offline_role_tiers` override. The
+        moment the ladder was re-mapped and never reflected an `offline_role_aliases` override. The
         map below is read from settings, so it is always what the router will really do.
         """
-        routes = settings.offline_role_tiers or {}
+        routes = settings.offline_role_aliases or {}
         if not routes:
             return ""
-        pairs = ", ".join(f"{role} -> {tier}" for role, tier in sorted(routes.items()))
+        pairs = ", ".join(f"{role} -> {alias}" for role, alias in sorted(routes.items()))
         return f"  Basalt offline reroutes: {pairs}"
 
     @staticmethod
@@ -348,10 +343,10 @@ class OrchestrateCommand:
         except (ValueError, TypeError):
             return False
 
-    def _api_requests_per_tier(self, settings: OrchestrateSettings) -> dict[str, int]:
-        """Real provider request counts per tier, from telemetry.
+    def _api_requests_per_alias(self, settings: OrchestrateSettings) -> dict[str, int]:
+        """Real provider request counts per alias, from telemetry.
 
-        Duplicated from `dashboard/_aggregate._api_requests_per_tier` rather than imported: the
+        Duplicated from `dashboard/_aggregate._api_requests_per_alias` rather than imported: the
         dashboard is loaded by file path in the desktop process and the CLI runs in the gateway. Both
         read the same telemetry file, so they must agree — a test asserts they do.
         """
@@ -363,55 +358,55 @@ class OrchestrateCommand:
             return {}
         start = self._cycle_start_epoch()
         models: dict[str, set[str]] = {}
-        for t in (settings.tiers or []):
+        for t in (settings.aliases or []):
             name = str(t.get("name") or "")
             model = str(t.get("model") or "")
             if name and model:
                 models.setdefault(name, set()).add(model)
         out: dict[str, int] = {}
-        for tier, ids in models.items():
+        for alias, ids in models.items():
             n = sum(
                 1 for r in rows
                 if str(r.get("model") or "") in ids and self._ts_at_or_after(r.get("ts"), start)
             )
             if n:
-                out[tier] = n
+                out[alias] = n
         return out
 
     def _format_monthly_caps(self, settings: OrchestrateSettings) -> str:
-        """`flint 137/1000 today (13.7%), resets 2026-12-07` per metered tier.
+        """`flint 137/1000 today (13.7%), resets 2026-12-07` per metered alias.
 
-        The WINDOW is per tier: flint and beam allow 1000 requests PER DAY, so reporting them out of
-        a monthly bucket understated pressure by up to 30x. The helper now reads each tier's own
+        The WINDOW is per alias: flint and beam allow 1000 requests PER DAY, so reporting them out of
+        a monthly bucket understated pressure by up to 30x. The helper now reads each alias's own
         period and names it in the label.
         """
-        caps = settings.free_tier_monthly_cap or {}
+        caps = settings.free_alias_monthly_cap or {}
         metered = {k: int(v or 0) for k, v in caps.items() if int(v or 0) > 0}
-        overflow = settings.free_tier_cap_overflow or "refuse"
+        overflow = settings.free_alias_cap_overflow or "refuse"
         if not metered and not any(int(v or 0) <= 0 for v in caps.values()):
-            return "Free-tier allowances: none configured (unmetered)."
+            return "Free-alias allowances: none configured (unmetered)."
         # THE CAP IS IN API REQUESTS, NOT DISPATCHES. The provider bills one request per tool turn,
         # so 8 flint dispatches cost 243 requests. This line used to print the dispatch reservation
         # and call it "reserved", which under-reported by ~20x next to a dashboard showing the real
         # figure — the same number meaning two things is worse than one honest number.
         #
-        # THE WINDOW IS PER TIER. flint and beam allow 1000 requests PER DAY; a monthly bucket made
+        # THE WINDOW IS PER ALIAS. flint and beam allow 1000 requests PER DAY; a monthly bucket made
         # the same 1000 look like a month's budget, understating how close the day was to the wall.
-        periods = dict(settings.free_tier_cap_period or {})
+        periods = dict(settings.free_alias_cap_period or {})
         # ONE calculation, shared with the dashboard. These used to be two implementations and they
         # disagreed in the same session (253 vs 251 for flint, 4 vs 0 for beam).
-        totals = self.store.tier_window_totals(metered, periods,
+        totals = alias_windows(self.store, metered, periods,
                                               cycle_start_epoch=self._cycle_start_epoch())
         windows = sorted({periods.get(t, "month") for t in metered})
         if len(windows) == 1:
-            header = ("Free-tier allowances (per day, resets daily):" if windows[0] == "day"
-                      else f"Free-tier allowances (billing cycle, resets {next_month_start()}):")
+            header = ("Free-alias allowances (per day, resets daily):" if windows[0] == "day"
+                      else f"Free-alias allowances (billing cycle, resets {next_month_start()}):")
         else:
-            header = "Free-tier allowances (window differs by tier):"
+            header = "Free-alias allowances (window differs by alias):"
         lines = [header]
-        for tier, cap in metered.items():
-            t = totals.get(tier) or {}
-            period = str(t.get("period") or periods.get(tier, "month")).lower()
+        for alias, cap in metered.items():
+            t = totals.get(alias) or {}
+            period = str(t.get("period") or periods.get(alias, "month")).lower()
             used = int(t.get("used") or 0)
             pct = (used / cap * 100.0) if cap else 0.0
             flag = "  EXHAUSTED" if used >= cap else ""
@@ -419,26 +414,26 @@ class OrchestrateCommand:
                 else "dispatches"
             when = "today" if period == "day" else "this cycle"
             lines.append(
-                f"  {tier}: {used}/{cap} API requests {when} ({pct:.1f}%) [{basis}]{flag}"
+                f"  {alias}: {used}/{cap} API requests {when} ({pct:.1f}%) [{basis}]{flag}"
             )
 
-        # UNCAPPED tiers that are still being USED must be shown too. `solar` has no plugin-side
+        # UNCAPPED aliases that are still being USED must be shown too. `solar` has no plugin-side
         # cap because the Nous plan's quota is the real ceiling and publishes no request counter, so
-        # a cap-only listing hid the one tier whose usage is invisible everywhere else — which is
-        # exactly the tier that needs watching. Its 429 cooldown is the only boundary, so say so.
-        uncapped = {k: 0 for k, v in (settings.free_tier_monthly_cap or {}).items()
+        # a cap-only listing hid the one alias whose usage is invisible everywhere else — which is
+        # exactly the alias that needs watching. Its 429 cooldown is the only boundary, so say so.
+        uncapped = {k: 0 for k, v in (settings.free_alias_monthly_cap or {}).items()
                     if int(v or 0) <= 0}
         if uncapped:
-            extra = self.store.tier_window_totals(uncapped, periods,
+            extra = alias_windows(self.store, uncapped, periods,
                                                  cycle_start_epoch=self._cycle_start_epoch())
-            for tier, t in sorted(extra.items()):
+            for alias, t in sorted(extra.items()):
                 used = int(t.get("used") or 0)
                 if used <= 0:
                     continue
-                period = str(t.get("period") or periods.get(tier, "month")).lower()
+                period = str(t.get("period") or periods.get(alias, "month")).lower()
                 when = "today" if period == "day" else "this cycle"
                 lines.append(
-                    f"  {tier}: {used} API requests {when} (no plugin cap — provider quota is the "
+                    f"  {alias}: {used} API requests {when} (no plugin cap — provider quota is the "
                     f"limit; a 429 parks the route for 12h)"
                 )
         lines.append(
@@ -470,7 +465,7 @@ class OrchestrateCommand:
                 timeout_s=settings.basalt_probe_timeout_s,
                 ttl_s=settings.basalt_probe_ttl_s,
             )
-            tc = self.store.tier_request_counts()
+            tc = alias_counts(self.store)
             fp = (conv.get("release_fingerprint") or "")[:12] or "none"
             basalt_str = (
                 f"ONLINE ({p.latency_ms}ms)" if p.online else f"OFFLINE -> rerouted ({p.error})"
@@ -484,7 +479,7 @@ class OrchestrateCommand:
                 f"push_approved={conv.get('push_approved_sha') or 'none'}",
                 f"  consecutive_failures={conv['consecutive_failures']} | stop_count={conv['stop_count']}",
                 f"Sol: {b.get('summary') or 'uncapped'} | "
-                f"Dispatches (lifetime): {self._tier_dispatch_summary(settings, tc)}",
+                f"Dispatches (lifetime): {self._alias_dispatch_summary(settings, tc)}",
             ]
             offline_map = self._format_offline_routes(settings) if not p.online else ""
             if offline_map:
@@ -506,11 +501,11 @@ class OrchestrateCommand:
 
     def _handle_budget(self, rest: list[str], settings: OrchestrateSettings) -> str:
         if rest and rest[0].lower() in ("reset", "reset-all"):
-            include_tiers = rest[0].lower() == "reset-all"
-            self.store.reset_budget(include_tiers=include_tiers)
+            include_aliases = rest[0].lower() == "reset-all"
+            reset_budget(self.store, include_aliases)
             return (
-                "Sol budget, tier dispatch counters and monthly allowances reset to 0."
-                if include_tiers
+                "Sol budget, alias dispatch counters and monthly allowances reset to 0."
+                if include_aliases
                 else "Sol budget counters reset to 0."
             )
         return self._format_budget(settings)
@@ -523,7 +518,7 @@ class OrchestrateCommand:
             timeout_s=settings.basalt_probe_timeout_s,
             ttl_s=settings.basalt_probe_ttl_s,
         )
-        tc = self.store.tier_request_counts()
+        tc = alias_counts(self.store)
         fp = (conv.get("release_fingerprint") or "")[:12] or "none"
         basalt_str = (
             f"ONLINE ({p.latency_ms}ms)" if p.online else f"OFFLINE -> rerouted ({p.error})"
@@ -539,7 +534,7 @@ class OrchestrateCommand:
             f"push_approved={conv.get('push_approved_sha') or 'none'}",
             f"  consecutive_failures={conv['consecutive_failures']} | stop_count={conv['stop_count']}",
             f"Sol: {b.get('summary') or 'uncapped'} | "
-            f"Dispatches (lifetime): {self._tier_dispatch_summary(settings, tc)}",
+            f"Dispatches (lifetime): {self._alias_dispatch_summary(settings, tc)}",
         ]
         offline_map = self._format_offline_routes(settings) if not p.online else ""
         if offline_map:

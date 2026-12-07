@@ -171,6 +171,9 @@ def overview() -> dict[str, Any]:
     online: bool | None = None
     served: list[str] = []
     loaded: list[str] = []
+    # Bound up front for the same reason as `url`: referencing it after a failed probe would raise
+    # UnboundLocalError and collapse the whole payload to an error page.
+    served_context: dict[str, int] = {}
     url = ""
     agg = None
     try:
@@ -187,6 +190,14 @@ def overview() -> dict[str, Any]:
             # A registered alias is not a resident profile. The health check needs to know which
             # profile is actually LOADED, because a retired one reconfigures the engine.
             loaded = list(getattr(probe, "loaded_models", None) or ())
+            # Fetch the catalogue's OWN context figures. The endpoint is the source of truth, so the
+            # Config table can show what each model really has instead of a stored value that goes
+            # stale whenever the engine is re-provisioned.
+            try:
+                from ..settings import served_context_from_url  # type: ignore
+                served_context = served_context_from_url(url, timeout_s=1.5)
+            except Exception:
+                served_context = {}
     except Exception:
         # An unreachable or unparseable probe must not fail the whole page; `None` makes the
         # role cards state that intent is unknown rather than assert a wrong one.
@@ -205,7 +216,8 @@ def overview() -> dict[str, Any]:
                 "write_intent": {"supported": False, "reason": "aggregate failed"},
             }
     try:
-        return agg.overview(basalt_online=online, served_models=served, loaded_models=loaded)
+        return agg.overview(basalt_online=online, served_models=served, loaded_models=loaded,
+                            served_context=served_context)
     except Exception as exc:
         return {
             "error": f"{type(exc).__name__}: {exc}",
@@ -259,20 +271,27 @@ def probe() -> dict[str, Any]:
                 code_int = int(raw_code)
                 # Read the model LIST, not just 256 bytes of it. A reachable server offering the
                 # wrong model id is worse than an offline one: every dispatch 404s instantly and the
-                # health panel would otherwise report the tier as fine.
+                # health panel would otherwise report the alias as fine.
                 body = resp.read()
             online = 200 <= code_int < 300
             served: list[str] = []
+            served_context: dict[str, int] = {}
             if online:
                 try:
                     payload = json.loads(body.decode("utf-8", "replace"))
                     served = [str(m.get("id")) for m in (payload.get("data") or [])
                               if isinstance(m, dict) and m.get("id")]
+                    # The endpoint OWNS the context window: read it here rather than trusting a
+                    # per-entry value in config, which goes stale on every re-provision.
+                    from ..settings import parse_served_context  # type: ignore
+                    served_context = parse_served_context(payload)
                 except Exception:
                     served = []
+                    served_context = {}
             return {"url": str(url), "online": online, "status_code": code_int,
                     "latency_ms": int((time.monotonic() - started) * 1000),
-                    "served_models": served}
+                    "served_models": served,
+                    "served_context": served_context}
         except Exception as exc:
             return {"url": str(url), "online": False, "status_code": None,
                     "latency_ms": int((time.monotonic() - started) * 1000),
