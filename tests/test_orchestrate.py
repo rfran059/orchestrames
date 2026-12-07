@@ -531,7 +531,13 @@ class TestDashboardAggregate(unittest.TestCase):
         )
         out = cmd.handle("probe")
         self.assertIn("4 channel(s)", out, out)
-        self.assertIn("131072 ctx", out)
+        # The window comes from `effective_context_length()`, which prefers what the endpoint
+        # reports over the configured number — that is the whole point of the resolver (a
+        # re-provision changes the real window). Pinning 131072 here asserted a value the code is
+        # required to override, so the test could only pass on a machine with a stale endpoint.
+        self.assertIn("ctx (", out)
+        self.assertRegex(out, r"\d+ channel\(s\) x \d+ ctx")
+        self.assertNotIn("ctx (— ctx)", out, "the window must resolve to a number, not a dash")
         # The cap is still reported, but as the subagent limit it is.
         self.assertIn("12 subagents", out)
         self.assertNotIn("12 x 131072", out, "cap must not be printed as the lane count")

@@ -74,7 +74,11 @@ class DisabledRouteSettingsTests(unittest.TestCase):
 
 class DisabledRouteRoutingTests(unittest.TestCase):
     def setUp(self):
-        self.provider = OrchestrateDelegationProvider(health=BasaltHealthMonitor())
+        # A REAL monitor here probes 127.0.0.1:8081, so this case passed or failed according to
+        # whether the rig happened to be running — green locally, red in CI, no code change. The
+        # assertion under test ("an empty or absent disabled list changes nothing") is about the
+        # LADDER, so the rig must be stated, not observed.
+        self.provider = OrchestrateDelegationProvider(health=_online_health())
 
     def test_disabled_alias_never_returned_and_next_charged(self):
         """(a) disabled flint is skipped; the busy reroute lands on solar and charges solar once."""
@@ -148,6 +152,11 @@ class DisabledRouteRoutingTests(unittest.TestCase):
             {"agent_role": "scout", "goal": "map", "conversation_id": "c-e1"},
             _cfg(ALL, disabled=[]),
         )
+        # A claim on the single local slot is deliberately STICKY, so a second back-to-back dispatch
+        # is correctly queued off it. This test asks about the disabled list, not about concurrency,
+        # so clear the lease and give each call the same starting state — otherwise r2 leaves for
+        # flint and the assertion reads as a disabled-routes bug.
+        self.provider._local_lease.clear()
         r2 = self.provider.route_task(
             {"agent_role": "scout", "goal": "map", "conversation_id": "c-e2"},
             _cfg(ALL),
