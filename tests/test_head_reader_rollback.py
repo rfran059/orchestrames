@@ -25,9 +25,19 @@ if str(ROOT.parent) not in sys.path:
 from orchestrate.store import OrchestrateStore  # noqa: E402
 
 
+# THE ROLLBACK TARGET IS PINNED, NOT `HEAD`.
+#
+# This test asks "can the version an operator would roll back TO still read what we wrote?". `HEAD`
+# was a stand-in for "the previous build", and it silently stopped meaning that the moment the
+# rename landed: HEAD now IS the new build, so `HEAD:store.py` has `month_alias_usage`, and asking
+# it for `month_tier_usage` raises AttributeError — the test could never pass again. Pinning the last
+# pre-rename commit keeps the question answering itself.
+ROLLBACK_SHA = "8590bd0cc10c737d25acb0b7ef8226e6eb2f80be"
+
+
 def _head_store_module(tmpdir: Path):
-    """Load HEAD's store.py as a stand-alone module (`orchestrate.store_head`)."""
-    out = subprocess.run(["git", "show", "HEAD:store.py"], cwd=str(ROOT),
+    """Load the rollback target's store.py as a stand-alone module."""
+    out = subprocess.run(["git", "show", f"{ROLLBACK_SHA}:store.py"], cwd=str(ROOT),
                          capture_output=True, text=True)
     if out.returncode != 0 or not out.stdout.strip():
         return None
