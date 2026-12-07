@@ -43,25 +43,25 @@ class StoreDurabilityTests(unittest.TestCase):
 
     # --- the pins --------------------------------------------------------
     def test_reset_budget_does_not_restore_a_spent_daily_allowance(self) -> None:
-        """`reset_budget` rebuilt the payload WITHOUT `tier_requests_day`.
+        """`reset_budget` rebuilt the payload WITHOUT `alias_requests_day`.
 
         A routine rank reset therefore handed flint and beam a fresh 1000 for the day. This is the
         quiet version of the money bug: nothing raises, the cap simply stops holding.
         """
         st = OrchestrateStore(data_dir=str(self.tmp / "r"))
         for _ in range(3):
-            st.reserve_tier_slot("flint", 3, period="day")
-        self.assertFalse(st.reserve_tier_slot("flint", 3, period="day")["granted"])
+            st.reserve_alias_slot("flint", 3, period="day")
+        self.assertFalse(st.reserve_alias_slot("flint", 3, period="day")["granted"])
 
         st.reset_budget()
-        self.assertEqual(st.month_tier_usage(period="day").get("flint"), 3,
+        self.assertEqual(st.month_alias_usage(period="day").get("flint"), 3,
                          "reset_budget dropped the daily reservations")
-        self.assertFalse(st.reserve_tier_slot("flint", 3, period="day")["granted"],
+        self.assertFalse(st.reserve_alias_slot("flint", 3, period="day")["granted"],
                          "the cap re-opened after a reset")
 
-        st.reset_budget(include_tiers=True)
-        self.assertEqual(st.month_tier_usage(period="day").get("flint"), 3,
-                         "include_tiers=True also dropped the daily reservations")
+        st.reset_budget(include_aliases=True)
+        self.assertEqual(st.month_alias_usage(period="day").get("flint"), 3,
+                         "include_aliases=True also dropped the daily reservations")
 
     def test_conversation_writers_do_not_lose_updates_across_processes(self) -> None:
         """`update_conv` / `set_conv_unlocked` / `note_alias` used an in-process lock only.
@@ -99,7 +99,7 @@ class StoreDurabilityTests(unittest.TestCase):
     def test_budget_counters_keep_every_increment_across_processes(self) -> None:
         """The counters that gate spending must not lose writes.
 
-        Measured before: record_tier_dispatch 77/320, record_sol_spend 79/320, reserve 50/200.
+        Measured before: record_alias_dispatch 77/320, record_sol_spend 79/320, reserve 50/200.
         """
         for mode, expected in (("dispatch", 160), ("sol", 160)):
             d = self.tmp / f"bud_{mode}"
@@ -111,7 +111,7 @@ class StoreDurabilityTests(unittest.TestCase):
                 "st = OrchestrateStore(data_dir=sys.argv[1])\n"
                 "mode = sys.argv[2]\n"
                 "for _ in range(40):\n"
-                "    if mode == 'dispatch': st.record_tier_dispatch('qwen4', 1)\n"
+                "    if mode == 'dispatch': st.record_alias_dispatch('qwen4', 1)\n"
                 "    else: st.record_sol_spend(1)\n"
             )
             script = self.tmp / f"w_{mode}.py"
@@ -124,7 +124,7 @@ class StoreDurabilityTests(unittest.TestCase):
             for p in procs:
                 p.wait()
             st = OrchestrateStore(data_dir=str(d))
-            got = (st.tier_request_counts().get("qwen4", 0) if mode == "dispatch"
+            got = (st.alias_request_counts().get("qwen4", 0) if mode == "dispatch"
                    else st.budget_status(per_day=0, per_week=0)["total_all_time"])
             self.assertEqual(got, expected, f"{mode}: {expected - got} of {expected} increments lost")
 

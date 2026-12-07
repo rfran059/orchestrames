@@ -7,7 +7,7 @@ available, and "the host will serialise them" is exactly the suggestive routing 
 
 Every test here is written to FAIL if the behaviour it names is removed, and each enforcement test
 asserts BOTH sides — the enforced reroute and, in the same test, that removing the input (the busy
-signal / the lease / the missing role tier) produces the un-enforced route. That pairing is what
+signal / the lease / the missing role alias) produces the un-enforced route. That pairing is what
 proves the assertion is load-bearing rather than an observation.
 """
 
@@ -167,7 +167,7 @@ class _Rig:
 
 
 def _config(base_url: str, **backend: Any) -> dict[str, Any]:
-    """A delegation config whose Basalt tiers point at the mock rig.
+    """A delegation config whose Basalt aliases point at the mock rig.
 
     The health_url override is the existing, supported test seam: the load probe derives its /slots
     URL from the same value, so ONE override redirects both probes and no new global is needed.
@@ -208,11 +208,11 @@ class LocalSlotHardeningTests(unittest.TestCase):
             rig.close()
 
     # ------------------------------------------------------------------ the reported bug
-    def test_second_local_dispatch_is_rerouted_to_a_free_tier(self) -> None:
+    def test_second_local_dispatch_is_rerouted_to_a_free_alias(self) -> None:
         """Two simultaneous local tasks must not both land on qwen4.
 
         This is the user's report, reduced to its mechanism: with the slot BUSY, a second local task
-        resolves to a DIFFERENT tier. Removing the occupancy check sends both to qwen4 — which the
+        resolves to a DIFFERENT alias. Removing the occupancy check sends both to qwen4 — which the
         second half of the test proves by turning the busy signal off.
         """
         cfg = _config(self.rig.models_url)
@@ -236,11 +236,11 @@ class LocalSlotHardeningTests(unittest.TestCase):
         self.assertTrue(busy_route["basalt_busy"])
         self.assertEqual(idle_route["model"], "qwen4-35b-a3b-256k")
 
-    def test_busy_reroute_never_swaps_to_the_sibling_local_tier(self) -> None:
+    def test_busy_reroute_never_swaps_to_the_sibling_local_alias(self) -> None:
         """qwen4 or swift is a 20-25s reload for an equally exclusive slot.
 
         A "helpful" reroute to the sibling looks like a fix and is strictly worse than the free
-        hosted tier: the work still waits AND the rig pays a model reload.
+        hosted alias: the work still waits AND the rig pays a model reload.
         """
         cfg = _config(self.rig.models_url)
         provider = _provider()
@@ -255,7 +255,7 @@ class LocalSlotHardeningTests(unittest.TestCase):
             self.assertNotEqual(
                 route["model"],
                 "swift15-nvfp4-lamina-256k",
-                "the sibling local tier shares the same single slot; swapping profiles is worse",
+                "the sibling local alias shares the same single slot; swapping profiles is worse",
             )
 
     def test_local_ceiling_comes_from_the_slots_list_not_a_constant(self) -> None:
@@ -304,8 +304,12 @@ class LocalSlotHardeningTests(unittest.TestCase):
             self.assertIn("basalt-busy-rerouted", route["label"])
 
         # Remove the lease and all four go local — the bug, restored on purpose.
+        #
+        # This leg must disable the mechanism that ACTUALLY admits a dispatch. Admission moved from
+        # `_claim_local_slot` to the atomic `_reserve_local_slot`, so patching the old method no
+        # longer restores the defect and the check would pass vacuously.
         provider._release_local_lease()
-        provider._claim_local_slot = lambda tier, settings: None  # type: ignore[assignment]
+        provider._reserve_local_slot = lambda alias, settings, ceiling: (True, None, 0)  # type: ignore[assignment]
         without_lease = [
             provider.route_task({"agent_role": "scout", "goal": f"u{i}"}, cfg) for i in range(4)
         ]
@@ -434,7 +438,7 @@ class LocalSlotHardeningTests(unittest.TestCase):
         provider = _provider()
         self.rig.process(busy=False, model="swift15-nvfp4-lamina-256k")
 
-        route = provider.route_task({"tier": "qwen4", "goal": "map"}, cfg)
+        route = provider.route_task({"alias": "qwen4", "goal": "map"}, cfg)
         self.assertTrue(route["swap_required"])
         self.assertTrue(route["basalt_load"]["swap_required"])
         self.assertIn("local-swap-required", route["label"])
@@ -457,7 +461,7 @@ class LocalSlotHardeningTests(unittest.TestCase):
         self.assertEqual(spy.call_count, 1, "3 cached reads plus 1 forced read = 1 probe")
 
     # ------------------------------------------------------------------ money guard
-    def test_busy_never_escalates_to_a_paid_tier(self) -> None:
+    def test_busy_never_escalates_to_a_paid_alias(self) -> None:
         """Dodging a WAIT must not cost money.
 
         An image task on a busy rig has no free alternative (flint/beam/solar are text-only), so the
@@ -468,24 +472,24 @@ class LocalSlotHardeningTests(unittest.TestCase):
         self.rig.process(busy=True)
 
         route = provider.route_task(
-            {"tier": "qwen4", "goal": "read screenshot", "vision_required": True}, cfg
+            {"alias": "qwen4", "goal": "read screenshot", "vision_required": True}, cfg
         )
         self.assertEqual(route["model"], "qwen4-35b-a3b-256k")
         self.assertNotEqual(route["model"], "deepseek/deepseek-v4.1-flash")
         self.assertIn("basalt-busy-no-alternative", route["label"])
         self.assertTrue(route["basalt_busy_no_alternative"])
         # Still a vision-capable route: queuing must not drop the image.
-        self.assertTrue(load_settings(cfg).tier_map()["qwen4"]["supports_vision"])
+        self.assertTrue(load_settings(cfg).alias_map()["qwen4"]["supports_vision"])
 
     # ------------------------------------------------------------------ overflow order
     def test_overflow_order_is_deterministic_and_free_first(self) -> None:
         """The order is stated in code, not inherited from dict insertion order."""
         settings = load_settings(_config(self.rig.models_url))
-        tiers = settings.tier_map()
-        order = _provider()._overflow_order("qwen4", settings, tiers)
+        aliases = settings.alias_map()
+        order = _provider()._overflow_order("qwen4", settings, aliases)
         self.assertEqual(order, ["flint", "solar", "beam", "deepseek"])
 
-        # A config whose tier list is REVERSED must produce the same order: insertion order is not
+        # A config whose alias list is REVERSED must produce the same order: insertion order is not
         # allowed to decide routing.
         reversed_cfg = {
             "delegation": {
@@ -493,50 +497,50 @@ class LocalSlotHardeningTests(unittest.TestCase):
                 "backends": {
                     "orchestrate": {
                         "basalt_health_url": self.rig.models_url,
-                        "tiers": list(reversed([dict(t) for t in settings.tiers])),
+                        "aliases": list(reversed([dict(t) for t in settings.aliases])),
                     }
                 },
             }
         }
         rsettings = load_settings(reversed_cfg)
         self.assertEqual(
-            _provider()._overflow_order("qwen4", rsettings, rsettings.tier_map()), order
+            _provider()._overflow_order("qwen4", rsettings, rsettings.alias_map()), order
         )
 
     def test_configured_free_overflow_leads_but_a_paid_one_does_not(self) -> None:
-        """`free_tier_cap_overflow` is honoured for free tiers and ignored when it is paid."""
-        free_cfg = load_settings(_config(self.rig.models_url, free_tier_cap_overflow="solar"))
+        """`free_alias_cap_overflow` is honoured for free aliases and ignored when it is paid."""
+        free_cfg = load_settings(_config(self.rig.models_url, free_alias_cap_overflow="solar"))
         self.assertEqual(
-            _provider()._overflow_order("qwen4", free_cfg, free_cfg.tier_map()),
+            _provider()._overflow_order("qwen4", free_cfg, free_cfg.alias_map()),
             ["solar", "flint", "beam", "deepseek"],
         )
-        paid_cfg = load_settings(_config(self.rig.models_url, free_tier_cap_overflow="deepseek"))
+        paid_cfg = load_settings(_config(self.rig.models_url, free_alias_cap_overflow="deepseek"))
         self.assertEqual(
-            _provider()._overflow_order("qwen4", paid_cfg, paid_cfg.tier_map()),
+            _provider()._overflow_order("qwen4", paid_cfg, paid_cfg.alias_map()),
             ["flint", "solar", "beam", "deepseek"],
             "a paid configured overflow must not lead: free work would be billed",
         )
 
-    def test_overflow_skips_an_exhausted_free_tier(self) -> None:
-        """A reroute into an exhausted tier is a reroute that fails; the allowance is consulted."""
+    def test_overflow_skips_an_exhausted_free_alias(self) -> None:
+        """A reroute into an exhausted alias is a reroute that fails; the allowance is consulted."""
         cfg = _config(self.rig.models_url)
         settings = load_settings(cfg)
         quota = mock.MagicMock()
-        quota.quota_status.side_effect = lambda tier, cap: {
-            "exhausted": tier == "flint", "tier": tier, "cap": cap
+        quota.quota_status.side_effect = lambda alias, cap: {
+            "exhausted": alias == "flint", "alias": alias, "cap": cap
         }
         provider = _provider()
         provider._quota_store = quota
 
-        chosen = provider._next_overflow_tier(
+        chosen = provider._next_overflow_alias(
             ["flint", "solar", "beam", "deepseek"], settings
         )
         self.assertEqual(chosen, "solar")
 
-    # ------------------------------------------------------------------ role tier missing
-    def test_missing_role_tier_is_flagged_and_ordered_deterministically(self) -> None:
-        """A role whose tier is absent must not fall back to YAML insertion order silently."""
-        # A config with NO `default_tier` available and tiers deliberately written worst-first, so
+    # ------------------------------------------------------------------ role alias missing
+    def test_missing_role_alias_is_flagged_and_ordered_deterministically(self) -> None:
+        """A role whose alias is absent must not fall back to YAML insertion order silently."""
+        # A config with NO `default_alias` available and aliases deliberately written worst-first, so
         # insertion order and the correct order disagree.
         cfg = {
             "delegation": {
@@ -544,8 +548,8 @@ class LocalSlotHardeningTests(unittest.TestCase):
                 "backends": {
                     "orchestrate": {
                         "basalt_health_url": self.rig.models_url,
-                        "default_tier": "not-configured",
-                        "tiers": [
+                        "default_alias": "not-configured",
+                        "aliases": [
                             {"name": "deepseek", "provider": "commandcode",
                              "model": "deepseek/deepseek-v4.1-flash", "billing": "metered"},
                             {"name": "beam", "provider": "commandcode",
@@ -558,7 +562,7 @@ class LocalSlotHardeningTests(unittest.TestCase):
             }
         }
         provider = _provider()
-        # Make scout's default tier absent from this config.
+        # Make scout's default alias absent from this config.
         with mock.patch.object(
             delegation_module,
             "load_settings",
@@ -566,16 +570,16 @@ class LocalSlotHardeningTests(unittest.TestCase):
         ):
             route = provider.route_task({"agent_role": "scout", "goal": "map"}, cfg)
 
-        self.assertEqual(route["role_tier_missing"], "qwen4")
-        self.assertIn("role-tier-missing", route["label"])
+        self.assertEqual(route["role_alias_missing"], "qwen4")
+        self.assertIn("role-alias-missing", route["label"])
         # Insertion order here is deepseek, beam, flint -> the WORST free-first answer. The fallback
         # must pick flint, the first entry of the deterministic order, not `deepseek`.
         self.assertEqual(route["model"], "recursive/flint-v1.1:free")
         self.assertNotEqual(route["model"], "deepseek/deepseek-v4.1-flash")
 
-    def test_role_tier_missing_reaches_the_callback(self) -> None:
+    def test_role_alias_missing_reaches_the_callback(self) -> None:
         """The ledger must be able to see the substitution, not just the return value."""
-        cfg = _config(self.rig.models_url, default_tier="not-configured")
+        cfg = _config(self.rig.models_url, default_alias="not-configured")
         seen: list[dict[str, Any]] = []
         provider = _provider()
         provider._on_route = seen.append
@@ -585,8 +589,8 @@ class LocalSlotHardeningTests(unittest.TestCase):
             side_effect=lambda raw=None: _no_qwen4(load_settings(raw)),
         ):
             route = provider.route_task({"agent_role": "coder", "goal": "fix"}, cfg)
-        self.assertEqual(seen[-1]["role_tier_missing"], "qwen4")
-        self.assertEqual(route["role_tier_missing"], "qwen4")
+        self.assertEqual(seen[-1]["role_alias_missing"], "qwen4")
+        self.assertEqual(route["role_alias_missing"], "qwen4")
 
     # ------------------------------------------------------------------ settings contract
     def test_busy_policy_defaults_and_rejects_a_typo(self) -> None:
@@ -605,7 +609,7 @@ class VisionUnderLoadTests(unittest.TestCase):
     """A busy reroute must never be the place an image silently disappears.
 
     The busy overflow order (flint -> solar -> beam -> deepseek) is right for text and WRONG for an
-    image task: the three free hosted tiers are text-only, so routing an image there drops it and the
+    image task: the three free hosted aliases are text-only, so routing an image there drops it and the
     child answers without the visual context. This class pins that shut.
     """
 
@@ -619,11 +623,11 @@ class VisionUnderLoadTests(unittest.TestCase):
     TEXT_ONLY = ("recursive/flint-v1.1:free", "upstage/solar-mini-4-5:free",
                  "reflection/beam-contributor:free")
 
-    def test_busy_vision_task_queues_on_the_local_tier_and_never_degrades(self) -> None:
+    def test_busy_vision_task_queues_on_the_local_alias_and_never_degrades(self) -> None:
         """Queue by default: the local model is the vision-capable one, so waiting is correct."""
         cfg = _config(self.rig.models_url)  # default policy: prefer_other
         route = _provider().route_task(
-            {"tier": "qwen4", "goal": "read screenshot", "vision_required": True}, cfg
+            {"alias": "qwen4", "goal": "read screenshot", "vision_required": True}, cfg
         )
         self.assertEqual(route["model"], "qwen4-35b-a3b-256k")
         for text_only in self.TEXT_ONLY:
@@ -632,7 +636,7 @@ class VisionUnderLoadTests(unittest.TestCase):
         self.assertTrue(route["basalt_busy"])
         self.assertTrue(route["basalt_busy_queued"], "a vision task waits rather than degrading")
 
-    def test_busy_vision_task_never_lands_on_a_text_only_tier_under_any_policy(self) -> None:
+    def test_busy_vision_task_never_lands_on_a_text_only_alias_under_any_policy(self) -> None:
         """Same rule under queue_local, and with a busy rig observed via the liveness fallback."""
         for policy in ("prefer_other", "queue_local"):
             with self.subTest(policy=policy):
@@ -650,7 +654,7 @@ class VisionUnderLoadTests(unittest.TestCase):
         route = _provider().route_task({"agent_role": "coder", "goal": "fix lint"}, cfg)
         self.assertEqual(route["model"], "recursive/flint-v1.1:free")
         self.assertEqual(route["label"], "flint:coder(basalt-busy-rerouted)")
-        self.assertNotIn("free-tier-despite-basalt", route["label"])
+        self.assertNotIn("free-alias-despite-basalt", route["label"])
 
 
 class LoadProbeSwitchTests(unittest.TestCase):
@@ -675,9 +679,9 @@ class LoadProbeSwitchTests(unittest.TestCase):
 
 
 def _no_qwen4(settings: Any) -> Any:
-    """The settings as they load from a config that has no `qwen4` tier at all."""
-    settings.tiers = [t for t in settings.tiers if t.get("name") != "qwen4"]
-    settings.default_tier = "not-configured"
+    """The settings as they load from a config that has no `qwen4` alias at all."""
+    settings.aliases = [t for t in settings.aliases if t.get("name") != "qwen4"]
+    settings.default_alias = "not-configured"
     return settings
 
 
