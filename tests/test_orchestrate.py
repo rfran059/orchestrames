@@ -5834,17 +5834,29 @@ class ConfigViewDefectTests(unittest.TestCase):
                          "a single-child jsx() was given a literal children array; use jsxs()")
 
     def test_the_cap_label_names_the_per_alias_window(self) -> None:
-        """The cap column said "Monthly cap" while flint/beam are capped PER DAY.
+        """The free-alias allowance and its WINDOW must be labelled in the panel that owns them.
 
-        The payload carries `free_alias_cap_period` and ConfigView never read it, so live data was
-        labelled with the wrong unit — the same class of error as the monthly-bucket accounting bug.
+        History: the cap column in Config said "Monthly cap" while flint/beam are capped PER DAY, so
+        live data carried the wrong unit. That block has since MOVED OFF Config entirely — the user
+        asked for the cap spec to leave Config because Budget already reports it — and `caps` /
+        `capPeriods` / `hasDailyCap` survived as declarations nothing read.
+
+        So the assertion is no longer "ConfigView mentions free_alias_cap_period" (which passed on a
+        dead const) but "the allowance is rendered where it now lives, and no unconditional
+        'Monthly cap' label mislabels a per-day alias anywhere".
         """
         src = self._src()
-        self.assertIn("free_alias_cap_period", src,
-                      "ConfigView must read the cap window from the payload")
-        self.assertIn("hasDailyCap", src, "the label must switch on the window")
+        budget = src[src.find("function BudgetView("):]
+        self.assertIn("Free-alias allowances", budget,
+                      "the per-alias allowance must be reported by BudgetView")
+        self.assertIn("Billing cycle", budget,
+                      "the allowance must name the cycle it counts, not a fixed unit")
         self.assertNotIn("children: 'Monthly cap' }),", src,
                          "an unconditional 'Monthly cap' label misreports a per-day alias")
+        # Config must no longer claim the allowance at all.
+        config = src[src.find("function ConfigView("):src.find("function BudgetView(")]
+        self.assertNotIn("free_alias_monthly_cap", config,
+                         "the cap spec was moved to Budget; Config must not re-declare it")
 
 if __name__ == "__main__":
     unittest.main()
