@@ -39,6 +39,22 @@ Before every turn and before any local (`qwen4`/`swift`) dispatch, the plugin pr
 
 ## What this plugin cannot do (read before trusting the gate)
 
+- **A green suite in your working directory is not a green suite.** Tests here add `ROOT.parent` to
+  `sys.path` and import `orchestrate.*`, so they only run where the directory is literally named
+  `orchestrate`. Prove a change by cloning the repo to a dir of that name and running `discover`
+  there, at least twice (order/state dependence) and once with Basalt unreachable. Real defects found
+  this way and invisible locally: a test reading `git show HEAD:store.py` for a method that HEAD had
+  just renamed (so it could never pass again), `setUp` building a live `BasaltHealthMonitor()` (green
+  or red depending on whether the rig was up), a sticky local-slot lease making a second back-to-back
+  route legitimately leave for flint, and a literal `131072` asserted where
+  `effective_context_length()` is required to prefer the endpoint's number. Whenever a test compares
+  against `HEAD`, ask what it means once your change IS HEAD — pin a SHA instead.
+- **Slicing commits by `git diff HEAD --name-only` silently drops every new file.** Untracked paths
+  never appear in that listing, so a slicer built on it commits a history whose new modules
+  (`planfile.py`) are missing and that fails on a fresh checkout while passing locally. Enumerate
+  with `git status --porcelain --untracked-files=all`, and count an added file's cost as its own
+  size. Then verify each commit imports on its own — fetch it into a dir named `orchestrate` and
+  import the package — or `git bisect` lands on nothing.
 - **The release gate is a workflow control, not a security boundary.** It reads the `terminal` tool's command string, so a commit launched from a script, Makefile, `subprocess`, or an editor's git integration never reaches it. Reliable against a cooperative agent making honest mistakes; not sandboxing. A `pre_tool_call` hook cannot bind approval to the tree git actually commits — do not try to close that with more preflight checks.
 - **Two gates were removed rather than shipped as theatre:** the per-edit plan gate and the read-only shell allowlist. Neither is sound from a `pre_tool_call` hook, and a prefix match cannot tell `git branch` from `git branch -D`. A test fails if the docs re-advertise them.
 - **`git diff HEAD` compares HEAD to the working tree**, so the worktree fingerprint alone cannot see a staged version differing from the reviewed copy. `gitstate.staged_index_problem()` closes that case; keep both checks.
