@@ -532,11 +532,28 @@ class OrchestrateDelegationProvider(DelegationProvider):
         settings: OrchestrateSettings,
         aliases: dict[str, dict[str, Any]],
     ) -> str:
-        if agent_role and agent_role in settings.offline_role_aliases:
-            candidate = settings.offline_role_aliases[agent_role]
+        """Alias to use when Basalt is offline. NEVER a non-dispatchable alias.
+
+        This path returns an alias chosen from CONFIG that no earlier check inspected. A configured
+        `local_offline_alias: sol`, or an `offline_role_aliases` entry naming the judge, produced a
+        route for something `route_task` refuses to dispatch — the failure surfaced at dispatch time
+        as a dead end rather than degrading to a real worker. The requested-alias guard at the top of
+        `route_task` does not cover a replacement picked here.
+
+        So each candidate is screened with the same predicate used for cooldown alternatives.
+        """
+        def _dispatchable(name: str) -> bool:
+            if not name or name not in aliases:
+                return False
             # "Basalt is down" must not reroute onto another Basalt alias: they share the endpoint,
             # so the reroute would land on the thing that just failed.
-            if candidate in aliases and not settings.is_basalt_alias(candidate):
+            if settings.is_basalt_alias(name):
+                return False
+            return not self._is_single_shot_alias(name, aliases, settings)
+
+        if agent_role and agent_role in settings.offline_role_aliases:
+            candidate = settings.offline_role_aliases[agent_role]
+            if _dispatchable(candidate):
                 return candidate
         # A role whose default alias is NOT Basalt does not need an offline fallback at all —
         # `specialist`/`reviewer` are already on deepseek. Falling through to local_offline_alias
@@ -547,17 +564,15 @@ class OrchestrateDelegationProvider(DelegationProvider):
             intended = settings.role_default_aliases.get(agent_role)
             if intended and intended in aliases and not settings.is_basalt_alias(intended):
                 return intended
-        if settings.local_offline_alias in aliases and not settings.is_basalt_alias(
-            settings.local_offline_alias
-        ):
+        if _dispatchable(settings.local_offline_alias):
             return settings.local_offline_alias
-        # Never reroute "Basalt is down" onto another Basalt alias: they share the endpoint.
         # solar before flint: same free class, double the window. flint then beam.
         for fallback_name in ("solar", "flint", "beam"):
-            if fallback_name in aliases and not settings.is_basalt_alias(fallback_name):
+            if _dispatchable(fallback_name):
                 return fallback_name
         raise DelegationRouteError(
-            "Local Basalt is offline and neither `flint` nor `beam` fallback alias is configured."
+            "Local Basalt is offline and no dispatchable fallback alias is configured "
+            "(a single-shot judge alias cannot be used to delegate work)."
         )
 
     # ----------------------------------------------------------------- local load probe

@@ -163,7 +163,7 @@ the host-specific provider/endpoint corrections, and the smoke test.
 Standard library only, no network, no API keys:
 
 ```bash
-python -m unittest discover -s tests -q     # 579 tests
+python -m unittest discover -s tests -q     # 582 tests
 ```
 
 ## Layout
