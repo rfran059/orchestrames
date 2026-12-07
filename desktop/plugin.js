@@ -1012,19 +1012,19 @@ function RoutesView({ data }) {
                   children: [
                     jsx('td', { style: S.td, children: jsxs('span', { style: { display: 'inline-flex', gap: '5px' },
                       children: [
-                        jsx('span', { style: S.pill(C.muted), children: r.alias }),
+                        jsx('span', { style: S.pill(C.muted), children: r.alias }, 'a'),
                       ],
                     }) }),
                     jsx('td', { style: { ...S.td, maxWidth: '300px' }, children: [
-                                          jsx('div', { style: S.mono, children: r.model }),
+                                          jsx('div', { style: S.mono, children: r.model }, 'm'),
                                           r.top_label && jsx('div', {
                                             style: { fontSize: '10px', color: C.muted }, children: r.top_label,
-                                          }),
+                                          }, 'l'),
                                           // A red "stop" badge with no reason forces a re-run just to learn why.
                                           !!r.last_stop_reason && jsx('div', {
                                             style: { fontSize: '10px', color: C.warn, marginTop: '2px' },
                                             children: r.last_stop_reason,
-                                          }),
+                                          }, 's'),
                                         ] }),
                                         jsx('td', { style: S.td, children: ((rolesByAlias[r.alias] || []).join(', ') || '—') }),
                     jsx('td', { style: { ...S.tdNum,
@@ -1735,9 +1735,8 @@ function ConfigView({ data, onSave }) {
   const aliases = c.aliases || []
   const tel = c.telemetry || {}
   const offline = c.offline_role_aliases || {}
-  const caps = c.free_alias_monthly_cap || {}
-  const capPeriods = c.free_alias_cap_period || {}
-  const hasDailyCap = Object.values(capPeriods).some((v) => String(v).toLowerCase() === 'day')
+  // `caps` / `capPeriods` / `hasDailyCap` were removed: the monthly-cap block they fed is gone
+  // (the allowance now lives on Budget), so they were computed every render and never read.
   const cap = data?.capacity
   const onlineRole = c.role_default_aliases || {}
   const aliasNames = aliases.map((t) => t.name)
