@@ -24,14 +24,15 @@ DEFAULT_ALIASES: list[dict[str, Any]] = [
             "one profile at a time."
         ),
         "provider": "custom:basalt",
-        # Follows the CURRENT served engine (512k). This default used to hardcode `...-256k`, which
-        # after a re-provision was a 404 on any install whose config omitted `model`. The endpoint
-        # resolver absorbs a stale value, but a default that is knowingly wrong is still a trap for
-        # anything reading config without the resolver.
-        "model": "qwen4-35b-a3b-512k",
+        # MATCHES WHAT THE RIG ACTUALLY SERVES. `/v1/models` on this host reports
+        # `qwen4-35b-a3b` (no context suffix) with a 262,144 window — not the `-512k`/524288 this
+        # used to claim. The endpoint resolver absorbs a stale id, but a default that names a model
+        # that does not exist is still a trap for anything reading config without the resolver, and
+        # a 512k window beside a 262k engine is how half-size contexts slip through.
+        "model": "qwen4-35b-a3b",
         "base_url": "http://127.0.0.1:8081/v1",
         "api_key": "no-key-required",
-        "context_length": 524288,
+        "context_length": 262144,
         "health_url": "http://127.0.0.1:8081/v1/models",
         "billing": "unmetered",
         "supports_vision": True,
@@ -45,7 +46,8 @@ DEFAULT_ALIASES: list[dict[str, Any]] = [
             "with qwen4 — the rig holds one profile at a time."
         ),
         "provider": "custom:basalt",
-        "model": "swift15-nvfp4-lamina-256k",
+        # `swift15-nvfp4-lamina`, per this rig's /v1/models — the `-256k` suffix was retired.
+        "model": "swift15-nvfp4-lamina",
         "base_url": "http://127.0.0.1:8081/v1",
         "api_key": "no-key-required",
         "context_length": 262144,
