@@ -53,6 +53,9 @@ MIGRATION_FILES = {
     "test_alias_rename.py",
     "test_no_stale_tier_words.py",
     "test_legacy_key_normalization.py",
+    # Documents WHICH retired keys the render fixture used to feed and why they are dead. Its prose
+    # has to name them, exactly like the two files above.
+    "test_render_fixture_keys.py",
 }
 
 # Matches `tier`, `tiers`, and identifiers containing it, CASE-INSENSITIVELY.

@@ -110,18 +110,26 @@ const data =
     // One alias explicitly disabled, so the Status column renders "Disabled" somewhere. The suite
     // asserts that the disabled STATE is visible; a fixture with every row enabled cannot show it.
     disabled_aliases: ['beam'],
-    free_tier_monthly_cap: {flint: 1000, beam: 1000},
-    // flint/beam are per DAY, so the cap column must say so. Without this the harness could
-    // never catch a 'Monthly cap' label on a daily-capped alias.
-    free_tier_cap_period: {flint: 'day', beam: 'day', solar: 'month'},
+    // THE PAYLOAD SHAPE THE BACKEND ACTUALLY EMITS.
+    //
+    // These were `free_tier_monthly_cap` / `free_tier_cap_period` / `default_tier` /
+    // `free_tier_cap_overflow` / `local_offline_tier` — the PRE-RENAME spellings. The backend stopped
+    // emitting those (`_aggregate.py` builds `free_alias_*`, `default_alias`, `local_offline_alias`)
+    // and the UI reads only the alias spellings, so the harness was rendering a payload that cannot
+    // occur: every one of those keys resolved to undefined and the controls silently rendered empty.
+    // A render fixture that feeds dead keys proves nothing about the controls fed by live ones.
+    free_alias_monthly_cap: {flint: 1000, beam: 1000},
+    // flint/beam are per DAY, so a cap label must say so. Without this the harness could never catch
+    // a 'Monthly cap' label on a daily-capped alias.
+    free_alias_cap_period: {flint: 'day', beam: 'day', solar: 'month'},
     offline_role_aliases: {scout:'flint',worker:'flint',coder:'beam',thinker:'beam',specialist:'beam',reviewer:'beam'},
     role_default_aliases: {scout:'qwen4',worker:'qwen4',coder:'qwen4',thinker:'beam',specialist:'deepseek',reviewer:'deepseek'},
     escalation: {local_fail_threshold: 2, deepseek_fail_threshold: 2},
     escalation_ladder: ['qwen4','beam','deepseek'],
-    max_parallel_subagents: 8, default_tier: 'qwen4', local_context_window: 262144,
-    free_tier_cap_overflow: 'deepseek',
+    max_parallel_subagents: 8, default_alias: 'qwen4', local_context_window: 262144,
+    free_alias_cap_overflow: 'deepseek',
     basalt_health_url: 'http://127.0.0.1:8081/v1/models', basalt_probe_timeout_s: 0.75,
-    basalt_probe_ttl_s: 15, local_offline_tier: 'flint', pass_context_length_in_route: false,
+    basalt_probe_ttl_s: 15, local_offline_alias: 'flint', pass_context_length_in_route: false,
     edit_tools: ['write_file'], shell_tools: ['terminal'],
     sol_budget_per_day: 0, sol_budget_per_week: 0, served_models: ['qwen4-35b-a3b-256k'],
     telemetry: {cache_ttl_seconds:300,soft_compact_ratio:0.72,hard_compact_ratio:0.88,
