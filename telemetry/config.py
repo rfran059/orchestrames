@@ -53,20 +53,20 @@ class TelemetryConfig:
     primary_model_patterns: tuple[str, ...] = ("sol",)
 
     # Case-insensitive substrings identifying paid models (e.g. Sol + DeepSeek)
-    # so the hover popover also reports % off paid tiers (local/free share).
+    # so the hover popover also reports % off paid aliases (local/free share).
     paid_model_patterns: tuple[str, ...] = ("sol", "deepseek")
 
-    # Ordered delegation tiers from cheapest -> strongest for task-level escalation.
+    # Ordered delegation aliases from cheapest -> strongest for task-level escalation.
     # Never includes Sol (Sol stays strictly single-shot via sol_plan / sol_check).
     # flint and swift are NOT rungs. flint is an equal-intelligence ALTERNATIVE to qwen4 (offline
-    # fallback / light parallelism), and swift is the same local box. `next_tier` climbs provider-
+    # fallback / light parallelism), and swift is the same local box. `next_alias` climbs provider-
     # side, so a local failure lands on beam.
     # Failure climbs PROVIDER, not profile. qwen4 and swift are the same box and mutually exclusive
     # (one profile resident at a time), so escalating a failed qwen4 task onto swift would spend the
     # retry on the very hardware that just failed — and, because the rig is busy, the second call
     # 500s on the KV pool. Swift is therefore reachable by CHOOSING it, never by escalating into it.
     # flint is NOT a rung. It is an ALTERNATIVE to qwen4 of the same intelligence class (offline fallback, or light parallelism while Basalt holds its one slot), so promoting a
-    # failed task INTO it would just re-run the same class of model on a metered tier.
+    # failed task INTO it would just re-run the same class of model on a metered alias.
     escalation_ladder: tuple[str, ...] = ("qwen4", "beam", "deepseek")
 
     # Cache-aware compaction timing guard (ContextEngine).

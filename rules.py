@@ -346,6 +346,41 @@ _GIT_OPTS_WITH_VALUE = frozenset({
 })
 
 
+_REDIRECT_DUP = re.compile(r"^\d*(?:>&|&>)\d+$")
+_REDIRECT_BARE = re.compile(r"^\d*(?:&>>?|>>?|<)$")
+_REDIRECT_ATTACHED = re.compile(r"^\d*(?:&>>?|>>?|<).+$")
+
+
+def _strip_redirections(tokens: list[str]) -> list[str]:
+    """Drop shell redirections (`2>&1`, `> /dev/null`, `&>/dev/null`) from an argv.
+
+    A redirection is not an argument. The gate counted them as positionals, so a completely ordinary
+    `git push origin main 2>&1` — two real positionals plus a stderr redirect — was refused with
+    "a single push may name one remote and one branch", a false positive that blocks exactly the
+    command the release authorizes. Three separate spellings reproduced it (`2>&1`, `> file`,
+    `2> file`); `&> file` happened to slip through because the token starts with `&`.
+
+    Removing redirections cannot hide a push target: a redirection names a FILE DESCRIPTOR or a file,
+    never a remote or a branch, so the positional count only ever becomes more accurate.
+    """
+    out: list[str] = []
+    skip_target = False
+    for token in tokens:
+        if skip_target:
+            skip_target = False
+            continue
+        if _REDIRECT_DUP.match(token):
+            continue
+        if _REDIRECT_BARE.match(token):
+            # A bare operator consumes the NEXT token as its file/target.
+            skip_target = True
+            continue
+        if _REDIRECT_ATTACHED.match(token):
+            continue
+        out.append(token)
+    return out
+
+
 def push_authorization_problem(command: str, repo_hint: str | None, approved_sha: str) -> str | None:
     """Why this push is not authorized, or None when it may proceed.
 
@@ -357,7 +392,9 @@ def push_authorization_problem(command: str, repo_hint: str | None, approved_sha
     for segment in re.split(r"[;&|]+", cmd):
         if "push" not in segment:
             continue
-        tokens = segment.strip().split()
+        # Shell redirections are not arguments; see `_strip_redirections` for the false refusals
+        # that counting them caused.
+        tokens = _strip_redirections(segment.strip().split())
         # Drop the leading git invocation and any -C <path> / -c k=v pre-commands.
         idx = next((i for i, t in enumerate(tokens) if t.endswith("git") or t.endswith("git.exe")), None)
         if idx is None:
@@ -631,6 +668,24 @@ def _coerce_counter(value: Any, default: int = 0) -> int:
     return default
 
 
+def _local_window_label(settings: Any) -> str:
+    """The local window as the ENDPOINT reports it, e.g. "512k" or "512k/256k".
+
+    A hardcoded `local_context_window` here quoted a stale figure after every re-provision (this host
+    went 256k -> 512k), so the banner told the operator to plan for half the context they had. Uses the
+    live value when known, the largest of them, and falls back to the configured number otherwise.
+    """
+    live = []
+    for name in (settings.basalt_alias_names() or []):
+        ctx, _src = settings.effective_context_length(name)
+        if ctx:
+            live.append(int(ctx))
+    if not live:
+        return "—"
+    big = max(live)
+    return f"{big // 1024}k"
+
+
 def build_turn_context(
     conv: dict[str, Any],
     budget: dict[str, Any],
@@ -645,16 +700,66 @@ def build_turn_context(
     stops = _coerce_counter(conv.get("stop_count", 0))
     cap = settings.max_parallel_subagents
 
+    # Derive the free-alias cap label from settings (period + billing class -> unit), so the banner
+    # never hardcodes "1000/month". flint and beam are request caps per day; solar (if present) is a
+    # token/usage allowance — a different unit.
+    try:
+        from .settings import normalize_billing as _nb
+    except Exception:  # pragma: no cover
+        from settings import normalize_billing as _nb  # type: ignore
+
+    def _cap_label(alias: str, count: Any) -> str:
+        period = str((settings.free_alias_cap_period or {}).get(alias, "month")).lower()
+        window = {"day": "day", "month": "month", "cycle": "billing cycle"}.get(period, period)
+        declared = None
+        for a in (settings.aliases or []):
+            if str(a.get("name")) == alias:
+                declared = a.get("billing")
+                break
+        if declared is None:
+            try:
+                from .settings import DEFAULT_BILLING as _DB
+            except Exception:  # pragma: no cover
+                from settings import DEFAULT_BILLING as _DB  # type: ignore
+            declared = _DB.get(alias)
+        cls = _nb(declared)
+        unit = "tokens" if cls == "usage_cap" else "requests"
+        # "per day" rather than "1000 requests/day": the banner is read as prose by an agent deciding
+        # whether it can afford a fan-out, and a slash form reads like a file path at a glance.
+        return f"{count} {unit} per {window}"
+
+    flint_cap = int((settings.free_alias_monthly_cap or {}).get("flint", 0) or 0)
+    flint_cap_label = _cap_label("flint", flint_cap) if flint_cap > 0 else "no plugin cap"
+    beam_cap = int((settings.free_alias_monthly_cap or {}).get("beam", 0) or 0)
+    beam_cap_label = _cap_label("beam", beam_cap) if beam_cap > 0 else "no plugin cap"
+
     basalt_online = True if basalt_probe is None else basalt_probe.online
     if basalt_online:
-        slots = settings.qwen4_channels
-        # Singular at 1: "1 engine slots" was both ungrammatical and easy to misread as more capacity
-        # than exists. The queueing note stays because at ONE slot nearly everything queues.
-        unit = "engine slot" if slots == 1 else "engine slots"
+        # State the SHAPE of local capacity, not one number: the aliases differ (qwen4 is configured
+        # for several parallel tasks, swift for one) and the engine is LAZY-LOADED, so `/slots`
+        # reports nothing until the first prompt. A single hardcoded slot count was wrong in both
+        # directions — it forbid parallelism the rig had, and it implied a fixed ceiling that the
+        # live probe actually decides.
+        local_aliases = [str(t.get("name")) for t in (settings.aliases or [])
+                         if "basalt" in str(t.get("provider") or "").lower()]
+        shapes = []
+        for name in local_aliases or ["qwen4"]:
+            ch, _src = settings.effective_channels(name)
+            shapes.append(f"{name}={ch or '?'}")
+        # Report the LOCAL WINDOW PER ALIAS from the endpoint, not one stored number. The engine owns
+        # this figure; a re-provision changes it (measured here: 262,144 -> 524,288) and a banner that
+        # quotes the stale value tells the operator to plan for half the context they have.
+        window_parts: list[str] = []
+        for name in settings.basalt_alias_names():
+            ctx, src = settings.effective_context_length(name)
+            if ctx:
+                window_parts.append(f"{name}={ctx // 1024}k" + ("" if src == "endpoint" else "*"))
+        windows = ", ".join(window_parts) or f"{_local_window_label(settings)} ctx"
         local_line = (
-            f"Local Basalt: ONLINE ({slots} {unit} x {settings.local_context_window} ctx, free; "
-            f"up to {cap} subagents may be assigned — more than {slots} queue behind the slot"
-            f"{'' if slots == 1 else 's'}) — "
+            f"Local Basalt: ONLINE ({windows}, free; "
+            f"parallel tasks per alias: {', '.join(shapes)} — lazy-loaded, so /slots is empty until "
+            f"the first prompt; the router reads the live count and queues whatever exceeds it; "
+            f"up to {cap} subagents may be assigned) — "
             "reserve `scout`/`worker` strictly for read-only research & explicitly mapped edits (no heavy thinking)."
         )
     else:
@@ -663,7 +768,7 @@ def build_turn_context(
             f"skip local; by DEFAULT Basalt's work (read-only research, mapped edits) runs on free "
             "Flint (`scout`/`worker`/`coder`, 262k) — an ALTERNATIVE to qwen4 at the same intelligence "
             "class. Beam (`thinker`, 1M) is reserved for long-context synthesis and multi-file reasoning. "
-            "Check /orchestrate probe for the routes actually in force; `offline_role_tiers` can override."
+            "Check /orchestrate probe for the routes actually in force; `offline_role_aliases` can override."
         )
 
     lines: list[str] = [
@@ -671,26 +776,28 @@ def build_turn_context(
         (
             f"Lane: {lane} | Release gate: {'RELEASED' if release_ok else 'PENDING'} | "
             f"Gates: {'UNLOCKED (this conversation)' if unlocked else 'ENFORCED'} | "
-            f"Sol: {budget.get('summary') or 'uncapped'}"
+            f"Judge (sol_plan/sol_check): {budget.get('summary') or 'uncapped'}"
         ),
         local_line,
         (
             f"Ladder (<= {cap} parallel subagents), low intelligence first: "
-            f"local ({', '.join(settings.basalt_tier_names()) or 'qwen4'}: scout/worker/coder — "
+            f"local ({', '.join(settings.basalt_alias_names()) or 'qwen4'}: scout/worker/coder — "
             f"research, mapped edits, ordinary coding, Qwen-class, "
-            f"{settings.local_context_window // 1024}k, vision) -> "
+            f"{_local_window_label(settings)}) -> "
             "flint (NOT a rung: an ALTERNATIVE to qwen4 at the same intelligence class, used only "
-            "when Basalt is offline or for light parallelism — 262k, free, and its 1000/month "
-            "cap counts REQUESTS) -> "
+            f"when Basalt is offline or for light parallelism — 262k, free; plugin cap {flint_cap_label}, "
+            "counts API REQUESTS, and that counts every tool call a child makes, not every task "
+            "delegated; flint also carries a separate monthly provider allowance — a second, "
+            "independent limit) -> "
             "beam (thinker ONLY: long-context synthesis, multi-file refactors, cross-module "
-            "reasoning, 1M, free) -> "
+            f"reasoning, 1M, free; plugin cap {beam_cap_label}, API REQUESTS per tool call) -> "
             "deepseek (you + specialist/reviewer: hard thinking/vision/escalation, 1M) -> "
-            "sol (single-shot sol_plan/sol_check only, 1.05M)."
+            "the configured judge (sol_plan/sol_check only; this install routes to `sol`, 1.05M)."
         ),
         (
             "IMAGES: flint and beam are text-only and cannot accept images. Any delegated task "
             "that carries images (screenshots, diagrams, photos) must set vision_required=true; "
-            "it then runs on a vision-capable tier — local Basalt (qwen4/swift) when it is "
+            "it then runs on a vision-capable alias — local Basalt (qwen4/swift) when it is "
             "up, otherwise deepseek. Inspect an image yourself with vision_analyze and pass the "
             "findings as text when that is cheaper."
         ),
@@ -704,7 +811,7 @@ def build_turn_context(
             "ASKING THE USER: you hold the project picture, so when a decision is genuinely the user's "
             "— a product requirement, a destructive/irreversible step, a security tradeoff, scope or "
             "cost, or two reasonable paths with different blast radius — ask them directly with the "
-            "clarify tool instead of guessing or deferring to Sol. Agents below you cannot ask "
+            "clarify tool instead of guessing or deferring to the judge (sol_plan/sol_check). Agents below you cannot ask "
             "(children have no clarify), so their open questions surface in their results: relay those "
             "to the user too, with the context they lack. One clarify call, grouped questions, then "
             "wait — do not proceed on an assumption you flagged as load-bearing."
@@ -727,7 +834,7 @@ def build_turn_context(
             # Sol asked for a human decision. The plan gate no longer blocks edits, but these are
             # still product/security tradeoffs the orchestrator must not answer on the user's behalf.
             lines.append(
-                "SOL ASKED YOU A QUESTION. Relay these to the user verbatim (clarify tool, one call) "
+                "THE JUDGE (sol_plan/sol_check) ASKED YOU A QUESTION. Relay these to the user verbatim (clarify tool, one call) "
                 "before proceeding:"
             )
             for i, q in enumerate(questions, 1):
@@ -739,6 +846,27 @@ def build_turn_context(
                 "content edit voids the fingerprint and re-blocks the commit. Staging order does not "
                 "matter."
             )
+        elif conv.get("release_verdict") == "stop":
+            # A STOP is surfaced HERE, at the checkpoint, not only when the agent tries to commit.
+            #
+            # Measured: 17 of 17 sol_check calls returned 'stop' and none returned 'release', yet most
+            # commits happened anyway — because a stop was discovered only as a blocked `git commit`,
+            # and the cheapest escape from that block was `/orchestrate unlock`. Reporting the findings
+            # at the moment they exist turns the judge into a reviewer with something to say, instead
+            # of a locked door. The verdict is held; nothing here unlocks the gate.
+            blocking = str(conv.get("blocking_reason") or "").strip()
+            findings = [str(f) for f in (conv.get("release_findings") or []) if str(f).strip()]
+            lines.append(
+                "GATE ACTIVE: the judge REVIEWED the current diff and did NOT release it. "
+                "git commit / git push stay BLOCKED. Fix the listed defects and call sol_check again."
+                + (f" Blocking reason: {blocking}" if blocking else "")
+            )
+            for i, finding in enumerate(findings[:5], 1):
+                lines.append(f"  {i}. {finding}")
+            if stops:
+                lines.append(
+                    f"This is stop #{stops} on this change. Editing a file resets the count."
+                )
         elif push_sha:
             lines.append(
                 f"GATE ACTIVE: `{push_sha[:12]}` is the released commit and is the only pushable one. "
@@ -766,20 +894,25 @@ def build_turn_context(
     elif fails >= settings.local_fail_threshold:
         lines.append(
             f"ESCALATION ({fails} consecutive test/build failures): "
-            "Stop retrying on local/Flint/Beam; delegate to agent_role=specialist (tier=deepseek) with exact error output and prior attempts."
+            "Stop retrying on local/Flint/Beam; delegate to agent_role=specialist (alias=deepseek) with exact error output and prior attempts."
         )
 
-    # PRESCRIPTIVE, not descriptive. The ladder above names the tiers but never says when to spend
+    # PRESCRIPTIVE, not descriptive. The ladder above names the aliases but never says when to spend
     # one, so the banner read as a capability list and nothing was ever handed off — the complaint
     # was "very little tasks have been handed off to any subagents". This states the trigger.
     if not unlocked:
         lines.append(
             "LOCAL FIRST: a `qwen4`/`swift` child is free and takes the same brief as `flint`. flint "
-            "is NOT a better tier — it is an ALTERNATIVE to qwen4 at the same intelligence class, "
-            "for exactly two cases: Basalt is offline, or light parallelism while Basalt holds its "
-            "one resident slot. Its 1000/month cap counts API REQUESTS, and that counts every tool "
+            "is NOT a better alias — it is an ALTERNATIVE to qwen4 at the same intelligence class, "
+            "for exactly two cases: Basalt is offline, or light parallelism while the local rig is "
+            "already serving a request. Its plugin cap is " + flint_cap_label + ", and that counts every tool "
             "call a child makes, not every task you delegate: one grep sweep can burn a hundred. "
-            "Never make it the main routing."
+            "flint also carries a separate monthly provider allowance — a second, independent limit. "
+            "Never make it the main routing. THIS IS ENFORCED, not advice: the router rewrites a "
+            "capped-alias selection to the local rig when Basalt is up and idle, and tags the route "
+            "`basalt-preferred`. The only reasons it will leave Basalt are Basalt offline, the one "
+            "slot already leased, an image the local model cannot take, an explicitly requested "
+            "alias, or an escalation of work that already failed locally."
         )
         lines.append(
             "DELEGATE BY DEFAULT: if the work needs >=3 sequential tool calls, touches >=2 files, or "

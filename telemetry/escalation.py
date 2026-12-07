@@ -8,20 +8,20 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
-from ..settings import BASALT_SIBLING_TIERS, ROLE_DEFAULT_TIERS, canonical_tier
+from ..settings import BASALT_SIBLING_ALIASES, ROLE_DEFAULT_ALIASES, canonical_alias
 from .config import TelemetryConfig
 from .ledger import TelemetryLedger
 
 
 @dataclass
 class _TaskFailure:
-    failed_tier: str
+    failed_alias: str
     ts: float
     reason: str
 
 
 class TaskEscalationTracker:
-    """Promotes retries of failed delegated tasks up the tier ladder (local -> flint -> beam -> deepseek)."""
+    """Promotes retries of failed delegated tasks up the alias ladder (local -> flint -> beam -> deepseek)."""
 
     def __init__(self, config: TelemetryConfig, ledger: TelemetryLedger) -> None:
         self._config = config
@@ -37,7 +37,7 @@ class TaskEscalationTracker:
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
     @staticmethod
-    def _tier_from_label(label: str | None, fallback: str = "qwen4") -> str:
+    def _alias_from_label(label: str | None, fallback: str = "qwen4") -> str:
         if not label:
             return fallback
         head = str(label).split("(", 1)[0].split(":", 1)[0].strip().lower()
@@ -68,21 +68,21 @@ class TaskEscalationTracker:
         )
         role = str(self._pick(kwargs, "child_role", "agent_role") or "")
         label = str(self._pick(kwargs, "label", "route_label", "child_role", "agent_role") or role or "subagent")
-        tier = str(
-            self._pick(kwargs, "tier")
-            or self._tier_from_label(label, fallback="qwen4")
+        alias = str(
+            self._pick(kwargs, "alias")
+            or self._alias_from_label(label, fallback="qwen4")
         )
         goal = str(self._pick(kwargs, "child_goal", "goal") or "")
         if not child_id:
             return
         fp = self.fingerprint(goal, role or label)
         with self._lock:
-            self._inflight[child_id] = (parent_sid, fp, tier, label)
+            self._inflight[child_id] = (parent_sid, fp, alias, label)
             # Also index by child_session_id: `subagent_stop` sends that and NOT
             # `child_subagent_id`, so a start/stop pair could never match on the primary key.
             sid = str(self._pick(kwargs, "child_session_id") or "")
             if sid and sid != child_id:
-                self._inflight[f"sid:{sid}"] = (parent_sid, fp, tier, label)
+                self._inflight[f"sid:{sid}"] = (parent_sid, fp, alias, label)
 
     def on_subagent_stop(self, **kwargs: Any) -> None:
         child_id = str(
@@ -127,15 +127,15 @@ class TaskEscalationTracker:
             if meta is None:
                 meta = self._inflight.pop(child_id, None)
             if meta is not None:
-                parent_sid, fp, tier_name, route_label = meta
+                parent_sid, fp, alias_name, route_label = meta
             else:
                 role = str(self._pick(kwargs, "child_role", "agent_role") or "")
                 route_label = str(
                     self._pick(kwargs, "label", "route", "child_role", "agent_role") or "subagent"
                 )
-                tier_name = str(
-                    self._pick(kwargs, "tier")
-                    or self._tier_from_label(route_label, fallback="")
+                alias_name = str(
+                    self._pick(kwargs, "alias")
+                    or self._alias_from_label(route_label, fallback="")
                     or role
                     or "qwen4"
                 )
@@ -149,7 +149,7 @@ class TaskEscalationTracker:
             else:
                 reason = "exhausted_turns" if exhausted else str(error or status)
                 self._failures[(parent_sid, fp)] = _TaskFailure(
-                    failed_tier=tier_name,
+                    failed_alias=alias_name,
                     ts=time.time(),
                     reason=reason[:120],
                 )
@@ -164,55 +164,55 @@ class TaskEscalationTracker:
             ok=ok,
         )
 
-    def next_tier(self, current_tier: str) -> str | None:
-        """The rung above ``current_tier``.
+    def next_alias(self, current_alias: str) -> str | None:
+        """The rung above ``current_alias``.
 
-        An unrecognised name (a bare role like ``scout`` that leaked in as a tier) is resolved to
-        that role's default tier first. It must never fall through to the END of the ladder, which
-        would silently jump a local failure straight to the most expensive tier.
+        An unrecognised name (a bare role like ``scout`` that leaked in as a alias) is resolved to
+        that role's default alias first. It must never fall through to the END of the ladder, which
+        would silently jump a local failure straight to the most expensive alias.
 
-        SIBLING tiers are skipped. ``qwen4`` and ``swift`` are two 262,144-context profiles on the
+        SIBLING aliases are skipped. ``qwen4`` and ``swift`` are two 262,144-context profiles on the
         SAME local box; neither is a bigger window for the other, and a failure of one is not fixed
         by the other — it climbs PROVIDER-side to ``beam`` instead.
         """
         ladder = self._config.escalation_ladder
-        tier = str(current_tier or "").strip().lower()
+        alias = str(current_alias or "").strip().lower()
         # Resolve a PRE-RENAME name first. A config or ledger written before the qwen4x4->qwen4
-        # rename still says the old word; without this it is an unknown tier and escalation refuses
+        # rename still says the old word; without this it is an unknown alias and escalation refuses
         # to move at all (returns None), so a failing local task is never retried anywhere.
-        tier = canonical_tier(tier)
-        if tier not in ladder:
-            role_tier = ROLE_DEFAULT_TIERS.get(tier)
-            if role_tier:
-                tier = canonical_tier(role_tier)
-        if tier == "flint" and "flint" not in ladder:
-            # flint is the OFFLINE / parallelism ALTERNATIVE to the local tiers, not a rung. A task
+        alias = canonical_alias(alias)
+        if alias not in ladder:
+            role_alias = ROLE_DEFAULT_ALIASES.get(alias)
+            if role_alias:
+                alias = canonical_alias(role_alias)
+        if alias == "flint" and "flint" not in ladder:
+            # flint is the OFFLINE / parallelism ALTERNATIVE to the local aliases, not a rung. A task
             # that fails there still has to be retried somewhere, and the honest place is the next
-            # rung ABOVE the local tier it stands in for — beam — not another local model.
-            # Without this, `flint` was an unknown tier and next_tier() returned None, so a failed
+            # rung ABOVE the local alias it stands in for — beam — not another local model.
+            # Without this, `flint` was an unknown alias and next_alias() returned None, so a failed
             # flint task was never retried at all.
             after_local = [r for r in ladder if r != "qwen4" and r != "swift"]
             return after_local[0] if after_local else None
-        if tier not in ladder:
+        if alias not in ladder:
             # A sibling that is deliberately OFF the ladder. `swift` is not a rung — it is an
             # alternative worker class, chosen rather than escalated into — but a FAILED swift task
             # still has to go somewhere, and where it must NOT go is `qwen4` (same box, mutually
             # exclusive, so the retry would 500 on the KV pool). Climb from the point its sibling
             # sits on the ladder instead: swift -> flint -> beam -> deepseek.
-            for peer, sibs in BASALT_SIBLING_TIERS.items():
-                if tier not in sibs:
+            for peer, sibs in BASALT_SIBLING_ALIASES.items():
+                if alias not in sibs:
                     continue
                 if peer in ladder:
-                    tier = peer
+                    alias = peer
                     break
         try:
-            idx = ladder.index(tier)
+            idx = ladder.index(alias)
         except ValueError:
-            # Returning ladder[0] here meant an unrecognised tier "escalated" to `local` — the
+            # Returning ladder[0] here meant an unrecognised alias "escalated" to `local` — the
             # CHEAPEST rung — so a failing beam task was retried on the weakest model. Refuse to
-            # guess: None means "cannot escalate", and the caller keeps the requested tier.
+            # guess: None means "cannot escalate", and the caller keeps the requested alias.
             return None
-        siblings = BASALT_SIBLING_TIERS.get(tier, frozenset())
+        siblings = BASALT_SIBLING_ALIASES.get(alias, frozenset())
         for nxt in ladder[idx + 1:]:
             if nxt in siblings:
                 continue
@@ -225,37 +225,37 @@ class TaskEscalationTracker:
         session_id: str | None,
         conversation_id: str | None = None,
         task: dict[str, Any],
-        requested_tier: str,
+        requested_alias: str,
         role_hint: str | None = None,
     ) -> tuple[str, bool]:
-        """Return (effective_tier, was_escalated) for OrchestrateDelegationProvider.route_task."""
+        """Return (effective_alias, was_escalated) for OrchestrateDelegationProvider.route_task."""
         if not self._config.task_escalation_enabled:
-            return requested_tier, False
+            return requested_alias, False
 
         root = self._ledger.resolve_root_session(
             session_id, conversation_id=conversation_id
         )
         explicit_from = task.get("escalate_from")
         goal = task.get("goal") or task.get("prompt")
-        fp = self.fingerprint(goal, role_hint or requested_tier)
+        fp = self.fingerprint(goal, role_hint or requested_alias)
 
         with self._lock:
             prior = self._failures.get((root, fp))
 
-        failed_tier: str | None = None
+        failed_alias: str | None = None
         if explicit_from:
-            failed_tier = str(explicit_from)
+            failed_alias = str(explicit_from)
         elif prior is not None and (time.time() - prior.ts) <= 1_800.0:
-            failed_tier = prior.failed_tier
+            failed_alias = prior.failed_alias
 
-        if not failed_tier:
-            return requested_tier, False
+        if not failed_alias:
+            return requested_alias, False
 
-        upgraded = self.next_tier(failed_tier)
-        if not upgraded or upgraded == requested_tier or upgraded.lower() == "sol":
-            return requested_tier, False
+        upgraded = self.next_alias(failed_alias)
+        if not upgraded or upgraded == requested_alias or upgraded.lower() == "sol":
+            return requested_alias, False
 
         self._ledger.record_escalation(
-            root, failed_tier, upgraded, conversation_id=conversation_id
+            root, failed_alias, upgraded, conversation_id=conversation_id
         )
         return upgraded, True

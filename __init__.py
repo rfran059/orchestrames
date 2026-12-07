@@ -1,4 +1,4 @@
-"""Hermes Agent entry point for the v3 7-tier orchestrate routing, gating & telemetry plugin."""
+"""Hermes Agent entry point for the v3 7-alias orchestrate routing, gating & telemetry plugin."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from .health import BasaltHealthMonitor
 from .runtime import OrchestrateRuntime
 from .schemas import (
     ORCHESTRATE_LANE_TOOL_SCHEMA,
+    ORCHESTRATE_PLAN_TOOL_SCHEMA,
     ORCHESTRATE_STATUS_TOOL_SCHEMA,
     SOL_CHECK_TOOL_SCHEMA,
     SOL_PLAN_TOOL_SCHEMA,
@@ -95,9 +96,23 @@ def register(ctx: Any) -> None:
     _TELEMETRY = telemetry
 
     def on_route(info: dict[str, Any]) -> None:
-        tier = str(info.get("tier") or "")
-        if tier:
-            store.record_tier_dispatch(tier, 1)
+        alias = str(info.get("alias") or "")
+        if alias:
+            # The store's dispatch counter was renamed along with the alias vocabulary, and the two
+            # halves of that rename ship in different commits: this layer calls the alias-named API
+            # while an older `store` may still expose only its predecessor. Resolve at call time and
+            # fall back, so a dispatch can never die on an AttributeError merely because the store
+            # predates the rename. Kept narrow on purpose — one renamed method, not a blanket
+            # compatibility layer.
+            record = getattr(store, "record_alias_dispatch", None)
+            if record is None:
+                record = getattr(store, "record_tier_dispatch", None)
+            if record is not None:
+                try:
+                    record(alias, 1)
+                except TypeError:
+                    # Legacy signature takes the alias as a keyword.
+                    record(alias=alias, count=1)
         store.append_ledger("route", **info)
 
     provider = OrchestrateDelegationProvider(
@@ -127,8 +142,10 @@ def register(ctx: Any) -> None:
         get_settings=get_settings,
         health=health,
         telemetry=telemetry,
+        ctx=ctx,
     )
     gates = GateHandlers(ctx=ctx, store=store, get_settings=get_settings)
+    runtime.gates = gates
 
     ctx.register_tool(
         name="sol_plan",
@@ -147,6 +164,12 @@ def register(ctx: Any) -> None:
         toolset="orchestrate",
         schema=ORCHESTRATE_LANE_TOOL_SCHEMA,
         handler=runtime.tool_orchestrate_lane,
+    )
+    ctx.register_tool(
+        name="orchestrate_plan",
+        toolset="orchestrate",
+        schema=ORCHESTRATE_PLAN_TOOL_SCHEMA,
+        handler=runtime.tool_orchestrate_plan,
     )
     ctx.register_tool(
         name="orchestrate_status",
@@ -171,14 +194,14 @@ def register(ctx: Any) -> None:
             ctx.register_command(
                 "orchestrate",
                 cmd.handle,
-                description="Control 7-tier orchestration mode, Basalt probe, lanes, gates, budget, telemetry, and ledger.",
+                description="Control 7-alias orchestration mode, Basalt probe, lanes, gates, budget, telemetry, and ledger.",
                 args_hint="[status|tokens|probe|on|off|lane|unlock|lock|budget|ledger|reset|help]",
             )
         except TypeError:
             ctx.register_command(
                 "orchestrate",
                 cmd.handle,
-                description="Control 7-tier orchestration mode, Basalt probe, lanes, gates, budget, telemetry, and ledger.",
+                description="Control 7-alias orchestration mode, Basalt probe, lanes, gates, budget, telemetry, and ledger.",
             )
 
     skill_path = _PLUGIN_DIR / "skills" / "orchestrate" / "SKILL.md"

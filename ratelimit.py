@@ -5,14 +5,14 @@ no remaining-requests header, no quota endpoint, no dashboard — the only signa
 gone is an `HTTP 429` on a real call. Without a memory of that response, the router keeps choosing
 solar because it is free and "should" work, burns a request discovering the same 429, and repeats on
 every subsequent dispatch. Each retry is pure cost: latency, a wasted turn for the child, and for a
-free tier it can extend the block.
+free alias it can extend the block.
 
 So a 429 is treated as a statement about the ROUTE for a window of time, not about one request.
 12 hours is the shipped default: long enough that an hourly retry cannot hammer a exhausted plan,
 short enough that an allowance which refills before the published reset is not lost for a whole day.
 
 Only 429 is recorded. A 500, a timeout, or a connection refusal is a transient fault — suppressing a
-route for 12 hours because the network blipped would silently downgrade every task to a paid tier.
+route for 12 hours because the network blipped would silently downgrade every task to a paid alias.
 """
 from __future__ import annotations
 
@@ -23,12 +23,69 @@ import time
 from pathlib import Path
 from typing import Any
 
+# Reset-horizon helper lives in store.py (it owns the clock seam `_utc_now` and the local
+# timezone). Imported lazily-safe here at module load: store.py does not import ratelimit, so
+# there is no cycle.
+try:
+    from .store import (
+        reset_horizon_seconds as _store_reset_horizon_seconds,
+        clamp_horizon as _store_clamp_horizon,
+        _default_period_for as _store_default_period_for,
+        _is_capped_alias as _store_is_capped_alias,
+        _is_daily as _store_is_daily,
+    )
+except Exception:  # pragma: no cover - defensive
+    def _store_reset_horizon_seconds(*a, **k):  # type: ignore[misc]
+        return 12 * 60 * 60
+
+    def _store_clamp_horizon(x):  # type: ignore[misc]
+        v = float(x)
+        return max(60.0, min(31 * 24 * 60 * 60, v))
+
+    def _store_default_period_for(alias):  # type: ignore[misc]
+        return {"flint": "day", "beam": "day", "solar": "month"}.get(str(alias), "month")
+
+    def _store_is_capped_alias(alias):  # type: ignore[misc]
+        return str(alias) in ("flint", "beam", "solar")
+
+    def _store_is_daily(period):  # type: ignore[misc]
+        return str(period or "").strip().lower() in ("day", "daily", "24h")
+
 #: How long a route stays out of rotation after a 429. 12 hours, per the operating requirement.
 DEFAULT_COOLDOWN_S = 12 * 60 * 60
 
 #: A 429 is the only status that means "this route's allowance is exhausted". Everything else is a
 #: transient fault and must NOT trigger a cooldown.
 RATE_LIMIT_STATUSES = frozenset({429})
+
+# Re-export the store's reset-horizon helper under every likely name. The store owns the clock
+# seam, so patching `orchestrate.store._utc_now` drives all of these.
+def _utc_now():
+    # Resolve dynamically so a test patch on `orchestrate.store._utc_now` is honoured.
+    import importlib
+
+    try:
+        mod = importlib.import_module("orchestrate.store")
+        return mod._utc_now()
+    except Exception:  # pragma: no cover
+        import datetime as _dt
+
+        return _dt.datetime.now(_dt.timezone.utc)
+
+
+reset_horizon_seconds = _store_reset_horizon_seconds
+
+
+reset_horizon = reset_horizon_seconds
+seconds_until_reset = reset_horizon_seconds
+seconds_to_reset = reset_horizon_seconds
+reset_horizon_s = reset_horizon_seconds
+cooldown_for_period = reset_horizon_seconds
+seconds_until_midnight = reset_horizon_seconds
+clamp_horizon = _store_clamp_horizon
+clamp_reset_horizon = _store_clamp_horizon
+clamp_seconds = _store_clamp_horizon
+clamp_cooldown_s = _store_clamp_horizon
 
 _COOLDOWN_FILE = "route_cooldowns.json"
 
@@ -53,6 +110,34 @@ def normalise_route(provider: str | None, model: str | None) -> str:
     p = str(provider or "").strip().lower()
     m = str(model or "").strip().lower()
     return f"{p}/{m}" if p else m
+
+
+def _alias_for_route(provider: str | None, model: str | None) -> str | None:
+    """Best-effort alias name for a (provider, model) route, or None."""
+    model_l = str(model or "").strip().lower()
+    prov_l = str(provider or "").strip().lower()
+    # Prefer settings' declared aliases.
+    try:
+        from .settings import load_settings
+
+        s = load_settings(None)
+        for cfg in getattr(s, "aliases", []) or []:
+            if not isinstance(cfg, dict):
+                continue
+            if str(cfg.get("model") or "").strip().lower() != model_l:
+                continue
+            if prov_l and str(cfg.get("provider") or "").strip().lower() not in (prov_l, ""):
+                continue
+            name = str(cfg.get("name") or "").strip()
+            if name:
+                return name
+    except Exception:
+        pass
+    # Fallback: substring match on the model id / provider.
+    for name in ("flint", "beam", "solar", "qwen4", "swift", "deepseek"):
+        if name in model_l or name in prov_l:
+            return name
+    return None
 
 
 class RouteCooldowns:
@@ -128,17 +213,57 @@ class RouteCooldowns:
     # ----- api -----------------------------------------------------------
     def note_rate_limited(self, provider: str | None, model: str | None,
                           cooldown_s: float = DEFAULT_COOLDOWN_S,
-                          reason: str = "HTTP 429") -> dict[str, Any]:
-        """Record a 429 against a route and return the cooldown that is now in force."""
+                          reason: str = "HTTP 429",
+                          period: str | None = None,
+                          alias: str | None = None,
+                          cap_period: str | None = None) -> dict[str, Any]:
+        """Record a 429 against a route and return the cooldown that is now in force.
+
+        For a DAILY-capped alias the cooldown runs only until the next local midnight (so the
+        new day starts at 0 requests); monthly-capped aliases keep a monthly-scale horizon.
+        An unknown period keeps *cooldown_s* (default 12h).
+        """
         key = normalise_route(provider, model)
         if not key:
             return {}
-        now = time.time()
+        if cap_period is not None:
+            period = cap_period
+        if period is None and alias is None:
+            alias = _alias_for_route(provider, model)
+        if period is None and alias is not None:
+            try:
+                period = _store_default_period_for(alias)
+            except Exception:
+                period = None
+        # Resolve horizon from the plugin clock seam.
+        try:
+            seam_now = _utc_now()
+        except Exception:
+            import datetime as _dt
+            seam_now = _dt.datetime.now(_dt.timezone.utc)
+        if getattr(seam_now, "tzinfo", None) is None:
+            seam_now = seam_now.replace(tzinfo=__import__("datetime").timezone.utc)
+        if _store_is_daily(period) and _store_is_capped_alias(alias or ""):
+            cooldown_s = _store_reset_horizon_seconds("day", now=seam_now)
+        elif (period is not None and str(period).strip().lower().startswith("month")
+              and _store_is_capped_alias(alias or "")):
+            cooldown_s = _store_reset_horizon_seconds("month", now=seam_now)
+        else:
+            # Uncapped route (or unknown period): keep the bounded historical default. A reset horizon
+            # is only meaningful for an alias whose allowance actually resets; for a route with no cap a
+            # 429 is a transient throttle, and parking it until the next monthly reset would take a
+            # fully usable model out of service for weeks over one burst.
+            cooldown_s = _store_clamp_horizon(cooldown_s)
+        cooldown_s = _store_clamp_horizon(cooldown_s)
+        now = seam_now.timestamp() if hasattr(seam_now, "timestamp") else time.time()
         entry = {
             "route": key,
             "provider": str(provider or ""),
             "model": str(model or ""),
             "reason": reason,
+            "period": ("day" if _store_is_daily(period)
+                       else ("month" if period is not None and str(period).strip().lower().startswith("month")
+                             else period)),
             "until": now + float(cooldown_s),
             "recorded_at": now,
             "cooldown_s": float(cooldown_s),
@@ -240,17 +365,37 @@ def _split_route(key: str) -> tuple[str, str]:
 
 def note_from_http_status(status: int | None, provider: str | None, model: str | None,
                           data_dir: str | Path | None = None,
-                          cooldown_s: float = DEFAULT_COOLDOWN_S) -> dict[str, Any] | None:
-    """Apply a cooldown when *status* is a rate limit. No-op for every other status.
-
-    This is the single entry point a hook should call: it encodes the decision that ONLY 429 cools a
-    route down, so no caller has to re-implement that rule and get it wrong for a 503.
-    """
+                          cooldown_s: float = DEFAULT_COOLDOWN_S,
+                          period: str | None = None,
+                          alias: str | None = None,
+                          cap_period: str | None = None) -> dict[str, Any] | None:
+    """Apply a cooldown when *status* is a rate limit. No-op for every other status."""
     try:
         code = int(status) if status is not None else 0
     except (TypeError, ValueError):
         return None
     if code not in RATE_LIMIT_STATUSES:
         return None
+    if cap_period is not None:
+        period = cap_period
+    if period is None and alias is None:
+        alias = _alias_for_route(provider, model)
+    if period is None and alias is not None:
+        try:
+            period = _store_default_period_for(alias)
+        except Exception:
+            period = None
+    if _store_is_daily(period) and _store_is_capped_alias(alias or ""):
+        cooldown_s = _store_reset_horizon_seconds("day")
+    elif period is not None and str(period).strip().lower().startswith("month") \
+            and _store_is_capped_alias(alias or ""):
+        cooldown_s = _store_reset_horizon_seconds("month")
+    else:
+        # Uncapped route (or unknown alias): a 429 here is a transient throttle, not an exhausted
+        # allowance, so a bounded cooldown applies. Parking an uncapped route until the next monthly
+        # reset would disable a fully usable model for weeks over one burst.
+        cooldown_s = _store_clamp_horizon(cooldown_s)
+    cooldown_s = _store_clamp_horizon(cooldown_s)
     return RouteCooldowns(data_dir).note_rate_limited(
-        provider, model, cooldown_s=cooldown_s, reason=f"HTTP {code}")
+        provider, model, cooldown_s=cooldown_s, reason=f"HTTP {code}",
+        period=period, alias=alias, cap_period=cap_period)

@@ -1,10 +1,11 @@
-"""Configuration defaults and loader for the 7-tier orchestrate plugin."""
+"""Configuration defaults and loader for the 7-alias orchestrate plugin."""
 
 from __future__ import annotations
 
+import time
 import warnings
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Mapping
 
 # Verified against this host's providers:
 #  * `commandcode` is the named provider (base https://api.commandcode.ai/provider/v1,
@@ -13,20 +14,24 @@ from typing import Any
 #  * Basalt is the named custom provider `custom:basalt` and takes BARE model ids
 #    (`qwen4-35b-a3b-256k`); a `basalt/` prefix 404s.
 #  * Recursive Flint 1.1 and Reflection Beam 1.0 Contributor are served by Command Code
-#    (not OpenRouter) and are text-only — see `VISION_CAPABLE_TIERS`.
-DEFAULT_TIERS: list[dict[str, Any]] = [
+#    (not OpenRouter) and are text-only — see `VISION_CAPABLE_ALIASES`.
+DEFAULT_ALIASES: list[dict[str, Any]] = [
     {
         "name": "qwen4",
         "description": (
-            "ULTRA-FAST WORKER. Local Basalt Qwen4-35B-A3B at 256k, vision, free. Fastest "
+            "ULTRA-FAST WORKER. Local Basalt Qwen4-35B-A3B, vision, free. Fastest "
             "single-task worker, ONE task at a time. Mutually exclusive with swift — the rig holds "
             "one profile at a time."
         ),
         "provider": "custom:basalt",
-        "model": "qwen4-35b-a3b-256k",
+        # Follows the CURRENT served engine (512k). This default used to hardcode `...-256k`, which
+        # after a re-provision was a 404 on any install whose config omitted `model`. The endpoint
+        # resolver absorbs a stale value, but a default that is knowingly wrong is still a trap for
+        # anything reading config without the resolver.
+        "model": "qwen4-35b-a3b-512k",
         "base_url": "http://127.0.0.1:8081/v1",
         "api_key": "no-key-required",
-        "context_length": 262144,
+        "context_length": 524288,
         "health_url": "http://127.0.0.1:8081/v1/models",
         "billing": "unmetered",
         "supports_vision": True,
@@ -134,7 +139,7 @@ DEFAULT_TIERS: list[dict[str, Any]] = [
 #   "plan"       GPT 6.2 Sol on the Codex Plus plan. Consumes the plan's allowance with weekly and
 #                5-hour caps, but has NO monetary value — it is an entitlement, not a purchase.
 #
-# A tier may declare `billing` explicitly. Kept as a mapping so the split, the alerts and the Config
+# A alias may declare `billing` explicitly. Kept as a mapping so the split, the alerts and the Config
 # table all read one source. The old three-class model ("free"/"metered"/"plan") survives as a
 # read-time alias because every persisted record and shipped doc used it.
 BILLING_CLASSES: tuple[str, ...] = ("unmetered", "request_cap", "usage_cap", "metered", "plan")
@@ -168,25 +173,25 @@ def normalize_billing(value: Any) -> str:
     return cls if cls in BILLING_CLASSES else "metered"
 
 DEFAULT_BILLING: dict[str, str] = {
-    str(t["name"]): normalize_billing(t.get("billing") or "unmetered") for t in DEFAULT_TIERS
+    str(t["name"]): normalize_billing(t.get("billing") or "unmetered") for t in DEFAULT_ALIASES
 }
-# Sol is the single-shot judge on the Codex Plus plan, and is not a dispatchable tier.
+# Sol is the single-shot judge on the Codex Plus plan, and is not a dispatchable alias.
 DEFAULT_BILLING["sol"] = "plan"
 
-METERED_TIERS: frozenset[str] = frozenset(
+METERED_ALIASES: frozenset[str] = frozenset(
     name for name, cls in DEFAULT_BILLING.items() if cls == "metered"
 )
-PLAN_TIERS: frozenset[str] = frozenset(
+PLAN_ALIASES: frozenset[str] = frozenset(
     name for name, cls in DEFAULT_BILLING.items() if cls == "plan"
 )
 
-# Provider prefix marking a tier as served by the local Basalt rig. Every Basalt tier shares ONE
+# Provider prefix marking a alias as served by the local Basalt rig. Every Basalt alias shares ONE
 # endpoint and ONE availability state: when it is down, all of them are unreachable together. That
-# is why routing keys off this capability rather than a hardcoded tier name — a config rename used
+# is why routing keys off this capability rather than a hardcoded alias name — a config rename used
 # to silently disable both the offline reroute and vision promotion.
 BASALT_PROVIDER = "custom:basalt"
 
-# Basalt tiers that are SIBLINGS: the same physical box, differing only in the loaded model pack.
+# Basalt aliases that are SIBLINGS: the same physical box, differing only in the loaded model pack.
 # Escalation never moves between them — a failure on one is a failure on the hardware, so the retry
 # climbs to a different provider instead of the other local model.
 #
@@ -195,26 +200,26 @@ BASALT_PROVIDER = "custom:basalt"
 # reading of HTTP 500 "KV pool has no room" came from a differently configured engine and does not
 # apply here. So dispatch must not alternate them in one batch — the reload costs more than the work
 # — and a retry must never bounce from one to the other for the same reason.
-BASALT_SIBLING_TIERS: dict[str, frozenset[str]] = {
+BASALT_SIBLING_ALIASES: dict[str, frozenset[str]] = {
     "qwen4": frozenset({"swift"}),
     "swift": frozenset({"qwen4"}),
 }
 
-#: The exclusive local pair, in preference order. `EXCLUSIVE_LOCAL_TIERS[a]` are the tiers that must
+#: The exclusive local pair, in preference order. `EXCLUSIVE_LOCAL_ALIASES[a]` are the aliases that must
 #: NOT be dispatched concurrently with `a`.
-EXCLUSIVE_LOCAL_TIERS: dict[str, frozenset[str]] = BASALT_SIBLING_TIERS
+EXCLUSIVE_LOCAL_ALIASES: dict[str, frozenset[str]] = BASALT_SIBLING_ALIASES
 
-#: What to do with a Basalt-tier task when the rig is ONLINE but already serving a request.
+#: What to do with a Basalt-alias task when the rig is ONLINE but already serving a request.
 #:
-#:   "prefer_other"  reroute to the next free non-Basalt tier (default). The rig reports BUSY on
+#:   "prefer_other"  reroute to the next free non-Basalt alias (default). The rig reports BUSY on
 #:                   /slots while it generates; queueing behind that is how a two-task batch turned
 #:                   into a 40s wait with one model doing all of it.
-#:   "queue_local"   keep the local tier and wait for the slot. Explicit, never implicit: a task
+#:   "queue_local"   keep the local alias and wait for the slot. Explicit, never implicit: a task
 #:                   that cares about staying local says so, and its label says it was queued.
 BUSY_POLICIES: tuple[str, ...] = ("prefer_other", "queue_local")
 
 #: Model aliases that must NOT be called. Matched as WHOLE alias names, never substrings: the
-#: legitimate alias contains a `-np`-like segment, so a substring ban disabled the tier we
+#: legitimate alias contains a `-np`-like segment, so a substring ban disabled the alias we
 #: actually run. The retired experiment is the bare `swift15-iq3_xxs-np8-65k`, and the duplicate
 #: `qwen4-35b-a3b` (single-slot copy of the same pack, which also collides on its conversation
 #: folder). The user's rule is: one plain profile per family.
@@ -223,15 +228,15 @@ BANNED_MODEL_ALIASES: frozenset[str] = frozenset({
     "qwen3.8-fn-nvfp4-dq6_k",    # unused pack
 })
 
-#: Previous tier names, mapped to their current identity. A config written before the rename still
+#: Previous alias names, mapped to their current identity. A config written before the rename still
 #: says `qwen4x4`/`swiftx1`; resolving through this keeps routing and escalation working instead of
-#: treating those as unknown tiers (which silently sends a local failure to the most expensive rung).
-LEGACY_TIER_ALIASES: dict[str, str] = {
+#: treating those as unknown aliases (which silently sends a local failure to the most expensive rung).
+LEGACY_ALIAS_ALIASES: dict[str, str] = {
     "qwen4x4": "qwen4",
     "swiftx1": "swift",
     # Even older names. The live ledger still carries `local` (6 dispatches) and `deep` (1) from
-    # before these tiers were split; without an alias, canonical_tier returns them unchanged, they
-    # are not rungs and not roles, and next_tier() returns None — so a FAILING task on those names
+    # before these aliases were split; without an alias, canonical_alias returns them unchanged, they
+    # are not rungs and not roles, and next_alias() returns None — so a FAILING task on those names
     # refuses to escalate and is never retried anywhere.
     "local": "qwen4",
     "deep": "deepseek",
@@ -253,60 +258,101 @@ def canonical_aux_task(name: str | None) -> str:
     return AUX_TASK_RENAMES.get(key, key)
 
 
-def exclusive_conflicts(tiers: "list[str] | set[str] | tuple[str, ...]") -> list[tuple[str, str]]:
-    """Pairs in *tiers* that share one resident slot.
+#: Config keys renamed by the tier->alias rename, old -> new.
+#: `service_tier` is a provider API field and is deliberately NOT in this table.
+LEGACY_KEY_RENAMES: dict[str, str] = {
+    "tiers": "aliases",
+    "default_tier": "default_alias",
+    "local_offline_tier": "local_offline_alias",
+    "offline_role_tiers": "offline_role_aliases",
+    "role_default_tiers": "role_default_aliases",
+    "free_tier_monthly_cap": "free_alias_monthly_cap",
+    "free_tier_cap_period": "free_alias_cap_period",
+    "free_tier_cap_overflow": "free_alias_cap_overflow",
+    "free_tier_request_cap": "free_alias_request_cap",
+}
+
+
+def normalize_legacy_keys(block: dict[str, Any]) -> dict[str, Any]:
+    """Rewrite pre-rename key names onto the current ones.
+
+    One normalization layer, applied to the config block BEFORE defaults are
+    read, so a legacy config.yaml loads with the same behaviour as the
+    equivalent block written with the new key names.
+
+    Precedence: if BOTH spellings are present, the NEW key wins, because that
+    is what the gateway writes and what the user last edited. The legacy key
+    is dropped either way, so the block is keyed by the current names only.
+
+    A legacy value is copied by KEY PRESENCE, not by truthiness: an
+    explicitly empty or None value (for example a cap policy that says
+    "refuse, never overflow", or a cap of 0) is a real value and must
+    survive, not be treated as missing and replaced by the default.
+    """
+    out = dict(block)
+    for old, new in LEGACY_KEY_RENAMES.items():
+        if old not in out:
+            continue
+        if new not in out:
+            out[new] = out[old]
+        del out[old]
+    return out
+
+
+def exclusive_conflicts(aliases: "list[str] | set[str] | tuple[str, ...]") -> list[tuple[str, str]]:
+    """Pairs in *aliases* that share one resident slot.
 
     The rig holds ONE Basalt model pack at a time. Asking for the other one DOES swap it in —
     measured on this host: swift -> qwen4 -> swift all returned HTTP 200, at 24.8s / 19.9s / 24.5s.
     (An earlier reading of HTTP 500 "the KV pool has no room" came from a differently configured
     engine.) So a batch containing both is not impossible, it is expensive: every alternation pays a
     full ~20-25s model reload, and they still serialize behind one slot. Worth splitting so the
-    cheap tier's work does not wait behind a reload it did not need.
+    cheap alias's work does not wait behind a reload it did not need.
 
     Returns the offending pairs so a caller can either drop one or run them sequentially.
     """
-    seen = {canonical_tier(t) for t in tiers}
+    seen = {canonical_alias(t) for t in aliases}
     out: list[tuple[str, str]] = []
-    for tier in seen:
-        for peer in EXCLUSIVE_LOCAL_TIERS.get(tier, frozenset()):
-            if peer in seen and (peer, tier) not in out:
-                out.append((tier, peer))
+    for alias in seen:
+        for peer in EXCLUSIVE_LOCAL_ALIASES.get(alias, frozenset()):
+            if peer in seen and (peer, alias) not in out:
+                out.append((alias, peer))
     return out
 
 
-def canonical_tier(name: str | None) -> str:
-    """Resolve a tier name to its current identity."""
+def canonical_alias(name: str | None) -> str:
+    """Resolve a alias name to its current identity."""
     key = str(name or "").strip()
-    return LEGACY_TIER_ALIASES.get(key, key)
+    return LEGACY_ALIAS_ALIASES.get(key, key)
 
 
-# Tiers that accept image inputs. Flint and Beam are text-only APIs: an image sent to either is
-# dropped. Membership here is a CLAIM only; `delegation._tier_supports_vision` re-checks the tier's
+# Aliases that accept image inputs. Flint and Beam are text-only APIs: an image sent to either is
+# dropped. Membership here is a CLAIM only; `delegation._alias_supports_vision` re-checks the alias's
 # own `supports_vision` flag and, for Basalt, what the endpoint reports as actually resident.
-VISION_CAPABLE_TIERS: tuple[str, ...] = ("qwen4", "swift", "deepseek")
+VISION_CAPABLE_ALIASES: tuple[str, ...] = ("qwen4", "swift", "deepseek")
 
-# Vision-capable tier a text-only tier falls back to when a task carries images. DeepSeek is
-# preferred (1M ctx, so a Beam-sized task keeps its window). Basalt tiers may map to each other so a
+# Vision-capable alias a text-only alias falls back to when a task carries images. DeepSeek is
+# preferred (1M ctx, so a Beam-sized task keeps its window). Basalt aliases may map to each other so a
 # 256k image task is not down-scoped to a smaller window when Swift is online.
-VISION_FALLBACK_TIER: dict[str, str] = {
+VISION_FALLBACK_ALIAS: dict[str, str] = {
     # Cheapest vision-capable destination first. deepseek (Flash) is the paid fallback and the only
-    # vision-capable paid tier — a reroute must never pick a costlier model on its own.
+    # vision-capable paid alias — a reroute must never pick a costlier model on its own.
     "flint": "deepseek",
     "beam": "deepseek",
     "qwen4": "swift",
     "swift": "qwen4",
 }
 
-# Default tier for each team role when Basalt is ONLINE.
+# Default alias for each team role when Basalt is ONLINE.
 # ROLE DEFAULTS ARE LOCAL. `flint` is deliberately NOT a role default and NOT a ladder rung: it is
-# an ALTERNATIVE to qwen4 of the same intelligence class, not a better tier to reach for.
+# an ALTERNATIVE to qwen4 of the same intelligence class, not a better alias to reach for.
 #
 # Why this matters: flint is capped at 1000 API REQUESTS a month, and that cap counts every tool
 # call a child makes, not every task delegated. Routing work to flint because it has more context
 # burned 243 of those 1000 on a single audit batch that Basalt would have done for free. So flint
 # exists for exactly two reasons — Basalt is offline, or light PARALLELISM while Basalt holds its
 # one resident slot — and never as the main routing.
-ROLE_DEFAULT_TIERS: dict[str, str] = {
+ROLE_DEFAULT_ALIASES: dict[str, str] = {
     "scout": "qwen4",         # read-only codebase research & file:line mapping (flint when offline)
     "worker": "qwen4",        # explicitly mapped, disjoint-file mechanical edits (flint when offline)
     "coder": "qwen4",         # multi-turn coding, tests, lint/build fixes, simple bugs (swift for harder)
@@ -318,31 +364,64 @@ ROLE_DEFAULT_TIERS: dict[str, str] = {
 # Automatic reroute map used when Basalt is OFFLINE.
 #
 # specialist/reviewer drop to BEAM, not flint. They are the strongest non-Sol roles; sending the
-# hardest thinking in the system to the same 262k free tier as a grep sweep is a quality cliff, and
+# hardest thinking in the system to the same 262k free alias as a grep sweep is a quality cliff, and
 # it is the difference between "Basalt is down" costing a little time or costing the answer.
 # thinker is already on beam, so it does not move.
-#: Per-tier API-REQUEST caps the plugin enforces, as {tier: cap}. 0 means "no plugin-imposed cap".
+#: Per-alias API-REQUEST caps the plugin enforces, as {alias: cap}. 0 means "no plugin-imposed cap".
 #: solar-mini ships free on the Nous plan, whose quota is the real ceiling and is not exposed as a
 #: request count, so inventing a number here would refuse work that is actually free.
 #:
-#: PERIOD MATTERS AND IS NOT THE SAME FOR EVERY TIER: flint and beam allow 1000 requests PER DAY.
+#: PERIOD MATTERS AND IS NOT THE SAME FOR EVERY ALIAS: flint and beam allow 1000 requests PER DAY.
 #: Treating that as a month's allowance understated pressure by up to 30x — the same 1000 looked like
 #: a month's budget on the one day it was actually exhausted.
-DEFAULT_FREE_TIER_MONTHLY_CAP: dict[str, int] = {"flint": 1000, "beam": 1000, "solar": 0}
+DEFAULT_FREE_ALIAS_MONTHLY_CAP: dict[str, int] = {"flint": 1000, "beam": 1000, "solar": 0}
 
-#: What each cap is measured over. A tier absent here defaults to "month".
-DEFAULT_FREE_TIER_CAP_PERIOD: dict[str, str] = {"flint": "day", "beam": "day", "solar": "month"}
+#: What each cap is measured over. A alias absent here defaults to "month".
+DEFAULT_FREE_ALIAS_CAP_PERIOD: dict[str, str] = {"flint": "day", "beam": "day", "solar": "month"}
 
-OFFLINE_ROLE_TIERS: dict[str, str] = {
+#: Roles whose work is a model APPROVAL / verdict. These are quality gates, not labour.
+APPROVAL_ROLES: frozenset[str] = frozenset({"approver", "approval", "judge", "verifier"})
+
+#: The ONLY model aliases allowed to perform an approval.
+#:
+#: The user's rule, verbatim: "I dont want flint doing approvals ever. its not smart enough and its a
+#: waste of a request. have approvals done by deepseek or sol." Kept as code and not just as a config
+#: value, because an escalation, an offline reroute, a cap overflow or a cooldown fallback can all move
+#: the alias after the role map is read — a config default is a preference, not a guarantee.
+APPROVAL_ALLOWED_ALIASES: frozenset[str] = frozenset({"deepseek", "sol"})
+
+#: Preference order used to CORRECT a misrouted approval. DeepSeek first: it is the workhorse reviewer,
+#: while Sol is metered and single-shot, so spending Sol on a routine verdict is the more expensive fix.
+APPROVAL_FALLBACK_ORDER: tuple[str, ...] = ("deepseek", "sol")
+
+#: Aliases from APPROVAL_ALLOWED_ALIASES that can actually EXECUTE an approval as a delegated subagent.
+#:
+#: Sol is allowed by POLICY but is single-shot only (`sol_plan`/`sol_check`), so it can never be
+#: dispatched through `route_task` — that path raises unconditionally. Picking candidates from the full
+#: fallback order therefore offered sol as the fix for a misrouted approval and then died with
+#: "GPT 6.2 Sol cannot run as a delegated subagent", a message that never mentions the operator's
+#: toggle. On the operator machine that is reachable in one click: disable `deepseek` and every
+#: approval becomes that error. Selection must come from THIS set; the policy set above still governs
+#: whether an alias is allowed at all.
+APPROVAL_DISPATCHABLE_ALIASES: frozenset[str] = frozenset({"deepseek"})
+
+#: Aliases that are free but CAPPED, i.e. not an equal alternative to the local rig. Work landing here
+#: while Basalt is healthy and idle is spent capacity, not free capacity.
+FREE_HOSTED_ALIASES: frozenset[str] = frozenset({"flint", "beam", "solar"})
+
+#: Which local alias to prefer when substituting. qwen4 is the fastest; swift is smarter but slower.
+LOCAL_PREFERENCE_ORDER: tuple[str, ...] = ("qwen4", "swift")
+
+OFFLINE_ROLE_ALIASES: dict[str, str] = {
     # SOLAR FIRST, FLINT SECOND. Both are free text-only alternatives to qwen4, but solar carries
     # 524k against flint's 262k — on a long research sweep that is the difference between one
-    # compaction and three. Flint remains the configured second fallback (`_pick_offline_tier`).
+    # compaction and three. Flint remains the configured second fallback (`_pick_offline_alias`).
     "scout": "solar",         # 524k: research sweeps are the case where the window actually binds
     "worker": "solar",        # mapped mechanical edits: same class, and less compaction mid-batch
     "coder": "solar",         # the local model's overflow, so coding follows Basalt down
     "thinker": "beam",        # already Beam; Basalt going offline does not change it
     # specialist/reviewer fall to BEAM, never flint: they are the strongest roles below Sol, and
-    # dropping them to the weakest free tier is a quality cliff, not a fallback.
+    # dropping them to the weakest free alias is a quality cliff, not a fallback.
     "specialist": "beam",
     "reviewer": "beam",
 }
@@ -420,36 +499,80 @@ SHELL_WRAPPER_PATTERN = r"(?i)^\s*(?:ba|z|fi|k|da)?sh(?:\.exe)?\s+-[a-z]*c\s+(.+
 # high lane (there is no edit gate to be "like" any more).
 DEFAULT_CODE_TOOLS: list[str] = ["execute_code", "python_repl", "run_code", "code_interpreter"]
 
+# Release-gate diff budget: how much of a change the Sol judge is shown in one prompt.
+#
+# This is a CAP, not a target, and its job is to force REVIEWABLE SLICES.
+#
+# History worth keeping, because each step looked like a fix and was not:
+#   * 24,000 truncated 4 of 11 live reviews — the gate was asking for a verdict on a prefix.
+#   * Raised to 750,000, then 1.6M, after real changes "could not be released at any smaller size".
+#     That let a 1.03M-character diff pass as ONE review. The attempt to split it produced either an
+#     unimportable package or a slice failing 15 tests — because the change had been BUILT as a
+#     monolith and was only being cut up afterwards, so every cut crossed a layer the tests assert.
+#   * 500,000 now, by operator decision. A large draft is unmanageable to review, so decomposability
+#     is a design requirement rather than a post-hoc chore. A change that cannot be sliced along a
+#     subsystem boundary was built wrong, and the gate says so instead of absorbing it.
+#
+# 500,000 chars is ~125k tokens at 4 chars/token: a substantial but tractable review. Changes over it
+# are refused with a commit count and a subsystem grouping (see gates._split_guidance), so exceeding
+# the cap costs a re-split, never an unreviewed commit.
+DEFAULT_MAX_DIFF_CHARS = 500_000
+
+# The smallest cap that will be honoured. The fail-closed check is what makes ANY cap safe; this floor
+# only stops a stray value from shrinking a review below usefulness. Kept low enough that a genuine
+# single-subsystem slice (a store change, a dashboard change) fits comfortably.
+MIN_MAX_DIFF_CHARS = 40_000
+
 
 @dataclass
 class OrchestrateSettings:
-    default_tier: str = "qwen4"
+    default_alias: str = "qwen4"
     max_parallel_subagents: int = 8
     qwen4_channels: int = 1
     qwen4_context: int = 131072
     swift1_channels: int = 1
     swift1_context: int = 262144
     local_context_window: int = 262144
+    #: Live context windows REPORTED BY THE ENDPOINT: {alias: tokens}.
+    #:
+    #: The endpoint owns this number, not config. A stored per-entry `context_length` goes stale the
+    #: moment the engine is re-provisioned — measured here: config said 262,144 while /v1/models
+    #: reported 524,288 for the same model. Empty when the catalogue is unreachable, in which case
+    #: `effective_context_length` falls back to the configured value AND reports that it did.
+    served_context: dict[str, int] = field(default_factory=dict)
+    #: Live parallel capacity (total_slots) REPORTED BY THE ENDPOINT: {alias: slots}.
+    #:
+    #: The endpoint owns this number, not config. Every Basalt alias shares one endpoint and one
+    #: slot count, so a discovered value applies to all of them. Empty when /props is unreachable,
+    #: in which case `effective_channels` falls back to the configured value AND reports that it did.
+    served_parallel: dict[str, int] = field(default_factory=dict)
+    #: Model ids the local endpoint currently serves. Used to follow a re-provision instead of
+    #: dispatching a stored id that now 404s.
+    served_models: list[str] = field(default_factory=list)
     basalt_health_url: str = "http://127.0.0.1:8081/v1/models"
     basalt_probe_timeout_s: float = 0.75
     basalt_probe_ttl_s: float = 15.0
-    local_offline_tier: str = "solar"
-    offline_role_tiers: dict[str, str] = field(default_factory=lambda: dict(OFFLINE_ROLE_TIERS))
+    local_offline_alias: str = "solar"
+    offline_role_aliases: dict[str, str] = field(default_factory=lambda: dict(OFFLINE_ROLE_ALIASES))
     pass_context_length_in_route: bool = False
-    tiers: list[dict[str, Any]] = field(default_factory=lambda: [dict(t) for t in DEFAULT_TIERS])
-    role_default_tiers: dict[str, str] = field(default_factory=lambda: dict(ROLE_DEFAULT_TIERS))
-    # Free tiers are metered by the provider per calendar month, independently per model.
-    # {tier: cap}; 0 = unlimited. Enforced at dispatch by store.reserve_tier_slot().
-    free_tier_monthly_cap: dict[str, int] = field(
-        default_factory=lambda: dict(DEFAULT_FREE_TIER_MONTHLY_CAP)
+    aliases: list[dict[str, Any]] = field(default_factory=lambda: [dict(t) for t in DEFAULT_ALIASES])
+    role_default_aliases: dict[str, str] = field(default_factory=lambda: dict(ROLE_DEFAULT_ALIASES))
+    # Per-route disable toggles (model layer). A alias listed here is treated as unavailable by
+    # routing: never dispatched, never charged, and the ladder falls through to the next candidate.
+    # Stored as a list so the YAML stays human-editable; membership goes through disabled_alias_set().
+    disabled_aliases: list[str] = field(default_factory=list)
+    # Free aliases are metered by the provider per calendar month, independently per model.
+    # {alias: cap}; 0 = unlimited. Enforced at dispatch by store.reserve_alias_slot().
+    free_alias_monthly_cap: dict[str, int] = field(
+        default_factory=lambda: dict(DEFAULT_FREE_ALIAS_MONTHLY_CAP)
     )
-    # Where a capped free tier overflows: a tier name, or "" to refuse the task outright.
-    free_tier_cap_overflow: str = "deepseek"
-    # Per-tier window the cap is measured over: {"flint": "day", "beam": "day"}.
-    free_tier_cap_period: dict[str, str] = field(
-        default_factory=lambda: dict(DEFAULT_FREE_TIER_CAP_PERIOD))
-    # What a Basalt-tier task does when the rig is ONLINE but already serving a request. See
-    # BUSY_POLICIES: "prefer_other" reroutes to the next free non-Basalt tier, "queue_local" waits.
+    # Where a capped free alias overflows: a alias name, or "" to refuse the task outright.
+    free_alias_cap_overflow: str = "deepseek"
+    # Per-alias window the cap is measured over: {"flint": "day", "beam": "day"}.
+    free_alias_cap_period: dict[str, str] = field(
+        default_factory=lambda: dict(DEFAULT_FREE_ALIAS_CAP_PERIOD))
+    # What a Basalt-alias task does when the rig is ONLINE but already serving a request. See
+    # BUSY_POLICIES: "prefer_other" reroutes to the next free non-Basalt alias, "queue_local" waits.
     busy_policy: str = "prefer_other"
     # Whether routing probes /slots for live occupancy. ON by default because reachability is not
     # availability: without it a batch is handed to a single-slot rig and serialises there, which is
@@ -465,8 +588,24 @@ class OrchestrateSettings:
     fallback_task: str = "judge_fallback"
     # Sol spend caps. 0 = no plugin-imposed limit: the provider quota is the real ceiling, and a
     # local counter only makes the gate refuse to try Sol. Set a positive number to restore gating.
+    #
+    # DEFAULT IS 0 BY DESIGN. Sol spend is USAGE-BASED: quality is the priority, and the provider
+    # quota is the only ceiling that should apply. A local counter silently degrades reviews to
+    # DeepSeek once spent, which trades away exactly the thing the gate exists to buy. Do not ship a
+    # non-zero default here.
     sol_budget_per_day: int = 0
     sol_budget_per_week: int = 0
+    # Auto-run the release review at the proof checkpoint (a green test/build). This spends Sol
+    # WITHOUT being asked, and that is intended: the measured history is 17 of 17 sol_check calls
+    # returning `stop` with substantive findings while 73 commits went through, because review only
+    # happened when an agent was already blocked and the cheapest escape was `/orchestrate unlock`.
+    # Reviewing when the evidence appears is what makes the judge useful.
+    #
+    # Because it is uncapped by default, the thing that bounds cost is MATERIALITY (the two thresholds
+    # below) and one review per diff fingerprint — not a call counter.
+    auto_review_enabled: bool = True
+    auto_review_min_files: int = 3
+    auto_review_min_lines: int = 40
     # Response-model substrings that prove a call was answered by the Sol gate rather than by the
     # auxiliary ladder's silent fallback to the main provider (Sol 429s on an exhausted plan).
     # Matched against model-id segments, so `solar-mini` is NOT Sol.
@@ -480,30 +619,445 @@ class OrchestrateSettings:
     test_command_pattern: str = DEFAULT_TEST_COMMAND_PATTERN
     commit_command_pattern: str = DEFAULT_COMMIT_COMMAND_PATTERN
     shell_wrapper_pattern: str = SHELL_WRAPPER_PATTERN
-    max_diff_chars: int = 24000
+    max_diff_chars: int = DEFAULT_MAX_DIFF_CHARS
     max_output_chars: int = 8000
+    # Plan-ledger gating. A judged, fingerprint-bound plan is a CONTROL, not a note: the failure mode
+    # this plugin keeps producing is drift — a green suite while the requested behaviour is absent.
+    #
+    # `plan_gate_enabled` false is the escape hatch for a project that should not be plan-governed. It
+    # is ON by default because a project with no ledger is reported as NOT plan-governed rather than
+    # blocked, so enabling it costs nothing until a ledger exists.
+    plan_gate_enabled: bool = True
+    #: Explicit override for the plan file's location, relative to the repo root (or absolute).
+    #: Empty = `<repo-root>/docs/REQUEST-LEDGER.md`.
+    plan_file: str = ""
     enabled_by_default: bool = True
 
-    def tier_map(self) -> dict[str, dict[str, Any]]:
-        return {str(t["name"]): dict(t) for t in self.tiers if isinstance(t, dict) and t.get("name")}
+    def alias_map(self) -> dict[str, dict[str, Any]]:
+        return {str(t["name"]): dict(t) for t in self.aliases if isinstance(t, dict) and t.get("name")}
 
-    def basalt_tier_names(self) -> list[str]:
-        """Every configured tier served by the local Basalt endpoint.
+    def disabled_alias_set(self) -> set[str]:
+        """Normalized (canonical + lowercased) set of disabled alias names.
 
-        Capability, not a hardcoded name: all Basalt tiers share one endpoint and one availability
+        Store stays a list for human-editable YAML; callers ask membership here so
+        casing, whitespace and legacy spellings are handled in one place.
+        """
+        return {
+            canonical_alias(str(x)).strip().lower()
+            for x in (self.disabled_aliases or [])
+            if str(x).strip()
+        }
+
+    def basalt_alias_names(self) -> list[str]:
+        """Every configured alias served by the local Basalt endpoint.
+
+        Capability, not a hardcoded name: all Basalt aliases share one endpoint and one availability
         state, so routing asks this instead of comparing against the string "local". Renaming a Basalt
-        tier in config used to silently disable the offline reroute and vision promotion.
+        alias in config used to silently disable the offline reroute and vision promotion.
         """
         return [
             str(t["name"])
-            for t in self.tiers
+            for t in self.aliases
             if isinstance(t, dict)
             and t.get("name")
             and str(t.get("provider") or "") == BASALT_PROVIDER
         ]
 
-    def is_basalt_tier(self, name: str) -> bool:
-        return name in self.basalt_tier_names()
+    def live_context_length(self, alias: str) -> int | None:
+        """The context window the endpoint REPORTS for this alias, or None if unknown.
+
+        The endpoint is the source of truth for how much context a model has. A stored per-entry
+        `context_length` goes stale the moment the operator re-provisions the engine — measured on
+        this host: config said 262,144 while /v1/models reported 524,288 for the same model, so a
+        route advertised half the context the model actually had.
+
+        Returns None rather than a guess when the endpoint is unreachable or the model is not in its
+        catalogue, so callers can fall back to the configured value and SAY they did. Silently
+        substituting a number is how a wrong figure becomes indistinguishable from a right one.
+        """
+        return self.served_context.get(str(alias))
+
+    def live_parallel_capacity(self, alias: str) -> int | None:
+        """The parallel slot count the endpoint REPORTS for this alias, or None if unknown."""
+        value = self.served_parallel.get(str(alias))
+        try:
+            n = int(value)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return None
+        return n if n > 0 else None
+
+    def effective_channels(self, alias: str) -> tuple[int, str]:
+        """(channels, source) for *alias*, where source is "endpoint" or "config".
+
+        An EXPLICIT per-alias value typed in config ALWAYS wins over a value discovered from the
+        endpoint: the user wants to CONTROL this number (qwen4 may serve 1 or 8 agents), so a
+        discovered `total_slots` must never silently override a number they typed. Discovery is
+        used only when no explicit value is present; a safe default of 1 is used otherwise.
+
+        Precedence:
+          1. an explicit per-alias `channels` key in the alias entry (config) -- wins;
+          2. the endpoint's discovered `total_slots` (endpoint);
+          3. a legacy flat `qwen4_channels` default when present for a qwen4 alias (config);
+          4. 1 (config).
+        """
+        cfg = self.alias_map().get(str(alias)) or {}
+        # 1. explicit per-alias config value wins, even over a discovered endpoint value.
+        if "channels" in cfg:
+            try:
+                stored = int(cfg.get("channels"))  # type: ignore[arg-type]
+            except (TypeError, ValueError):
+                stored = 0
+            if stored > 0:
+                return int(stored), "config"
+        # 2. endpoint-discovered value.
+        live = self.live_parallel_capacity(alias)
+        if live is not None and live > 0:
+            return int(live), "endpoint"
+        # 3. legacy flat default (qwen4 only), when no alias-level value and no discovery.
+        if str(alias).startswith("qwen4") and int(self.qwen4_channels or 0) > 0 and "channels" not in cfg:
+            return int(self.qwen4_channels), "config"
+        # 4. safe default.
+        return 1, "config"
+
+    def effective_context_length(self, alias: str) -> tuple[int | None, str]:
+        """(context_length, source) for *alias*.
+
+        Source is one of:
+          * "endpoint"  -- the local engine reported it (preferred). The /props
+                            `default_generation_settings.n_ctx` is authoritative over the
+                            stale `meta.n_ctx` that /v1/models carries, so it is consulted
+                            first; the /v1/models value is used only when /props is down.
+          * "config"    -- a per-alias `context_length` typed in config (deprecated fallback).
+          * "unknown"   -- neither the endpoint nor config states a window. NO number is
+                            fabricated (in particular the global `local_context_window`
+                            is NEVER returned as a per-alias answer).
+
+        The /props reader is bounded and fail-soft: a short timeout, {} on ANY failure. It
+        never raises into a dispatch path.
+        """
+        alias = str(alias)
+        cfg = self.alias_map().get(alias) or {}
+        configured_model = str(cfg.get("model") or "")
+        # PURE LOOKUP — no network here.
+        #
+        # `/props` and `/v1/models` are read ONCE per settings load (`_with_live_catalogue`) and folded
+        # into `served_context`; this accessor only reports what was already discovered. It used to
+        # call `/props` directly, which made a property-style method perform HTTP: slow on every
+        # caller, impossible to test deterministically, and it silently overrode an injected
+        # `served_context` in tests with whatever the live rig happened to be serving.
+        #
+        # Precedence: the endpoint's discovered value for THIS alias, then a configured
+        # `context_length` (deprecated fallback), then an explicit "unknown". The global
+        # `local_context_window` is NEVER returned as a per-alias answer.
+        live = self.live_context_length(alias)
+        if isinstance(live, int) and live > 0:
+            return int(live), "endpoint"
+        raw_cfg = cfg.get("context_length")
+        try:
+            stored = int(raw_cfg) if raw_cfg is not None else 0
+        except (TypeError, ValueError):
+            stored = 0
+        if stored > 0:
+            return int(stored), "config"
+        # 4. Nothing available: say so explicitly rather than fabricating a number.
+        return None, "unknown"
+
+    def resolve_model(self, alias: str) -> tuple[str, str]:
+        """(model_id, source) for *alias*, where source is "endpoint" or "config".
+
+        The configured id is a snapshot of which quant was resident when it was written. Re-provisioning
+        changes the id — measured on this host: config held `qwen4-35b-a3b-256k`, the endpoint began
+        serving `qwen4-35b-a3b-512k`, and the stale id answered HTTP 404 on /v1/completions. Every
+        dispatch to that alias then failed while the dashboard still showed a healthy model.
+
+        Resolution order:
+          1. the configured id, if the endpoint actually serves it (exact — never guess when certain);
+          2. the endpoint's own id when exactly ONE served id shares the alias's architecture stem
+             after removing a context suffix, so a re-provision is followed instead of 404ing;
+          3. the configured id, untouched, when the catalogue is unreachable or ambiguous. Staying with
+             the configured value keeps the failure visible (a 404 names the wrong id) instead of
+             silently dispatching to a model the operator did not choose.
+
+        ONLY Basalt aliases resolve this way. A cloud provider's catalogue is a different namespace
+        entirely — `deepseek/deepseek-v4.1-flash` has no HTTP 404 to catch, and a slash-check is no
+        protection for a bare id — so every non-local alias is left exactly as configured.
+        """
+        cfg = (self.alias_map().get(str(alias)) or {})
+        configured = str(cfg.get("model") or "").strip()
+        if not self.is_basalt_alias(str(alias)):
+            return configured, "config"
+        served = [str(m) for m in (self.served_models or ()) if m]
+        if not served or not configured:
+            return configured, "config"
+        if configured in served:
+            return configured, "endpoint"
+        candidate = _match_reprovisioned_model(configured, served)
+        if candidate:
+            return candidate, "endpoint"
+        return configured, "config"
+
+    def is_basalt_alias(self, name: str) -> bool:
+        return name in self.basalt_alias_names()
+
+    def resolved_alias_map(self) -> dict[str, dict[str, Any]]:
+        """`alias_map()` with each local alias's model id RESOLVED against the endpoint.
+
+        `alias_map()` returns the CONFIGURED rows verbatim, which is right for editing and wrong for
+        anything that keys off a model id. Measured consequence: after a re-provision the vision
+        probe cached on `alias_name|qwen4-35b-a3b-256k|url` while every dispatch used
+        `qwen4-35b-a3b-512k`, so the probe answered for a model that would never receive the task —
+        and it stored that answer under a key nothing would look up again once config was corrected.
+
+        `route_task` already resolves before dispatch, so routing itself was correct; this closes the
+        remaining readers that were handed the raw map. Use this anywhere the id is USED. Keep using
+        `alias_map()` where the id is EDITED, because a resolved id must never be written back to
+        config as if the operator had chosen it.
+        """
+        out: dict[str, dict[str, Any]] = {}
+        for name, cfg in (self.alias_map() or {}).items():
+            row = dict(cfg)
+            if self.is_basalt_alias(name):
+                resolved, source = self.resolve_model(name)
+                configured = str(row.get("model") or "")
+                if resolved and resolved != configured:
+                    row["configured_model"] = configured
+                    row["model"] = resolved
+                row["model_source"] = source
+            out[name] = row
+        return out
+
+
+def _match_reprovisioned_model(configured: str, served: list[str]) -> str | None:
+    """The single served id that is *configured* with only its context suffix changed, else None.
+
+    Deliberately exact. A Basalt quant id carries its context size as a trailing token
+    (`...-256k` -> `...-512k`) and the architecture stem otherwise does not change, so the comparison
+    strips that one token from both sides and requires COMPLETE equality of what remains.
+
+    A prefix/startswith match is not used: `qwen4-35b-a3b2-512k` would then satisfy
+    `qwen4-35b-a3b-256k`, which is a different architecture. Ambiguity (two survivors) also returns
+    None, because guessing between them is how work lands on a model nobody chose.
+    """
+    target = _stem(configured)
+    if not target:
+        return None
+    matches = [m for m in served if _stem(m) == target]
+    if len(matches) == 1 and matches[0] != configured:
+        return matches[0]
+    return None
+
+
+def _stem(model_id: str) -> str:
+    """*model_id* with ONE trailing context/size token removed (`256k`, `512k`, `1m`, `65536`).
+
+    Removing exactly one token keeps the rest of the id significant, which is what makes the
+    comparison safe: `qwen4-35b-a3b-256k` and `qwen4-35b-a3b2-256k` must NOT collapse to one stem.
+    """
+    parts = str(model_id).strip().split("-")
+    if len(parts) < 2:
+        return ""
+    tail = parts[-1].lower()
+    digits = tail.rstrip("km")          # "256k" -> "256", "1m" -> "1", "a3b" -> "a3b"
+    if digits.isdigit() and digits != tail:   # required a suffix, so a bare "256" is not a size token
+        return "-".join(parts[:-1])
+    return "-".join(parts)
+
+
+def parse_served_catalogue(payload: Any) -> tuple[list[str], dict[str, int]]:
+    """(all served ids, {model_id: context_tokens}) from a /v1/models payload.
+
+    Also accepts a /props payload (single object with `default_generation_settings.n_ctx`,
+    `model_alias`, `total_slots`): in that case the resident model's window is taken from
+    `/props`, which is authoritative over the stale `meta.n_ctx` that `/v1/models` carries.
+
+    The two are returned SEPARATELY on purpose. Deriving the id list from the context map silently
+    dropped every model whose window was missing or unparseable, which could hide an exact match or
+    make two same-stem ids look unique. A model can be served and simply not state a window.
+    """
+    # /props payload: prefer its n_ctx over the stale /v1/models meta.
+    if isinstance(payload, Mapping) and "default_generation_settings" in payload:
+        ids: list[str] = []
+        windows: dict[str, int] = {}
+        model_alias = payload.get("model_alias") or payload.get("model")
+        dgs = payload.get("default_generation_settings")
+        dgs = dgs if isinstance(dgs, Mapping) else {}
+        try:
+            n = int(dgs.get("n_ctx"))  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            n = 0
+        if model_alias and n > 0:
+            mid = str(model_alias)
+            ids.append(mid)
+            windows[mid] = n
+        return ids, windows
+    ids = []  # reset
+    windows = {}
+    rows = payload.get("data") if isinstance(payload, Mapping) else None
+    if not isinstance(rows, list):
+        return ids, windows
+    for row in rows:
+        if not isinstance(row, Mapping):
+            continue
+        model_id = row.get("id") or row.get("model")
+        if not model_id:
+            continue
+        model_id = str(model_id)
+        if model_id not in ids:
+            ids.append(model_id)
+        meta = row.get("meta")
+        meta = meta if isinstance(meta, Mapping) else {}
+        for value in (meta.get("n_ctx"), row.get("context_length"),
+                      row.get("max_context"), meta.get("context_length")):
+            try:
+                n = int(value)  # type: ignore[arg-type]
+            except (TypeError, ValueError):
+                continue
+            if n > 0:
+                windows[model_id] = n
+                break
+    return ids, windows
+
+
+def parse_served_context(payload: Any) -> dict[str, int]:
+    """{model_id: context_tokens} from a /v1/models payload.
+
+    Anything unparseable is skipped rather than defaulted — a wrong context figure is worse than a
+    missing one, because a missing one falls back to config and SAYS so.
+    """
+    return parse_served_catalogue(payload)[1]
+
+
+def served_catalogue_from_url(url: str, timeout_s: float = 1.5) -> tuple[list[str], dict[str, int]]:
+    """Fetch the catalogue and return (all ids, {id: context}). Never raises; ([], {}) on failure.
+
+    Prefers /props' `default_generation_settings.n_ctx` over the stale `/v1/models` meta when /props
+    is available; falls back to the models endpoint only if /props is unavailable.
+    """
+    try:
+        import json as _json
+        import urllib.request
+
+        # First try /props for the authoritative context window.
+        props_payload = None
+        try:
+            props_payload = served_props_from_url(url, timeout_s=timeout_s)
+        except Exception:
+            props_payload = None
+
+        ids: list[str] = []
+        windows: dict[str, int] = {}
+        # Fetch models endpoint.
+        try:
+            req = urllib.request.Request(str(url), headers={"Accept": "application/json"})
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                body = resp.read()
+            parsed = _json.loads(body.decode("utf-8", "replace"))
+            ids, windows = parse_served_catalogue(parsed)
+        except Exception:
+            ids, windows = [], {}
+
+        # Prefer /props context if available.
+        try:
+            props = served_props_from_url(url, timeout_s=timeout_s)
+        except Exception:
+            props = {}
+        if isinstance(props, Mapping) and props.get("n_ctx"):
+            mid = props.get("model_alias")
+            if mid:
+                mid = str(mid)
+                windows[mid] = int(props["n_ctx"])
+                if mid not in ids:
+                    ids.append(mid)
+        return ids, windows
+    except Exception:
+        return [], {}
+
+
+def parse_props(payload: Any) -> dict[str, Any]:
+    """Parse a /props payload into {model_alias, n_ctx, total_slots}. Empty values on failure."""
+    out: dict[str, Any] = {}
+    if not isinstance(payload, Mapping):
+        return out
+    model_alias = payload.get("model_alias") or payload.get("model")
+    if model_alias:
+        out["model_alias"] = str(model_alias)
+    dgs = payload.get("default_generation_settings")
+    dgs = dgs if isinstance(dgs, Mapping) else {}
+    try:
+        n = int(dgs.get("n_ctx"))  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        n = 0
+    if n > 0:
+        out["n_ctx"] = n
+    try:
+        ts = int(payload.get("total_slots"))  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        ts = 0
+    if ts > 0:
+        out["total_slots"] = ts
+    return out
+
+
+def parse_served_parallel(payload: Any) -> dict[str, int]:
+    """{model_id: total_slots} from a /props payload. Empty on failure."""
+    info = parse_props(payload)
+    ts = info.get("total_slots")
+    mid = info.get("model_alias")
+    if isinstance(ts, int) and ts > 0 and mid:
+        return {str(mid): int(ts)}
+    if isinstance(ts, int) and ts > 0:
+        return {"total_slots": int(ts)}
+    return {}
+
+
+def props_from_url(url: str, timeout_s: float = 0.75) -> dict[str, Any]:
+    """Fetch /props. Never raises; {} on failure."""
+    return served_props_from_url(url, timeout_s=timeout_s)
+
+
+def served_props_from_url(url: str, timeout_s: float = 0.75) -> dict[str, Any]:
+    """Fetch /props. Never raises; {} on failure."""
+    try:
+        import json as _json
+        import urllib.request
+
+        target = str(url).strip()
+        if not target:
+            return {}
+        # derive /props url from a models/health url
+        base = target
+        for suffix in ("/v1/models", "/models", "/v1", "/health"):
+            if base.endswith(suffix):
+                base = base[: -len(suffix)]
+                break
+        props_url = base.rstrip("/") + "/props"
+        req = urllib.request.Request(props_url, headers={"Accept": "application/json"})
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            body = resp.read()
+        parsed = _json.loads(body.decode("utf-8", "replace"))
+        return parse_props(parsed) if isinstance(parsed, Mapping) else {}
+    except Exception:
+        return {}
+
+
+def served_parallel_from_url(url: str, timeout_s: float = 1.5) -> dict[str, int]:
+    """Fetch parallel capacity. Never raises; {} on failure."""
+    try:
+        info = served_props_from_url(url, timeout_s=timeout_s)
+    except Exception:
+        info = {}
+    ts = info.get("total_slots") if isinstance(info, Mapping) else None
+    mid = info.get("model_alias") if isinstance(info, Mapping) else None
+    if isinstance(ts, int) and ts > 0 and mid:
+        return {str(mid): int(ts)}
+    if isinstance(ts, int) and ts > 0:
+        return {"total_slots": int(ts)}
+    return {}
+
+
+def served_context_from_url(url: str, timeout_s: float = 1.5) -> dict[str, int]:
+    """Fetch the catalogue and return {model_id: context}. Never raises; {} on any failure."""
+    return served_catalogue_from_url(url, timeout_s=timeout_s)[1]
 
 
 def _as_bool(value: Any, default: bool = False) -> bool:
@@ -545,14 +1099,154 @@ def extract_backend_block(raw_config: Any) -> dict[str, Any]:
     return {}
 
 
+_CATALOGUE_CACHE: dict[str, tuple[float, list[str], dict[str, int]]] = {}
+#: When a read FAILED, remember when. A failure is not reusable data, but forgetting it immediately
+#: made the router SLOWEST EXACTLY WHEN DEGRADED: with the engine down every `load_settings()` paid
+#: the full probe timeout (measured 3035 ms) because nothing was cached, and `load_settings` runs per
+#: route — so each subagent and each test paid it again. A short negative window collapses a burst of
+#: calls into one probe while still noticing recovery within seconds.
+_CATALOGUE_MISS: dict[str, float] = {}
+_CATALOGUE_MISS_TTL_S = 8.0
+#: How long a catalogue read is reused. `load_settings` is called per request, and probing the engine
+#: on every call made the plugin slow and non-deterministic (a momentarily busy engine made the local
+#: aliases look offline). This is the same reason the health monitor has a TTL.
+_CATALOGUE_TTL_S = 15.0
+
+
+def _catalogue(url: str) -> tuple[list[str], dict[str, int]]:
+    """(all served ids, {id: context}) for *url*, cached briefly. Never raises."""
+    if not url:
+        return [], {}
+    now = time.monotonic()
+    cached = _CATALOGUE_CACHE.get(url)
+    if cached and (now - cached[0]) < _CATALOGUE_TTL_S:
+        return list(cached[1]), dict(cached[2])
+    missed_at = _CATALOGUE_MISS.get(url)
+    if missed_at is not None and (now - missed_at) < _CATALOGUE_MISS_TTL_S:
+        # Recently confirmed unreachable: report "nothing served" WITHOUT paying the probe again.
+        # Callers already treat an empty result as "no endpoint truth" and fall back to config, so
+        # this changes only latency, never correctness — and it is what keeps a downed engine from
+        # stalling every route in the plugin.
+        return [], {}
+    ids, windows = served_catalogue_from_url(url, timeout_s=0.75)
+    if ids:
+        _CATALOGUE_CACHE[url] = (now, list(ids), dict(windows))
+        _CATALOGUE_MISS.pop(url, None)
+    else:
+        _CATALOGUE_MISS[url] = now
+    return ids, windows
+
+
+_PROPS_CACHE: dict[str, tuple[float, dict]] = {}
+#: SEPARATE from `_CATALOGUE_MISS` on purpose. Sharing one dict couples two independent endpoints: if
+#: `/v1/models` answered but `/props` 404'd, the props miss would suppress a HEALTHY catalogue read and
+#: make the plugin report "nothing served" for an engine that was serving fine.
+_PROPS_MISS: dict[str, float] = {}
+
+
+def _props_cached(url: str) -> dict:
+    """`served_props_from_url` behind the same short caches as the catalogue.
+
+    `/props` is the authoritative source for context and parallel capacity, but it is a NETWORK call
+    and `_with_live_catalogue` runs on every `load_settings()`. Called directly it added a second
+    full-timeout probe to every settings load — measured 761 ms per load with the engine down, ON TOP
+    of the catalogue miss, i.e. the same class of bug as the uncached failure above. Cache the hit and
+    remember the miss so a downed engine costs one probe, not one per route.
+    """
+    if not url:
+        return {}
+    now = time.monotonic()
+    cached = _PROPS_CACHE.get(url)
+    if cached and (now - cached[0]) < _CATALOGUE_TTL_S:
+        return dict(cached[1])
+    missed_at = _PROPS_MISS.get(url)
+    if missed_at is not None and (now - missed_at) < _CATALOGUE_MISS_TTL_S:
+        return {}
+    try:
+        props = served_props_from_url(url, timeout_s=0.75)
+    except Exception:
+        props = {}
+    if isinstance(props, dict) and props:
+        _PROPS_CACHE[url] = (now, dict(props))
+        _PROPS_MISS.pop(url, None)
+    else:
+        _PROPS_MISS[url] = now
+        props = {}
+    return props
+
+
+def _with_live_catalogue(s: "OrchestrateSettings") -> "OrchestrateSettings":
+    """Attach what the local endpoint REPORTS (model ids + context windows) to *s*.
+
+    Called on every load path, including the default one: the early `return` for an empty block used
+    to skip this, so an unconfigured install — and any test passing `None` — silently lost endpoint
+    truth and fell back to built-in defaults.
+
+    The id list is the catalogue's OWN list, not the context map's keys: a served model that states no
+    window is still served, and dropping it could hide an exact match or make two same-stem ids look
+    unique.
+
+    Bounded and fail-soft: a short timeout, and a failure simply leaves both maps empty. Every
+    consumer then uses the configured value AND reports that it did, so a stale number is never
+    passed off as a live one. A slow catalogue must never stall a route.
+    """
+    ids, served = _catalogue(str(s.basalt_health_url or ""))
+    if ids:
+        s.served_models = list(ids)
+        by_name: dict[str, int] = {}
+        for alias in s.aliases:
+            if not isinstance(alias, dict):
+                continue
+            name = str(alias.get("name"))
+            tokens = served.get(str(alias.get("model") or ""))
+            # The configured id can be STALE after a re-provision (`...-256k` -> `...-512k`), so fall back
+            # to the id the resolver actually chose. Keying only on the configured id is why a re-provision
+            # left the context at the old window while dispatch moved to the new model.
+            if not (isinstance(tokens, int) and tokens > 0):
+                resolved, source = s.resolve_model(name)
+                if source == "endpoint":
+                    tokens = served.get(resolved)
+            if isinstance(tokens, int) and tokens > 0:
+                by_name[name] = tokens
+        s.served_context = by_name
+    # Parallel capacity from /props (total_slots), applied to every Basalt alias sharing the endpoint.
+    # Through the cache: this runs on EVERY load_settings, so a direct call costs a probe per route.
+    props = _props_cached(str(s.basalt_health_url or ""))
+    if isinstance(props, Mapping):
+        ts = props.get("total_slots")
+        try:
+            ts_int = int(ts)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            ts_int = 0
+        if ts_int > 0:
+            s.served_parallel = {name: ts_int for name in s.basalt_alias_names()}
+        # Prefer /props n_ctx for the resident model alias.
+        if props.get("n_ctx") and props.get("model_alias"):
+            mid = str(props["model_alias"])
+            nctx = int(props["n_ctx"])
+            for alias in s.aliases:
+                if not isinstance(alias, dict):
+                    continue
+                name = str(alias.get("name"))
+                resolved, _src = s.resolve_model(name)
+                if resolved == mid or str(alias.get("model") or "") == mid:
+                    s.served_context[name] = nctx
+    return s
+
+
 def load_settings(raw_config: Any = None) -> OrchestrateSettings:
     block = extract_backend_block(raw_config)
+    # A legacy block is rewritten onto the current key names before defaults are
+    # applied, so the rest of the loader sees one spelling only.
+    block = normalize_legacy_keys(block)
     s = OrchestrateSettings()
     if not block:
-        return s
+        # Default path still gets endpoint truth: an install with no orchestrate block must know what
+        # the local engine actually serves rather than advertising the built-in defaults.
+        return _with_live_catalogue(s)
 
-    if block.get("default_tier"):
-        s.default_tier = str(block["default_tier"])
+    if block.get("default_alias"):
+        s.default_alias = str(block["default_alias"])
     if "max_parallel_subagents" in block:
         s.max_parallel_subagents = max(1, min(16, int(block["max_parallel_subagents"])))
     elif "local_max_parallel" in block:
@@ -567,21 +1261,21 @@ def load_settings(raw_config: Any = None) -> OrchestrateSettings:
         s.basalt_probe_timeout_s = max(0.1, float(block["basalt_probe_timeout_s"]))
     if "basalt_probe_ttl_s" in block:
         s.basalt_probe_ttl_s = max(0.0, float(block["basalt_probe_ttl_s"]))
-    if block.get("local_offline_tier"):
-        s.local_offline_tier = str(block["local_offline_tier"])
-    if isinstance(block.get("offline_role_tiers"), dict):
-        merged_off = dict(OFFLINE_ROLE_TIERS)
-        for k, v in block["offline_role_tiers"].items():
+    if block.get("local_offline_alias"):
+        s.local_offline_alias = str(block["local_offline_alias"])
+    if isinstance(block.get("offline_role_aliases"), dict):
+        merged_off = dict(OFFLINE_ROLE_ALIASES)
+        for k, v in block["offline_role_aliases"].items():
             merged_off[str(k)] = str(v)
-        s.offline_role_tiers = merged_off
+        s.offline_role_aliases = merged_off
         # The previously shipped example mapped `scout` to `beam`. An installation still carrying
         # that value keeps spending the 1M model on cheap research, which is exactly what the
-        # re-tiering removed. Warn rather than silently override: an intentional override is
+        # re-aliasing removed. Warn rather than silently override: an intentional override is
         # legitimate, but the operator should know the default changed.
-        legacy = block["offline_role_tiers"]
+        legacy = block["offline_role_aliases"]
         if str(legacy.get("scout", "")).strip().lower() == "beam":
             warnings.warn(
-                "orchestrate: offline_role_tiers.scout is 'beam' (the previous default). Scout work "
+                "orchestrate: offline_role_aliases.scout is 'beam' (the previous default). Scout work "
                 "is Basalt-class and now defaults to 'flint' — same intelligence class, 4x the "
                 "context, and it keeps Beam free for long-context work. This override is still "
                 "honoured; remove it or set it to 'flint' to adopt the new ladder.",
@@ -590,11 +1284,15 @@ def load_settings(raw_config: Any = None) -> OrchestrateSettings:
     if "pass_context_length_in_route" in block:
         s.pass_context_length_in_route = _as_bool(block["pass_context_length_in_route"])
 
-    if isinstance(block.get("tiers"), list) and block["tiers"]:
-        s.tiers = [dict(t) for t in block["tiers"] if isinstance(t, dict) and t.get("name")]
-        # Derive the Basalt probe URL and window from whichever tiers are Basalt-served, not from a
-        # tier literally named "local". The old name check meant a renamed tier lost both.
-        basalt = [t for t in s.tiers if str(t.get("provider") or "") == BASALT_PROVIDER]
+    # The alias list key is `aliases`. A legacy block has already been rewritten onto it
+    # by normalize_legacy_keys, which also dropped the pre-rename spelling, so there
+    # is no second read to fall back on.
+    raw_aliases = block.get("aliases")
+    if isinstance(raw_aliases, list) and raw_aliases:
+        s.aliases = [dict(t) for t in raw_aliases if isinstance(t, dict) and t.get("name")]
+        # Derive the Basalt probe URL and window from whichever aliases are Basalt-served, not from a
+        # alias literally named "local". The old name check meant a renamed alias lost both.
+        basalt = [t for t in s.aliases if str(t.get("provider") or "") == BASALT_PROVIDER]
         primary = basalt[0] if basalt else None
         if primary and "basalt_health_url" not in block:
             if primary.get("health_url"):
@@ -603,35 +1301,38 @@ def load_settings(raw_config: Any = None) -> OrchestrateSettings:
                 s.basalt_health_url = str(primary["base_url"]).rstrip("/") + "/models"
         # Respect an explicit top-level `local_context_window`. This used to run unconditionally
         # and silently overwrite it, so the documented key was dead for any config that also
-        # listed `tiers` — and the wrong window was reported to the user and the turn context.
+        # listed `aliases` — and the wrong window was reported to the user and the turn context.
         if primary and primary.get("context_length") and "local_context_window" not in block:
             s.local_context_window = int(primary["context_length"])
     elif block.get("basalt_health_url"):
-        for t in s.tiers:
+        for t in s.aliases:
             if str(t.get("provider") or "") == BASALT_PROVIDER:
                 t["health_url"] = s.basalt_health_url
 
-    if isinstance(block.get("role_default_tiers"), dict):
-        merged = dict(ROLE_DEFAULT_TIERS)
-        for k, v in block["role_default_tiers"].items():
-            merged[str(k)] = str(v)
-        s.role_default_tiers = merged
+    if isinstance(block.get("disabled_aliases"), list):
+        s.disabled_aliases = [str(x) for x in block["disabled_aliases"]]
 
-    if isinstance(block.get("free_tier_monthly_cap"), dict):
-        # START from the defaults and MERGE. Replacing the whole map dropped every tier the
+    if isinstance(block.get("role_default_aliases"), dict):
+        merged = dict(ROLE_DEFAULT_ALIASES)
+        for k, v in block["role_default_aliases"].items():
+            merged[str(k)] = str(v)
+        s.role_default_aliases = merged
+
+    if isinstance(block.get("free_alias_monthly_cap"), dict):
+        # START from the defaults and MERGE. Replacing the whole map dropped every alias the
         # override did not mention (`{"flint": 250}` deleted beam's cap), and `continue` on an
-        # unparseable value REMOVED the tier — and a tier absent from the map is UNMETERED, so
-        # `flint: "1000 req"` turned a capped tier into unlimited free usage.
-        caps: dict[str, int] = dict(DEFAULT_FREE_TIER_MONTHLY_CAP)
-        for k, v in block["free_tier_monthly_cap"].items():
+        # unparseable value REMOVED the alias — and a alias absent from the map is UNMETERED, so
+        # `flint: "1000 req"` turned a capped alias into unlimited free usage.
+        caps: dict[str, int] = dict(DEFAULT_FREE_ALIAS_MONTHLY_CAP)
+        for k, v in block["free_alias_monthly_cap"].items():
             try:
                 caps[str(k)] = max(0, int(v))
             except (TypeError, ValueError):
-                # Keep the default entry for this tier rather than deleting the cap.
+                # Keep the default entry for this alias rather than deleting the cap.
                 continue
-        s.free_tier_monthly_cap = caps
-    if "free_tier_cap_overflow" in block:
-        s.free_tier_cap_overflow = str(block.get("free_tier_cap_overflow") or "")
+        s.free_alias_monthly_cap = caps
+    if "free_alias_cap_overflow" in block:
+        s.free_alias_cap_overflow = str(block.get("free_alias_cap_overflow") or "")
     if "busy_policy" in block:
         # Validated here, not at dispatch, so a bad value is visible in the config view rather than
         # silently behaving as the default while the file says something else.
@@ -646,7 +1347,7 @@ def load_settings(raw_config: Any = None) -> OrchestrateSettings:
             )
     if "basalt_load_probe" in block:
         s.basalt_load_probe = _as_bool(block["basalt_load_probe"], default=True)
-    # `free_tier_request_cap` was display-only and is superseded by free_tier_monthly_cap.
+    # `free_alias_request_cap` was display-only and is superseded by free_alias_monthly_cap.
     # Accepted and ignored so an existing config does not fail to load.
 
     sol_budget = block.get("sol_budget")
@@ -656,8 +1357,24 @@ def load_settings(raw_config: Any = None) -> OrchestrateSettings:
         if "per_week" in sol_budget:
             s.sol_budget_per_week = max(0, int(sol_budget["per_week"]))
 
-    if "free_tier_request_cap" in block:
-        # Superseded by free_tier_monthly_cap; accepted and ignored for backwards compatibility.
+    if "auto_review_enabled" in block:
+        s.auto_review_enabled = _as_bool(block["auto_review_enabled"], default=True)
+    if "auto_review_min_files" in block:
+        s.auto_review_min_files = max(1, int(block["auto_review_min_files"]))
+    if "auto_review_min_lines" in block:
+        s.auto_review_min_lines = max(1, int(block["auto_review_min_lines"]))
+    # Also allow a nested auto_review block for style parity with sol_budget.
+    auto_review = block.get("auto_review")
+    if isinstance(auto_review, dict):
+        if "enabled" in auto_review:
+            s.auto_review_enabled = _as_bool(auto_review["enabled"], default=True)
+        if "min_files" in auto_review:
+            s.auto_review_min_files = max(1, int(auto_review["min_files"]))
+        if "min_lines" in auto_review:
+            s.auto_review_min_lines = max(1, int(auto_review["min_lines"]))
+
+    if "free_alias_request_cap" in block:
+        # Superseded by free_alias_monthly_cap; accepted and ignored for backwards compatibility.
         pass
     if "readonly_commands" in block:
         # The read-only shell allowlist was removed because it cannot be enforced soundly. Warn
@@ -683,13 +1400,13 @@ def load_settings(raw_config: Any = None) -> OrchestrateSettings:
         s.sol_task = canonical_aux_task(str(block["sol_task"]))
     if block.get("fallback_task"):
         s.fallback_task = canonical_aux_task(str(block["fallback_task"]))
-    if isinstance(block.get("free_tier_cap_period"), dict):
-        merged = dict(DEFAULT_FREE_TIER_CAP_PERIOD)
-        for k, v in block["free_tier_cap_period"].items():
+    if isinstance(block.get("free_alias_cap_period"), dict):
+        merged = dict(DEFAULT_FREE_ALIAS_CAP_PERIOD)
+        for k, v in block["free_alias_cap_period"].items():
             period = str(v or "").strip().lower()
             if period in ("day", "daily", "month", "monthly"):
                 merged[str(k)] = "day" if period.startswith("day") else "month"
-        s.free_tier_cap_period = merged
+        s.free_alias_cap_period = merged
 
     if isinstance(block.get("sol_model_patterns"), list) and block["sol_model_patterns"]:
         s.sol_model_patterns = [str(x) for x in block["sol_model_patterns"]]
@@ -704,10 +1421,14 @@ def load_settings(raw_config: Any = None) -> OrchestrateSettings:
     if block.get("commit_command_pattern"):
         s.commit_command_pattern = str(block["commit_command_pattern"])
     if "max_diff_chars" in block:
-        s.max_diff_chars = max(2000, int(block["max_diff_chars"]))
+        s.max_diff_chars = max(MIN_MAX_DIFF_CHARS, int(block["max_diff_chars"]))
     if "max_output_chars" in block:
         s.max_output_chars = max(1000, int(block["max_output_chars"]))
+    if "plan_gate_enabled" in block:
+        s.plan_gate_enabled = _as_bool(block["plan_gate_enabled"], default=True)
+    if block.get("plan_file"):
+        s.plan_file = str(block["plan_file"])
     if "enabled_by_default" in block:
         s.enabled_by_default = _as_bool(block["enabled_by_default"], default=True)
 
-    return s
+    return _with_live_catalogue(s)

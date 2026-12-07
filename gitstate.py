@@ -9,6 +9,8 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
+from .settings import DEFAULT_MAX_DIFF_CHARS
+
 
 @dataclass
 class GitSnapshot:
@@ -20,6 +22,26 @@ class GitSnapshot:
     diff_text: str
     truncated: bool
     has_changes: bool
+    #: Size of the combined diff before truncation, and how many of those characters Sol was
+    #: actually shown. Together with `truncated` they make an incomplete review measurable: a caller
+    #: can tell not just "something was cut" but how much of the change it never saw.
+    diff_total_chars: int = 0
+    diff_seen_chars: int = 0
+    #: The cap in force for this review. Travels with the numbers so a caller can say how far over
+    #: the limit a change is (and so how many commits it needs) instead of only that it is over.
+    max_diff_chars: int = 0
+    #: TRUE when a git call used to COLLECT the diff failed (timeout, lock, OS error). It is NOT the
+    #: same as "no changes": `_run_git` converts a failure into `stdout=""`, so an unreadable diff was
+    #: indistinguishable from an empty one and `sol_check` could release a change it never saw — a
+    #: fail-OPEN on the one gate whose whole job is to fail closed. A release over this is vetoed.
+    diff_unverifiable: bool = False
+    #: The command that failed, so a refusal can name what could not be read.
+    diff_error: str = ""
+
+    @property
+    def diff_truncated(self) -> bool:
+        """The snapshot's incompleteness flag, named as the gate reports it."""
+        return self.truncated
 
 
 def resolve_cwd(fallback: str | None = None) -> str:
@@ -100,10 +122,47 @@ def rev_parse_ref(ref: str, repo_path: str | None = None) -> str | None:
     return sha if proc.returncode == 0 and sha else None
 
 
+_TOPLVL_CACHE: dict[str, str | None] = {}
+
+
 def resolve_repo_root(path: str | None = None) -> str | None:
+    """The worktree root for *path*, or None when *path* is not inside one.
+
+    An EXPLICIT path is resolved strictly: if it does not identify a worktree, the answer is None. It
+    must never fall back to the process or agent cwd, because that would silently judge a push against
+    a DIFFERENT checkout than the one the caller named — the same class of escape as `-C <other>`,
+    which this module already closes. Only the IMPLICIT case (no path) consults the agent cwd, since
+    that is the working directory a hook is actually running in.
+
+    (An earlier revision did fall back to ambient cwd for explicit paths. It made a gate's answer
+    depend on what else was running: the identical command was refused mid-suite and authorized in
+    isolation. Fail-closed either way, but un-auditable.)
+    """
     cwd = resolve_cwd(path)
     if not Path(cwd).exists():
         return None
+    return _git_toplevel(cwd)
+
+
+def _git_toplevel(cwd: str) -> str | None:
+    """Worktree root for *cwd*, cached per directory.
+
+    Measured under a full-suite run: enough `rev-parse` calls accumulate that one eventually hits the
+    15s timeout, `_run_git` reports failure, and `resolve_repo_root` returns None — so the gate refuses
+    a perfectly ordinary push for a reason that has nothing to do with the push. The result is immutable
+    for a directory (a worktree does not move), so one successful lookup per directory is cached; a
+    FAILURE is never cached, so a transient timeout cannot permanently poison a path.
+    """
+    hit = _TOPLVL_CACHE.get(cwd)
+    if hit is not None:
+        return hit
+    root = _git_toplevel_uncached(cwd)
+    if root is not None:
+        _TOPLVL_CACHE[cwd] = root
+    return root
+
+
+def _git_toplevel_uncached(cwd: str) -> str | None:
     try:
         proc = _run_git(["rev-parse", "--show-toplevel"], cwd=cwd)
     except Exception:
@@ -243,12 +302,16 @@ def commit_problem(repo_path: str | None, command: str) -> str | None:
     return None
 
 
-def collect_snapshot(repo_path: str | None = None, max_diff_chars: int = 24000) -> GitSnapshot | None:
+def collect_snapshot(
+    repo_path: str | None = None, max_diff_chars: int = DEFAULT_MAX_DIFF_CHARS
+) -> GitSnapshot | None:
     repo_root, fingerprint = compute_diff_fingerprint(repo_path)
     if not repo_root or not fingerprint:
         return None
 
-    head_proc = _run_git(["rev-parse", "--short", "HEAD"], cwd=repo_root)
+    # FULL sha: the release fingerprint is derived from these exact bytes, so a truncated sha would
+    # make the fingerprint impossible to recompute from the snapshot alone.
+    head_proc = _run_git(["rev-parse", "HEAD"], cwd=repo_root)
     head = head_proc.stdout.strip() if head_proc.returncode == 0 else "UNBORN"
 
     status_short = _run_git(["status", "--short"], cwd=repo_root).stdout.strip()
@@ -256,10 +319,46 @@ def collect_snapshot(repo_path: str | None = None, max_diff_chars: int = 24000) 
     stat_unstaged = _run_git(["diff", "--stat"], cwd=repo_root).stdout.strip()
     diff_stat = "\n".join(part for part in (stat_staged, stat_unstaged) if part)
 
-    diff_staged = _run_git(["diff", "--cached", "--no-color"], cwd=repo_root).stdout
-    diff_unstaged = _run_git(["diff", "--no-color"], cwd=repo_root).stdout
+    # A FAILED diff read is not an empty diff.
+    #
+    # `_run_git` deliberately converts a timeout or OS error into returncode=1 with stdout="", so a
+    # hook never raises. Reading only `.stdout` therefore made an UNREADABLE change look like NO
+    # change: `has_changes` false, an empty diff handed to the judge, and a release granted over a
+    # diff nobody ever read. (Seen for real as an intermittent suite failure: under load a `git diff`
+    # in a fixture repo exceeded the 15s timeout and the snapshot came back empty.) Record it so the
+    # gate can refuse, and treat the change as present rather than absent.
+    # ONE CAPTURE, used for BOTH the patch and the fingerprint.
+    #
+    # Two separate reads could not prove that the patch the judge saw was the patch that was hashed:
+    # a revision could be read into the patch and then reverted, leaving the endpoint fingerprints
+    # equal while the reviewed text described content nobody fingerprinted. Reading `git diff HEAD`
+    # once and hashing exactly those bytes removes the window entirely.
+    #
+    # `git diff HEAD` is also what `compute_diff_fingerprint` hashes (worktree-vs-HEAD), so the
+    # release and the commit hook compare the same quantity. And because it ignores the index, simply
+    # staging a byte-identical change still does not void a release — the property the split reads
+    # were protecting.
+    _capture_proc = _run_git(
+        ["-c", "diff.ignoreSubmodules=none", "diff", "HEAD", "--no-color", "--binary"],
+        cwd=repo_root,
+    )
+    diff_unverifiable = _capture_proc.returncode != 0
+    diff_error = ""
+    if diff_unverifiable:
+        diff_error = ((_capture_proc.stderr or "").strip()[:160]
+                      or f"exit {_capture_proc.returncode}")[:400]
+
+    _captured = _capture_proc.stdout or ""
+    diff_staged = ""
+    diff_unstaged = _captured
 
     parts: list[str] = []
+    if diff_unverifiable:
+        parts.append(
+            "### DIFF COULD NOT BE READ\n"
+            f"git diff failed ({diff_error}). The change below is INCOMPLETE or missing entirely, "
+            "which is NOT evidence that the tree is clean. Do not release on this."
+        )
     if diff_staged.strip():
         parts.append("### Staged diff\n" + diff_staged)
     if diff_unstaged.strip():
@@ -282,19 +381,93 @@ def collect_snapshot(repo_path: str | None = None, max_diff_chars: int = 24000) 
         parts.append("\n".join(ut_lines))
 
     combined = "\n\n".join(parts)
-    truncated = False
-    if len(combined) > max_diff_chars:
-        combined = combined[:max_diff_chars] + f"\n\n[... diff truncated at {max_diff_chars} chars ...]"
-        truncated = True
+
+    # THE FINGERPRINT MUST BELONG TO THE DIFF WE JUST CAPTURED, AND THAT MUST BE PROVEN.
+    #
+    # `compute_diff_fingerprint` is re-probed after the patches are read. Three outcomes, all fail
+    # closed:
+    #   * the re-read FAILS (empty root or fingerprint) — we cannot show the tree held still, so the
+    #     snapshot is unverifiable. Only checking `nonempty and different` let a failed re-read pass
+    #     as clean, which is the same fail-open shape as an unreadable diff;
+    #   * the fingerprint MOVED — these patches describe another state than the one this snapshot
+    #     would authorise;
+    #   * otherwise the capture is consistent.
+    # A distinct `diff_error` is set for each so the gate reports what actually happened instead of a
+    # generic git failure.
+    # The release fingerprint is derived from the SAME captured bytes the judge is shown. A fresh
+    # tree read here would reintroduce the window this change exists to close, so the capture is
+    # authoritative and `compute_diff_fingerprint` is re-probed only as a CONSISTENCY CHECK: if the
+    # live tree no longer matches what was captured, the snapshot is unverifiable rather than
+    # silently paired with newer content.
+    _root_after, fingerprint_after = compute_diff_fingerprint(repo_root)
+    if not _root_after or not fingerprint_after:
+        diff_unverifiable = True
+        diff_error = diff_error or (
+            "the tree could not be re-read after the diff was captured, so it cannot be shown that "
+            "the review and the release fingerprint describe the same state"
+        )
+        combined = (
+            "### DIFF VERIFICATION FAILED\n"
+            "The working tree could not be re-read after the diff was captured, so nothing here can "
+            "be released. Re-run the check on a quiet tree.\n\n" + combined
+        )
+    elif fingerprint_after != fingerprint:
+        # The live tree moved away from what was captured: the patch shown no longer describes the
+        # state a release would authorise.
+        diff_unverifiable = True
+        diff_error = (
+            "the working tree changed while the diff was being captured, so the diff shown and the "
+            "fingerprint that would be released describe different states"
+        )
+        combined = (
+            "### TREE CHANGED DURING REVIEW\n"
+            "The working tree changed while the diff was being captured, so this diff and the "
+            "fingerprint it would authorise describe different states. Nothing here can be released. "
+            "Re-run the check on a quiet tree.\n\n" + combined
+        )
+
+    total = len(combined)
+    truncated = total > max_diff_chars
+    if truncated:
+        # The cap is a hard bound on what leaves this function (the judge's window is finite), so
+        # keep truncating — but the numbers must travel with the text. A bare boolean lets a caller
+        # know a cut happened and nothing else; how much of the change is invisible is exactly what
+        # the review's credibility depends on.
+        marker = f"\n\n[... diff truncated: showing {max_diff_chars:,} of {total:,} chars ...]"
+        combined = combined[:max_diff_chars] + marker
+        # `seen` counts ORIGINAL diff characters only. Folding the marker into it inflated what the
+        # judge appeared to have read, understating the unseen remainder and letting the arithmetic
+        # go negative for a diff that is barely over the cap.
+        seen = max_diff_chars
+    else:
+        seen = total
 
     has_changes = bool(status_short or combined.strip())
     return GitSnapshot(
         repo_root=repo_root,
         head=head,
-        fingerprint=fingerprint,
+        # THE CAPTURE-DERIVED fingerprint. Hashing `diff_text` (the concatenated patch and untracked
+        # contents) means the bytes the judge read and the bytes the release authorises are the same
+        # object: it is impossible to review one revision and release another. `compute_diff_fingerprint`
+        # is still consulted above as a consistency check against the live tree, and the commit hook
+        # recomputes it from that tree, so the two must agree — which is why the hash inputs mirror
+        # `_hash_worktree` exactly.
+        fingerprint=hashlib.sha256(
+            (
+                "REVIEWED-DIFF/1\n"
+                + head
+                + "\n"
+                + hashlib.sha256(combined.encode("utf-8", errors="replace")).hexdigest()
+            ).encode("utf-8")
+        ).hexdigest(),
         status_short=status_short,
         diff_stat=diff_stat,
         diff_text=combined,
         truncated=truncated,
         has_changes=has_changes,
+        diff_total_chars=total,
+        diff_seen_chars=seen,
+        max_diff_chars=max_diff_chars,
+        diff_unverifiable=diff_unverifiable,
+        diff_error=diff_error,
     )
