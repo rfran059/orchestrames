@@ -1,6 +1,6 @@
 # orchestrames
 
-A 7-tier routing, gating and telemetry plugin for [Hermes Agent](https://hermes-agent.nousresearch.com/docs).
+A 7-alias routing, gating and telemetry plugin for [Hermes Agent](https://hermes-agent.nousresearch.com/docs).
 
 It splits model work across a ladder that starts cheap and local, and only escalates when a task
 genuinely needs a bigger model — plus a single optional judge gate before commits, and raw token
@@ -12,10 +12,10 @@ local (Qwen-class, free)  ->  flint (small, 262k, free)  ->  beam (large, 1M, fr
 
 ## The ladder
 
-| Tier | Roles | Model | Context | What it is for |
+| Alias | Roles | Model | Context | What it is for |
 |---|---|---|---|---|
 | **0** Local | `scout`, `worker`, `coder` | `qwen4-35b-a3b-256k` (Qwen4) | 262,144 × **1 slot** | **Fastest worker.** Outpaces Swift, but ONE task at a time. Vision. Free. |
-| **0b** Local | — (choose `tier: swift`) | `swift15-nvfp4-lamina-256k` (Swift 1.5) | 262,144 × **1 slot** | **Smarter worker.** Better quality, slower. ONE task at a time. Beam is its fallback. |
+| **0b** Local | — (choose `alias: swift`) | `swift15-nvfp4-lamina-256k` (Swift 1.5) | 262,144 × **1 slot** | **Smarter worker.** Better quality, slower. ONE task at a time. Beam is its fallback. |
 | **1** Free | `scout`/`worker`/`coder` when Basalt is offline or full | `recursive/flint-v1.1:free` | 262,144 | The local model's **overflow**, not a specialty |
 | **2** Free | `thinker` | `reflection/beam-contributor:free` | 1,000,000 | **Reserved.** Long-context synthesis, multi-file refactors, cross-module reasoning |
 | **3** Metered | main session, `specialist`, `reviewer` | `deepseek/deepseek-v4.1-flash` | 1,000,000 | Hard thinking, vision, adversarial review. **Real money.** |
@@ -26,7 +26,7 @@ not a bigger box for research — it is reserved for work the small models struc
 
 ### qwen4 OR swift — one resident at a time
 
-**Basalt holds one model pack resident at a time.** These two tiers are therefore alternatives, not
+**Basalt holds one model pack resident at a time.** These two aliases are therefore alternatives, not
 additive, and **each runs ONE task at a time** — the concurrent local ceiling is **1**. Dispatch must
 not alternate them in one batch: each switch is a ~20-25s reload, and a second simultaneous call to
 whichever is resident queues behind that single slot rather than running in parallel.
@@ -46,14 +46,14 @@ a task that just failed on the same hardware.
 children is the intended shape: flint is qwen4's equivalent-intelligence peer, not a rung above it.
 Beam plays the same role for swift.
 
-**Flint is the local model's overflow, not a specialist tier.** It is the same intelligence class as
+**Flint is the local model's overflow, not a specialist alias.** It is the same intelligence class as
 Qwen4 and carries the *same work* — research, mapped edits, ordinary coding — whenever Basalt is
 offline or full. `qwen4` and `swift` are the same physical box, so escalation steps over
 `swift` rather than retrying a failed local task on the other local model.
 
-Flint and Beam are **text-only**; any task carrying images is routed to a vision-capable tier
-(`qwen4`, `swift`, or `deepseek`). Vision is read from each tier's **own** model on the live
-endpoint — not from whichever quant happens to be resident — and Basalt tiers are skipped when the
+Flint and Beam are **text-only**; any task carrying images is routed to a vision-capable alias
+(`qwen4`, `swift`, or `deepseek`). Vision is read from each alias's **own** model on the live
+endpoint — not from whichever quant happens to be resident — and Basalt aliases are skipped when the
 endpoint is down, so an image task lands on `deepseek` instead of failing.
 
 ### Basalt goes offline — what happens
@@ -61,15 +61,15 @@ endpoint is down, so an image task lands on `deepseek` instead of failing.
 Basalt is probed live at `http://127.0.0.1:8081/v1/models` before every turn and before every local
 dispatch. When it is down, Basalt's work does **not** escalate: by default `scout` and `worker`
 reroute to **Flint**, the same intelligence class and the same 262,144 context. Beam's task class is
-unaffected. The map is configurable (`offline_role_tiers`) and `/orchestrate probe` always reports
+unaffected. The map is configurable (`offline_role_aliases`) and `/orchestrate probe` always reports
 the routes actually in force.
 
 ### Three billing classes, not two
 
 A single "paid" flag was wrong in both directions: it reported plan usage as if it were spend, and it
-under-reported metered usage as if it were free. Every tier declares one of:
+under-reported metered usage as if it were free. Every alias declares one of:
 
-| Class | Tiers | What it consumes |
+| Class | Aliases | What it consumes |
 |---|---|---|
 | **free** | `qwen4`, `swift`, `flint`, `beam` | Nothing. No allowance of any kind. |
 | **metered** | `deepseek` (Command Code) | **Money** against a monthly API allowance, plus weekly and 5-hour windows. |
@@ -94,7 +94,7 @@ elsewhere is invisible to it, so the provider's Usage page will read higher.
 
 ### Capacity: assigned is not the same as running
 
-`max_parallel_subagents` is how many children may be **assigned** concurrently; each local tier has
+`max_parallel_subagents` is how many children may be **assigned** concurrently; each local alias has
 far fewer engine **slots**. The default is **8** assigned against a local ceiling of **1**:
 extra children queue rather than fail, and beyond that the router overflows to `flint`, `beam` or
 `deepseek`. Claiming more slots than the engine has returns `the KV pool has no room` — the Config
@@ -142,7 +142,7 @@ delegation:
   backend: orchestrate
   backends:
     orchestrate:
-      offline_role_tiers:
+      offline_role_aliases:
         scout: flint
         worker: flint
         coder: flint
@@ -163,7 +163,7 @@ the host-specific provider/endpoint corrections, and the smoke test.
 Standard library only, no network, no API keys:
 
 ```bash
-python -m unittest discover -s tests -q     # 206 tests
+python -m unittest discover -s tests -q     # 563 tests
 ```
 
 ## Layout
@@ -172,7 +172,7 @@ python -m unittest discover -s tests -q     # 206 tests
 |---|---|
 | `plugin.yaml` | Manifest: 4 tools, 11 hooks |
 | `__init__.py` | `register(ctx)` wiring |
-| `settings.py` | Tier defaults, model IDs, offline reroute map |
+| `settings.py` | Alias defaults, model IDs, offline reroute map |
 | `health.py` | TTL-cached HTTP health probe for Basalt |
 | `delegation.py` | Routing provider: live probe, offline reroute, escalation, vision reroute |
 | `gates.py` | `sol_plan` / `sol_check` with budget and fallback |

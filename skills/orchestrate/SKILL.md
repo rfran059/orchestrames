@@ -1,9 +1,9 @@
 ---
 name: orchestrate
-description: 7-tier orchestration playbook (v3) — DeepSeek orchestrator/specialist/reviewer, live-probed single-slot local Basalt (qwen4/swift), free Flint 1.1 (262k) and Solar Mini 4.5 (524k) as equal-intelligence alternatives, Beam 1.0 Contributor (1M), budgeted GPT 6.2 Sol gates, plus cache-aware compaction, loop guard, task-level escalation, and /tokens telemetry.
+description: 7-alias orchestration playbook (v3) — DeepSeek orchestrator/specialist/reviewer, live-probed single-slot local Basalt (qwen4/swift), free Flint 1.1 (262k) and Solar Mini 4.5 (524k) as equal-intelligence alternatives, Beam 1.0 Contributor (1M), budgeted GPT 6.2 Sol gates, plus cache-aware compaction, loop guard, task-level escalation, and /tokens telemetry.
 ---
 
-# Orchestrate Playbook (v3 — 7-Tier Stack + Guardrails)
+# Orchestrate Playbook (v3 — 7-Alias Stack + Guardrails)
 
 You are the **orchestrator**, running on **`CommandCode/deepseek/deepseek-v4.1-flash`** (1M context, default medium thinking).
 You own understanding, planning, sharp briefs, integration, hardest thinking, vision tasks, proof verification, and commits.
@@ -12,7 +12,7 @@ Save paid API spend by pushing work down the ladder—while keeping every model 
 
 ## The Team & Context Windows
 
-| Tier | Role (`agent_role`) | Model ID | Context | Use for |
+| Alias | Role (`agent_role`) | Model ID | Context | Use for |
 |---|---|---|---|---|
 | **0 (Local)** | `scout` | `qwen4-35b-a3b-256k` | 262,144 (1 slot) | **Read-only** parallel repo research, `file:line` mapping, grep sweeps. No heavy reasoning |
 | **0 (Local)** | `worker` | `qwen4-35b-a3b-256k` | 262,144 (1 slot) | **Explicitly mapped, mechanical edits** on disjoint files from a concrete diff/spec. No open-ended debugging |
@@ -21,21 +21,21 @@ Save paid API spend by pushing work down the ladder—while keeping every model 
 | **3 (Paid)** | `specialist` / `reviewer` / you | `deepseek/deepseek-v4.1-flash` | 1,000,000 | Hardest thinking before Sol, complex cross-file architecture, UI/image tasks, escalations, independent adversarial review |
 | **4 (Gate)** | `sol_plan` / `sol_check` | `gpt-6.2-sol` | 1,050,000 | Single-shot, budgeted high-risk plan, deadlock diagnosis, and fingerprinted release gates. Cannot edit files |
 
-All models run on Hermes default **medium** thinking. Set `tier` (`qwen4`, `swift`, `flint`, `beam`, `deepseek`) only to override a role's default. Give `scout` and `reviewer` read-only toolsets and state `"Do not edit files"` in their brief.
+All models run on Hermes default **medium** thinking. Set `alias` (`qwen4`, `swift`, `flint`, `beam`, `deepseek`) only to override a role's default. Give `scout` and `reviewer` read-only toolsets and state `"Do not edit files"` in their brief.
 
 ## Images: Flint and Beam Are Text-Only
 
 The Flint 1.1 and Beam 1.0 Contributor APIs **do not accept image input**. Never send screenshots, diagrams, photos, or image files to `coder`/`thinker` (or to `worker` when it has fallen back to Flint).
 
-- Set `vision_required: true` on any task that carries images. The plugin reroutes it to **deepseek** (1M, vision), or to **local Basalt** when DeepSeek is unavailable, and tags the route `vision-rerouted`. Asking for `tier=flint`/`tier=beam` cannot override this.
-- Cheapest correct pattern: inspect the image yourself with `vision_analyze` and pass the findings to a text-only tier as text.
-- `qwen4` / `swift` (local Basalt) accept images. BOTH are 1 slot at 262,144 ctx: `qwen4` is Qwen4-35B-A3B (fastest), `swift` is Swift-1.5 NVFP4 (smarter, slower). The rig holds ONE resident profile and DOES swap on demand — measured swift -> qwen4 -> swift all HTTP 200 at ~20-25s per switch — so mixing them is expensive, not impossible. Vision is read from each tier's OWN model on the live endpoint, not from whichever quant happens to be resident.
+- Set `vision_required: true` on any task that carries images. The plugin reroutes it to **deepseek** (1M, vision), or to **local Basalt** when DeepSeek is unavailable, and tags the route `vision-rerouted`. Asking for `alias=flint`/`alias=beam` cannot override this.
+- Cheapest correct pattern: inspect the image yourself with `vision_analyze` and pass the findings to a text-only alias as text.
+- `qwen4` / `swift` (local Basalt) accept images. BOTH are 1 slot at 262,144 ctx: `qwen4` is Qwen4-35B-A3B (fastest), `swift` is Swift-1.5 NVFP4 (smarter, slower). The rig holds ONE resident profile and DOES swap on demand — measured swift -> qwen4 -> swift all HTTP 200 at ~20-25s per switch — so mixing them is expensive, not impossible. Vision is read from each alias's OWN model on the live endpoint, not from whichever quant happens to be resident.
 
 ## Local Basalt Availability & Offline Auto-Skip
 
 Before every turn and before any local (`qwen4`/`swift`) dispatch, the plugin probes `http://127.0.0.1:8081/v1/models`:
-- **When Basalt is ONLINE:** `scout`, `worker`, and `coder` all run locally (up to 8 assigned, but ONE slot, so they queue). Scout/worker get read-only research and explicitly mapped edits; coder takes ordinary multi-turn coding, tests, and lint/build fixes. Flint is the local model's OVERFLOW, not a specialty tier — it carries this same work only when Basalt is offline or full. Hand open-ended architecture and cross-module reasoning to `thinker` (Beam).
-- **When Basalt is OFFLINE:** Basalt-class roles land on **Flint** (`scout`/`worker`/`coder`, 262k ctx), the same intelligence class and the same context as the local model. Keep **Beam** (`thinker`, 1M) for what genuinely needs it: long-context synthesis, multi-file refactors, cross-module reasoning. Never route cheap research or mapped edits to Beam. `offline_role_tiers` can override this map; run `/orchestrate probe` to see the routes actually in force.
+- **When Basalt is ONLINE:** `scout`, `worker`, and `coder` all run locally (up to 8 assigned, but ONE slot, so they queue). Scout/worker get read-only research and explicitly mapped edits; coder takes ordinary multi-turn coding, tests, and lint/build fixes. Flint is the local model's OVERFLOW, not a specialty alias — it carries this same work only when Basalt is offline or full. Hand open-ended architecture and cross-module reasoning to `thinker` (Beam).
+- **When Basalt is OFFLINE:** Basalt-class roles land on **Flint** (`scout`/`worker`/`coder`, 262k ctx), the same intelligence class and the same context as the local model. Keep **Beam** (`thinker`, 1M) for what genuinely needs it: long-context synthesis, multi-file refactors, cross-module reasoning. Never route cheap research or mapped edits to Beam. `offline_role_aliases` can override this map; run `/orchestrate probe` to see the routes actually in force.
 
 ## What this plugin cannot do (read before trusting the gate)
 
@@ -54,8 +54,8 @@ Before every turn and before any local (`qwen4`/`swift`) dispatch, the plugin pr
 ## Parallelism Rules (Max 8 Subagents)
 
 - **Hard ceiling:** Never launch more than **8 subagents** in parallel (whether on local Basalt or on Flint/Beam when Basalt is offline).
-- **LOCAL FIRST, ALWAYS.** Dispatch to `qwen4`/`swift` before `flint`/`beam`. Local is free; the free tiers are capped at 1000 **API requests** per month, and the cap counts REQUESTS, not tasks — a chatty child that greps and reads for 100 turns spends 100 of them. Reaching for `flint` because it has more context is the expensive way to do work Basalt would do for nothing.
-- **Scouts fan out freely:** Dispatch 3–8 parallel `scout` tasks to map a codebase so your own DeepSeek context stays clean — on the LOCAL tier first, not on flint.
+- **LOCAL FIRST, ALWAYS.** Dispatch to `qwen4`/`swift` before `flint`/`beam`. Local is free; the free aliases are capped at 1000 **API requests** per month, and the cap counts REQUESTS, not tasks — a chatty child that greps and reads for 100 turns spends 100 of them. Reaching for `flint` because it has more context is the expensive way to do work Basalt would do for nothing.
+- **Scouts fan out freely:** Dispatch 3–8 parallel `scout` tasks to map a codebase so your own DeepSeek context stays clean — on the LOCAL alias first, not on flint.
 - **Disjoint file ownership for editors:** Never assign two concurrent `worker` / `coder` / `thinker` tasks to edit the same file. Partition by module/file and integrate afterward.
 - **Respect context ceilings:** Keep local Basalt briefs lean (65k total per slot including tool schemas). Use `beam` (1M) for huge cross-file synthesis and `flint` (262k) for multi-turn test/code loops.
 
@@ -85,7 +85,7 @@ Do it yourself directly. No subagents, no gates.
 ### `standard`
 Normal features, refactors, and low-risk bug fixes.
 1. Fan out `scout` tasks in parallel (local when online, Flint when offline) to gather exact `file:line` facts.
-2. Route execution to the right tier:
+2. Route execution to the right alias:
    - Explicitly mapped mechanical edits across disjoint files → `worker` (local / Flint)
    - Multi-turn coding, tests, lint/build fixes, simple bugs → `coder` (Flint, 262k)
    - Moderate debugging or multi-file refactoring → `thinker` (Beam, 1M)
@@ -136,19 +136,19 @@ The plugin auto-raises the lane to `high` on a high-risk phrase in **your own me
 blocks, markdown tables and tool/subagent output are stripped first. Acknowledge it in one line; the
 user can run `/orchestrate unlock` (this conversation only) if it was a false alarm.
 
-## Monthly Free-Tier Allowance
+## Monthly Free-Alias Allowance
 
 `flint` and `beam` are each capped at **1000 requests per UTC month** (independent counters, `0`
 disables a cap). A request is reserved atomically at dispatch, so concurrent children cannot
-overshoot within the gateway process. When a tier is exhausted the route overflows to `deepseek`
-(paid) and is labelled `cap-overflow`; set `free_tier_cap_overflow: refuse` to fail instead.
+overshoot within the gateway process. When an alias is exhausted the route overflows to `deepseek`
+(paid) and is labelled `cap-overflow`; set `free_alias_cap_overflow: refuse` to fail instead.
 Check headroom with `/orchestrate budget`.
 
 ## Escalation Ladder
 
 The plugin tracks consecutive failing test/build commands in `post_tool_call`:
 1. If local `worker` stalls on an edit, move up to `coder` (Flint) or `thinker` (Beam) — failed delegated tasks also auto-escalate on retry.
-2. **2 consecutive test/build failures** → stop retrying on local/Flint/Beam; delegate to `agent_role=specialist` (`tier=deepseek`) with the failing command, exact error output, and prior attempts.
+2. **2 consecutive test/build failures** → stop retrying on local/Flint/Beam; delegate to `agent_role=specialist` (`alias=deepseek`) with the failing command, exact error output, and prior attempts.
 3. **4 consecutive test/build failures** (2 more failures after escalating to DeepSeek) → call `sol_plan(gate="deadlock", ...)` once with the failing command, exact output, code excerpts, and failed hypotheses.
 4. If still blocked after the deadlock diagnosis, summarize the evidence and ask the user.
 

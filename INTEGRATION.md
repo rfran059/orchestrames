@@ -1,12 +1,12 @@
-# orchestrate v3.1: Integration Guide (7-Tier Routing + Gates + Telemetry & Desktop Chip)
+# orchestrate v3.1: Integration Guide (7-Alias Routing + Gates + Telemetry & Desktop Chip)
 
 This document is for whoever installs and verifies the v3 plugin in Hermes Agent (Windows / Linux / macOS).
 
-## 1. 7-Tier Architecture & Verified Context Windows
+## 1. 7-Alias Architecture & Verified Context Windows
 
 All models run on Hermes's native default **medium** thinking (no `reasoning_effort` flags set).
 
-| Tier | Role (`agent_role`) | Model ID | Context Window | Behavior |
+| Alias | Role (`agent_role`) | Model ID | Context Window | Behavior |
 |---|---|---|---|---|
 | **0: Local** | `scout`, `worker`, `coder` | `qwen4-35b-a3b-256k` | `262,144` (1 slot) | Read-only research, explicitly mapped edits, ordinary coding. `swift15-nvfp4-lamina-256k` is the same box and the same 262,144 — an alternative worker (smarter, slower), resident ONE at a time. Image input from whichever profile is live. Auto-probed at `http://127.0.0.1:8081/v1/models`. `channels` must equal the engine's `max-running`. |
 | **1: Free Fallback** | `scout`, `worker`, `coder` (only when Basalt is offline or full) | `recursive/flint-v1.1:free` | `262,144` | The local model's equal-intelligence ALTERNATIVE, never its superior: same 262,144 context, and its 1000/month cap counts API REQUESTS. **Text only** |
@@ -33,7 +33,7 @@ Parallel subagents are capped at **8** (`delegation.max_concurrent_children: 8` 
 |---|---|
 | `plugin.yaml` | Manifest declaring exact `provides_tools` (4) and `provides_hooks` (11) |
 | `__init__.py` | `register(ctx)` wiring delegation, telemetry, compaction, health monitor, aux tasks, tools, hooks, `/orchestrate`, `/tokens`, skill |
-| `settings.py` | 7-tier defaults, exact model IDs, verified context lengths, offline reroute maps |
+| `settings.py` | 7-alias defaults, exact model IDs, verified context lengths, offline reroute maps |
 | `health.py` | Fast, thread-safe, TTL-cached HTTP health probe for Basalt |
 | `schemas.py` | Tool schemas and structured JSON verdict schemas |
 | `delegation.py` | `OrchestrateDelegationProvider` (live Basalt probe, offline auto-reroute, task-level escalation, blocks Sol) |
@@ -41,12 +41,12 @@ Parallel subagents are capped at **8** (`delegation.max_concurrent_children: 8` 
 | `gitstate.py` | Windows-safe UTF-8 git diff collector; SHA-256 fingerprint over HEAD vs the working tree (staging-order independent) plus every untracked file's full content; and `staged_index_problem`, which refuses a commit whose index differs from the reviewed worktree |
 | `rules.py` | Turn context builder (live Basalt ONLINE/OFFLINE state), high-risk regexes, Windows `git.exe` matchers |
 | `runtime.py` | Core lifecycle hooks + `orchestrate_lane` & `orchestrate_status` (now includes telemetry summary) |
-| `store.py` | Thread-safe, Windows-safe atomic JSON state, Sol budget, tier dispatch counts, JSONL ledger |
+| `store.py` | Thread-safe, Windows-safe atomic JSON state, Sol budget, alias dispatch counts, JSONL ledger |
 | `commands.py` | `/orchestrate` slash command handler (including `tokens`, `probe`, `status`, `budget`, `ledger`) |
 | `telemetry/*` | `config.py`, `ledger.py`, `loop_guard.py`, `compaction.py`, `escalation.py`, `bridge.py`, `commands.py`, `__init__.py` |
 | `desktop/plugin.js` | Zero-build ESM status-bar chip + hover/click popover for Hermes Desktop |
 | `dashboard/manifest.json` + `dashboard/plugin_api.py` | The REST backend the chip actually talks to (`/api/plugins/orchestrate/{telemetry,reset}`); `PluginContext` has no `register_routes`, so this file — not `bridge.register_routes` — is what mounts on this host |
-| `skills/orchestrate/SKILL.md` | Full 7-tier + v3 guardrails playbook |
+| `skills/orchestrate/SKILL.md` | Full 7-alias + v3 guardrails playbook |
 | `config.example.yaml` | Ready-to-merge Windows Hermes config |
 | `tests/test_orchestrate.py` | Offline unit test suite covering v2 + v3 features (stdlib only) |
 
@@ -93,7 +93,7 @@ hermes plugins doctor   "<plugins>/orchestrate" --ci
   labels the route `vision-rerouted`, and records it in the ledger.
 - **Sol quota is separate from the plugin budget.** When the Codex plan is rate limited
   (HTTP 429 `usage_limit_reached`), Hermes's auxiliary ladder answers on the main
-  provider. The gate reports that honestly as `judge_tier: fallback_quota`,
+  provider. The gate reports that honestly as `judge_alias: fallback_quota`,
   `fallback_used: true`, `sol_unavailable: true` — never as a Sol verdict.
 - **The cache-aware engine only acts while orchestrate mode is ON.** With
   `/orchestrate off`, compaction passes straight through to Hermes's built-in policy, so
@@ -117,4 +117,4 @@ hermes plugins doctor   "<plugins>/orchestrate" --ci
 - `/tokens` and `/orchestrate tokens 24h` — Markdown token-spread table + cache hit rate.
 - Desktop: hover/click the right status-bar chip (`% non-Sol`) for the route/model table,
   `% local/free`, compactions/deferrals, loop blocks, escalations, last cache bust.
-- Sol gate: `sol_plan(gate='plan', ...)` — check `judge_tier` and `sol_unavailable`.
+- Sol gate: `sol_plan(gate='plan', ...)` — check `judge_alias` and `sol_unavailable`.

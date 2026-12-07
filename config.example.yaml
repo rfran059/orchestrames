@@ -1,5 +1,5 @@
 # Merge these blocks into %HERMES_HOME%\config.yaml (native Windows).
-# All tiers run on Hermes's default thinking effort (no reasoning_effort flag needed).
+# All aliases run on Hermes's default thinking effort (no reasoning_effort flag needed).
 #
 # Verified on this host:
 #   * provider `commandcode`          -> https://api.commandcode.ai/provider/v1, COMMANDCODE_API_KEY
@@ -23,27 +23,27 @@ model:
 context:
   engine: orchestrate_cache_aware
 
-# 2. Delegation routing via the 7-tier orchestrate backend
+# 2. Delegation routing via the 7-alias orchestrate backend
 delegation:
   backend: orchestrate
   max_concurrent_children: 8       # Hard cap of 8 assigned subagents (Basalt itself runs ONE at a time)
   backends:
     orchestrate:
-      default_tier: qwen4
+      default_alias: qwen4
       max_parallel_subagents: 8
       local_context_window: 262144
       # Live Basalt health probe (checked before local dispatch and once per turn, cached 15s)
       basalt_health_url: http://127.0.0.1:8081/v1/models
       basalt_probe_timeout_s: 0.75
       basalt_probe_ttl_s: 15.0
-      local_offline_tier: flint
+      local_offline_alias: flint
       # When Basalt is offline, its work (research + mapped edits) goes to Flint — the same
       # intelligence class and the same 262,144 context. Beam stays reserved for thinker-class work.
-      offline_role_tiers:
+      offline_role_aliases:
         scout: flint               # 262k is ample for research; no need for a bigger model
         worker: flint              # mapped mechanical edits never needed 1M
         coder: flint
-        specialist: beam           # never flint: the strongest roles must not fall to the weakest free tier
+        specialist: beam           # never flint: the strongest roles must not fall to the weakest free alias
         reviewer: beam
         thinker: beam              # stays on Beam: long-context synthesis is what it is for
       # Set to true only if your installed Hermes build reads `context_length` from route_task() dicts
@@ -51,13 +51,13 @@ delegation:
       sol_budget:
         per_day: 0      # 0 = no plugin cap; the provider quota is the only limit
         per_week: 0
-      # Free tiers are metered by the provider per UTC calendar month, INDEPENDENTLY per model.
+      # Free aliases are metered by the provider per UTC calendar month, INDEPENDENTLY per model.
       # Reserved atomically at dispatch; 0 disables a cap. When exhausted, the route overflows to
-      # `free_tier_cap_overflow` (a tier name, or "refuse" to fail the task).
-      free_tier_monthly_cap:
+      # `free_alias_cap_overflow` (an alias name, or "refuse" to fail the task).
+      free_alias_monthly_cap:
         flint: 1000
         beam: 1000
-      free_tier_cap_overflow: deepseek
+      free_alias_cap_overflow: deepseek
       escalation:
         local_fail_threshold: 2
         deepseek_fail_threshold: 2
@@ -90,7 +90,7 @@ delegation:
         - create_file
       shell_tools:
         - terminal
-      tiers:
+      aliases:
         - name: qwen4
           description: Local Basalt — Qwen4-35B-A3B, 1 slot at 262,144 ctx, vision, free. Default local route. `channels` is the engine's max-running; claiming more returns "the KV pool has no room".
           provider: custom:basalt
