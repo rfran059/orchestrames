@@ -267,11 +267,66 @@ class ReleaseWriteTests(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
     def test_an_ungoverned_conversation_is_not_vetoed(self) -> None:
-        """Non-vacuity partner: no plan was ever required, so there is nothing to veto."""
-        conv = {"plan_required": False}
-        plan_path = None
-        governed = plan_path is not None or bool(conv.get("plan_required"))
-        self.assertFalse(governed)
+        """No plan was ever required or judged, so there is nothing to veto — via the REAL gate.
+
+        The previous version re-implemented the predicate (`governed = plan_path is not None or
+        plan_required`) and asserted on its own copy, so it passed no matter what `plan_gate` did.
+        """
+        from orchestrate import planfile
+
+        tmp = Path(tempfile.mkdtemp(prefix="orch_ungov_"))
+        try:
+            out = planfile.plan_gate(cwd=str(tmp), conv={}, enabled=True)
+            self.assertEqual(out["state"], "inactive", out)
+            self.assertTrue(out["ok"], "an ungoverned project must not be blocked")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_a_deleted_ledger_is_missing_even_in_a_fresh_conversation(self) -> None:
+        """A ledger deleted before review must not escape via a conversation that forgot.
+
+        `plan_required` is per-conversation state. In a FRESH conversation it is unset, so if the
+        only thing making a project governed were that flag, deleting the ledger and starting a new
+        conversation would read as 'never adopted a plan' — a clean release with no plan at all.
+        The conversation also remembers `plan_approval_path`; that must keep governing on its own.
+        This drives the real `plan_gate`.
+        """
+        from orchestrate import planfile
+
+        tmp = Path(tempfile.mkdtemp(prefix="orch_fresh_"))
+        try:
+            ledger = tmp / "docs" / "REQUEST-LEDGER.md"
+
+            # A project that never adopted a plan is not vetoed (the non-vacuity partner).
+            self.assertEqual(planfile.plan_gate(cwd=str(tmp), conv={})["state"], "inactive")
+
+            # Governed by flag only: file absent -> missing, not inactive.
+            self.assertEqual(
+                planfile.plan_gate(cwd=str(tmp), conv={"plan_required": True})["state"],
+                "missing", "a deleted governed ledger must be a veto")
+
+            # Governed by REMEMBRANCE only (a fresh conversation shares no plan_required).
+            conv = {"plan_approval_path": str(ledger)}
+            out = planfile.plan_gate(cwd=str(tmp), conv=conv)
+            self.assertEqual(out["state"], "missing",
+                             "the remembered path must keep a deleted ledger a veto")
+            self.assertFalse(out["ok"])
+
+            # With the ledger present it is judged-able, not missing.
+            ledger.parent.mkdir(parents=True, exist_ok=True)
+            ledger.write_text("# Request Ledger\n\n## R1 — a request\n\n**Status:** BUILD\n\n"
+                              "**Asked:** do a thing\n", encoding="utf-8")
+            self.assertEqual(
+                planfile.plan_gate(cwd=str(tmp), conv={"plan_required": True})["state"],
+                "never_submitted", "an unjudged plan must ask to be submitted")
+
+            # Delete it again: back to a veto, never back to 'inactive'.
+            ledger.unlink()
+            self.assertEqual(
+                planfile.plan_gate(cwd=str(tmp), conv={"plan_required": True})["state"],
+                "missing", "deletion must never be an escape route")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
 
     def test_a_release_write_carries_the_repo_path_the_hook_reads(self) -> None:
         """Without release_repo_path the hook reports 'no released git repository is recorded'."""
