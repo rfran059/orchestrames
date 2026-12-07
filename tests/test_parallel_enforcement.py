@@ -430,5 +430,56 @@ class AdvisoryLimitTests(unittest.TestCase):
         self.assertEqual(route["local_capacity"]["ceiling"], 4)
 
 
+class ShippedCeilingTests(unittest.TestCase):
+    """The ceilings the plugin actually ships with — no explicit `channels` anywhere.
+
+    Every other test in this file names `channels` explicitly, so none of them exercise the
+    production shape. That gap is how `swift` came to be granted FOUR lanes on a one-lane pack:
+    `/props total_slots` is a single number broadcast to every Basalt alias, and with no explicit
+    `channels` to override it, the endpoint's 4 leaked straight through. A ceiling that only holds
+    when the operator has hand-typed an override is not enforced, it is decorative.
+    """
+
+    def test_shipped_config_keeps_swift_at_one_lane_when_the_endpoint_reports_four(self) -> None:
+        """No explicit `channels`: the per-pack setting must still hold swift to one lane.
+
+        This is the exact production shape. qwen4's profile reports total_slots=4; swift is a
+        different, one-lane pack that the same broadcast would otherwise size at 4.
+        """
+        rig = _Rig(slots=4, busy=0)
+        self.addCleanup(rig.close)
+        cfg = _cfg(rig.url)  # deliberately NO channels= override
+        p = _provider()
+
+        first = p.route_task({"alias": "swift", "goal": "a"}, cfg)
+        self.assertEqual(first["model"], SWIFT_MODEL)
+        self.assertEqual(first["local_capacity"]["ceiling"], 1,
+                         "swift's ceiling must come from swift1_channels, not the broadcast slots")
+
+        second = p.route_task({"alias": "swift", "goal": "b"}, cfg)
+        self.assertNotEqual(second["model"], SWIFT_MODEL,
+                            "a second swift task must not be dispatched to a one-lane pack")
+
+    def test_shipped_config_lets_the_endpoint_give_qwen4_four_lanes(self) -> None:
+        """qwen4 is the mirror case: it is NOT pinned, so a 4-slot report must yield 4 lanes."""
+        rig = _Rig(slots=4, busy=0)
+        self.addCleanup(rig.close)
+        cfg = _cfg(rig.url)  # no channels= override
+        p = _provider()
+        route = p.route_task({"alias": "qwen4", "goal": "a"}, cfg)
+        self.assertEqual(route["local_capacity"]["ceiling"], 4,
+                         "qwen4 serves 1..8 dynamically; the endpoint must be able to raise it")
+        self.assertEqual(route["local_capacity"]["ceiling_source"], "endpoint")
+
+    def test_a_configured_swift_ceiling_is_not_lowered_by_an_inconclusive_probe(self) -> None:
+        """A probe that reports nothing must not throttle a pack the operator sized."""
+        rig = _Rig(slots=0, busy=0)
+        self.addCleanup(rig.close)
+        cfg = _cfg(rig.url)
+        p = _provider()
+        route = p.route_task({"alias": "swift", "goal": "a"}, cfg)
+        self.assertEqual(route["local_capacity"]["ceiling"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()

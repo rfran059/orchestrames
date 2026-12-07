@@ -871,33 +871,54 @@ class OrchestrateDelegationProvider(DelegationProvider):
     ) -> tuple[int, str]:
         """(lanes, source) for a Basalt alias.
 
-        AN EXPLICIT per-alias `channels` IS THE CEILING. That is the number the operator typed, and
-        it is the authority — `effective_channels` already states the same doctrine ("an explicit
-        per-alias value ALWAYS wins over a value discovered from the endpoint").
+        Three rules, in order, because the two Basalt packs are not the same kind of thing:
 
-        Two reasons this is a hard rule and not `max(config, endpoint)`:
+          1. An explicit per-alias `channels` in the alias entry. The operator typed it; it is the
+             authority. Same doctrine as `effective_channels`.
+          2. The legacy per-pack setting (`swift1_channels`, `qwen4_channels`). These exist precisely
+             so the packs can be configured without hand-editing the alias list, and they MUST be
+             read here — an enforced ceiling that ignores the configured one is decorative. Measured
+             live failing: `swift1_channels=1` while the endpoint broadcast `total_slots=4` handed
+             swift FOUR lanes on a one-lane pack, breaking "swift 1 task MAX".
+          3. The endpoint's `total_slots`, when nothing is configured. This is the only case where
+             the endpoint is authoritative, and it is the right default for qwen4, which the operator
+             described as serving "1 or 8 agents dynamically".
 
-          * `total_slots` describes the RESIDENT PROFILE, and `settings` broadcasts it to every
-            Basalt alias. The live engine reports 4 — that is Qwen4's lane count. Applying it to
-            `swift` (an explicitly 1-lane pack) would hand out four swift tasks against a model that
-            serves one, which is exactly the "swift 1 task MAX" the operator stated.
-          * the endpoint must never LOWER the operator's number either: a config that says 4 stays 4
-            when a /props probe is inconclusive or a /slots read momentarily lists fewer lanes.
+        The endpoint is never allowed to LOWER a configured number: a /props probe that comes back
+        inconclusive or a /slots read that momentarily lists fewer lanes must not throttle a pack the
+        operator sized. It may only RAISE a ceiling that nobody configured.
 
-        When NO explicit value is configured the endpoint is used, because then there is no operator
-        intent to protect and a 4-slot engine must not be treated as single-slot. That is the one
-        direction the endpoint is allowed to raise the ceiling.
+        Caveat this does not solve: `basalt_load.slots` is a single number broadcast to every Basalt
+        alias, so an unconfigured `swift` still inherits qwen4's lane count. That is why the
+        per-pack settings must stay populated; the endpoint cannot tell the two packs apart.
         """
         cfg = settings.alias_map().get(str(alias)) or {}
         endpoint = int(getattr(load, "slots", 0) or 0)
-        explicit = 0
+
+        # 1. explicit per-alias value typed in the alias entry.
         if "channels" in cfg:
             try:
                 explicit = int(cfg.get("channels"))  # type: ignore[arg-type]
             except (TypeError, ValueError):
                 explicit = 0
-        if explicit > 0:
-            return explicit, "config"
+            if explicit > 0:
+                return explicit, "config"
+
+        # 2. a HARD per-pack ceiling, for packs that cannot serve more than one task. Only swift
+        #    qualifies: it is the smarter-but-slower profile the operator sized at one lane. qwen4 is
+        #    deliberately NOT pinned here — it "serves 1 or 8 agents dynamically", so the endpoint
+        #    (step 3) is the right authority for it, and `effective_channels` already raises it from
+        #    the legacy default when the engine reports more slots. Pinning qwen4 to the legacy
+        #    `qwen4_channels=1` default would throttle a 4-slot engine to a quarter of its capacity.
+        if str(alias).startswith("swift"):
+            swift_cap = int(getattr(settings, "swift1_channels", 0) or 0)
+            if swift_cap > 0:
+                # Hard ceiling: the endpoint may not raise it. `total_slots` describes the resident
+                # qwen4 profile and is broadcast to every Basalt alias, so letting it through here is
+                # exactly how "swift 1 task MAX" becomes four.
+                return swift_cap, "config"
+
+        # 3. nothing configured: the endpoint owns the number.
         configured, _src = settings.effective_channels(alias)
         ceiling = max(int(configured or 0), endpoint)
         if ceiling <= 0:
