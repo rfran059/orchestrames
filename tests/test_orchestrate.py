@@ -1,4 +1,4 @@
-"""Offline unit tests for the 7-tier orchestrate Hermes plugin (stdlib only)."""
+"""Offline unit tests for the 7-alias orchestrate Hermes plugin (stdlib only)."""
 
 from __future__ import annotations
 
@@ -83,16 +83,16 @@ class TestDashboardAggregate(unittest.TestCase):
 
         # A realistic ledger: mixed epoch/ISO timestamps, a route, a gate, a block, a reroute.
         rows = [
-            {"event": "route", "ts": 1796380932.1, "tier": "flint", "model": "recursive/flint-v1.1:free",
+            {"event": "route", "ts": 1796380932.1, "alias": "flint", "model": "recursive/flint-v1.1:free",
              "label": "flint:scout", "basalt_offline_reroute": True},
-            {"event": "route", "ts": "2026-12-04T10:52:14Z", "tier": "qwen4",
-             "model": "qwen4-35b-a3b-256k", "label": "qwen4x4:scout"},
+            {"event": "route", "ts": "2026-12-04T10:52:14Z", "alias": "qwen4",
+             "model": "qwen4-35b-a3b-512k", "label": "qwen4x4:scout"},
             {"event": "gate", "ts": 1796381000.0, "gate": "release", "verdict": "release",
-             "judge_tier": "sol", "fingerprint": "abcdef1234567890"},
+             "judge_alias": "sol", "fingerprint": "abcdef1234567890"},
             {"event": "block", "ts": 1796381100.0, "reason": "release_gate_missing", "tool": "terminal"},
             {"event": "block", "ts": 1796381200.0, "reason": "release_gate_missing", "tool": "terminal"},
             {"event": "release_committed", "ts": 1796381300.0, "sha": "deadbeefcafe1234"},
-            {"event": "route", "ts": 1796381400.0, "tier": "beam",
+            {"event": "route", "ts": 1796381400.0, "alias": "beam",
              "model": "reflection/beam-contributor:free", "cap_overflow": True},
         ]
         with (self.data / "ledger.jsonl").open("w", encoding="utf-8") as fh:
@@ -100,11 +100,11 @@ class TestDashboardAggregate(unittest.TestCase):
                 fh.write(json.dumps(r) + "\n")
         (self.data / "budget.json").write_text(json.dumps({
             "daily": {}, "weekly": {}, "total": 3,
-            "tier_requests": {"flint": 5, "beam": 1},
+            "alias_requests": {"flint": 5, "beam": 1},
             # flint is capped PER DAY, so its reservation lives in the daily bucket. A monthly entry
-            # here would be a different tier's basis and must not count toward today.
-            "tier_requests_day": {time.strftime("%Y-%m-%d", time.gmtime()): {"flint": 2}},
-            "tier_requests_month": {"2026-12": {"beam": 2}},
+            # here would be a different alias's basis and must not count toward today.
+            "alias_requests_day": {time.strftime("%Y-%m-%d", time.gmtime()): {"flint": 2}},
+            "alias_requests_month": {"2026-12": {"beam": 2}},
         }), encoding="utf-8")
         (self.data / "state.json").write_text(json.dumps({
             "enabled": True, "unlocked": False,
@@ -142,7 +142,7 @@ class TestDashboardAggregate(unittest.TestCase):
 
     def test_routes_aggregate_reroutes_and_overflows(self) -> None:
         agg = self._agg()
-        routes = {(r["tier"], r["model"]): r for r in agg.overview()["routes"]}
+        routes = {(r["alias"], r["model"]): r for r in agg.overview()["routes"]}
         flint = routes[("flint", "recursive/flint-v1.1:free")]
         self.assertEqual(flint["reroutes"], 1, "basalt_offline_reroute must be counted")
         beam = routes[("beam", "reflection/beam-contributor:free")]
@@ -158,20 +158,20 @@ class TestDashboardAggregate(unittest.TestCase):
            The provider counts them regardless. USED is therefore the larger of the reservation
            counter and the dispatches the ledger records.
 
-        2. THE COUNT IS WITHIN THE TIER'S OWN WINDOW, NOT LIFETIME. flint and beam allow 1000
+        2. THE COUNT IS WITHIN THE ALIAS'S OWN WINDOW, NOT LIFETIME. flint and beam allow 1000
            requests PER DAY, so their window starts at midnight; a lifetime total can never fall
            back to zero and the cap could never recover. This fixture's lifetime counter says
            flint=5 while today holds 2, and `used` must report today.
         """
         agg = self._agg()
-        tiers = {t["tier"]: t for t in agg.overview()["budget"]["tiers"]}
+        aliases = {t["alias"]: t for t in agg.overview()["budget"]["aliases"]}
         # max(reserved today = 2, ledger routes today = 0) => 2. The fixture's flint route is dated
-        # 2026-12-04, which is NOT today, so a daily-capped tier must not count it.
-        self.assertEqual(tiers["flint"]["used"], 2,
+        # 2026-12-04, which is NOT today, so a daily-capped alias must not count it.
+        self.assertEqual(aliases["flint"]["used"], 2,
                          "usage must be the larger of the reservation counter and the window ledger")
-        self.assertEqual(tiers["flint"]["cap"], 1000)
+        self.assertEqual(aliases["flint"]["cap"], 1000)
         for gone in ("reserved", "dispatched_lifetime", "unmetered_dispatches"):
-            self.assertNotIn(gone, tiers["flint"], f"{gone} should be replaced by `used`")
+            self.assertNotIn(gone, aliases["flint"], f"{gone} should be replaced by `used`")
 
     def test_budget_resets_on_the_billing_day_not_the_first(self) -> None:
         """The cycle must restart on the provider's reset day, and drain usage to zero.
@@ -192,12 +192,12 @@ class TestDashboardAggregate(unittest.TestCase):
         new_ts = datetime(2026, 12, 4, 1, 0, tzinfo=timezone.utc).timestamp()
         for ts, tag in ((old_ts, "before"), (new_ts, "after")):
             with (self.data / "ledger.jsonl").open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps({"event": "route", "ts": ts, "tier": "flint",
+                fh.write(json.dumps({"event": "route", "ts": ts, "alias": "flint",
                                      "model": "recursive/flint-v1.1:free",
                                      "label": f"cycle-test-{tag}"}) + "\n")
-        tiers = {t["tier"]: t for t in agg.overview(basalt_online=False)["budget"]["tiers"]}
+        aliases = {t["alias"]: t for t in agg.overview(basalt_online=False)["budget"]["aliases"]}
         # The fixture also holds 1 in-cycle flint route, plus the one just added after the boundary.
-        self.assertEqual(tiers["flint"]["used"], 2,
+        self.assertEqual(aliases["flint"]["used"], 2,
                          "only the dispatch inside the cycle may count")
 
     def test_gates_and_block_counts(self) -> None:
@@ -217,22 +217,22 @@ class TestDashboardAggregate(unittest.TestCase):
         self.assertIn("ledger_present", ids)
         self.assertTrue(health["ok"], [c for c in health["checks"] if not c["ok"]])
 
-    def test_health_catches_an_image_on_a_text_only_tier(self) -> None:
+    def test_health_catches_an_image_on_a_text_only_alias(self) -> None:
         """The check must actually fail when the invariant is violated."""
         import json
 
         with (self.data / "ledger.jsonl").open("a", encoding="utf-8") as fh:
             fh.write(json.dumps({
-                "event": "route", "ts": 1796381500.0, "tier": "flint",
+                "event": "route", "ts": 1796381500.0, "alias": "flint",
                 "model": "recursive/flint-v1.1:free", "vision_required": True,
             }) + "\n")
         agg = self._agg()
-        # flint is text-only only if config lists it that way; without config the tier list is
+        # flint is text-only only if config lists it that way; without config the alias list is
         # empty, so the check cannot fire. Seed a config.yaml that declares flint text-only.
         cfg = self.tmp / "config.yaml"
         cfg.write_text(
             "delegation:\n  backend: orchestrate\n  backends:\n    orchestrate:\n"
-            "      tiers:\n        - name: flint\n          model: recursive/flint-v1.1:free\n"
+            "      aliases:\n        - name: flint\n          model: recursive/flint-v1.1:free\n"
             "          supports_vision: false\n",
             encoding="utf-8",
         )
@@ -252,12 +252,12 @@ class TestDashboardAggregate(unittest.TestCase):
         ledger_check = next(c for c in data["health"]["checks"] if c["id"] == "ledger_present")
         self.assertFalse(ledger_check["ok"], "ledger_present must fail when empty")
 
-    def test_role_matrix_maps_roles_to_tiers(self) -> None:
-        """The strip must show which tier actually served each role, and the intended one.
+    def test_role_matrix_maps_roles_to_aliases(self) -> None:
+        """The strip must show which alias actually served each role, and the intended one.
 
-        The intent depends on Basalt's state: online uses `role_default_tiers`, offline uses
-        `offline_role_tiers`. Comparing always against the offline map marked a coder correctly
-        served by local Basalt as "not the configured tier".
+        The intent depends on Basalt's state: online uses `role_default_aliases`, offline uses
+        `offline_role_aliases`. Comparing always against the offline map marked a coder correctly
+        served by local Basalt as "not the configured alias".
         """
         agg = self._agg()
 
@@ -266,26 +266,26 @@ class TestDashboardAggregate(unittest.TestCase):
         self.assertIn("scout", roles)
         # The fixture has two scout route events: one on flint (with the offline reroute flag) and
         # one on local. Both are scout work, so tasks is 2 — this asserts the aggregation counts
-        # every dispatch for the role, not just the top tier's.
+        # every dispatch for the role, not just the top alias's.
         self.assertEqual(roles["scout"]["tasks"], 2)
         self.assertEqual(roles["scout"]["reroutes"], 1)
         # flint and local tie at 1 each; most_common returns the first seen (flint).
         # The fixture carries a pre-rename `qwen4x4` row on purpose; it must render as `qwen4`.
-        self.assertIn(roles["scout"]["tier"], {"flint", "qwen4", "swift"})
-        self.assertEqual(roles["scout"]["intended_tier"], "flint")
+        self.assertIn(roles["scout"]["alias"], {"flint", "qwen4", "swift"})
+        self.assertEqual(roles["scout"]["intended_alias"], "flint")
         self.assertEqual(roles["scout"]["intent_state"], "offline")
 
         # Basalt ONLINE: the intent is the online default map, not the offline fallback. A scout
         # served locally IS as configured, so it must not be flagged.
         online = {r["role"]: r for r in agg.overview(basalt_online=True)["roles"]}
         self.assertEqual(online["scout"]["intent_state"], "online")
-        self.assertEqual(online["scout"]["intended_tier"], "qwen4")
-        # The verdict follows the DELIBERATE tier, not the most-used one: a guarded reroute
-        # (vision, offline fallback, escalation) lands traffic off-tier legitimately and must not
+        self.assertEqual(online["scout"]["intended_alias"], "qwen4")
+        # The verdict follows the DELIBERATE alias, not the most-used one: a guarded reroute
+        # (vision, offline fallback, escalation) lands traffic off-alias legitimately and must not
         # decide whether the role is misconfigured.
-        self.assertEqual(online["scout"].get("deliberate_tier"), "qwen4")
+        self.assertEqual(online["scout"].get("deliberate_alias"), "qwen4")
         self.assertIs(online["scout"]["matches_intended"],
-                      online["scout"]["deliberate_tier"] == "qwen4")
+                      online["scout"]["deliberate_alias"] == "qwen4")
 
     def test_role_matrix_derives_role_from_label(self) -> None:
         """A route event with no agent_role must still be attributed, via its label."""
@@ -293,30 +293,30 @@ class TestDashboardAggregate(unittest.TestCase):
 
         with (self.data / "ledger.jsonl").open("a", encoding="utf-8") as fh:
             fh.write(json.dumps({
-                "event": "route", "ts": 1796381600.0, "tier": "beam",
+                "event": "route", "ts": 1796381600.0, "alias": "beam",
                 "model": "reflection/beam-contributor:free",
                 "label": "beam:thinker",  # no agent_role field
             }) + "\n")
         agg = self._agg()
         roles = {r["role"]: r for r in agg.overview()["roles"]}
         self.assertIn("thinker", roles)
-        self.assertEqual(roles["thinker"]["tier"], "beam")
+        self.assertEqual(roles["thinker"]["alias"], "beam")
 
     def test_alerts_fire_on_a_failing_invariant(self) -> None:
         """A failed check must surface as a banner, not only inside the Health tab."""
         import json
 
-        # An image task on a tier the config declares text-only.
+        # An image task on an alias the config declares text-only.
         cfg = self.tmp / "config.yaml"
         cfg.write_text(
             "delegation:\n  backend: orchestrate\n  backends:\n    orchestrate:\n"
-            "      tiers:\n        - name: flint\n          model: recursive/flint-v1.1:free\n"
+            "      aliases:\n        - name: flint\n          model: recursive/flint-v1.1:free\n"
             "          supports_vision: false\n",
             encoding="utf-8",
         )
         with (self.data / "ledger.jsonl").open("a", encoding="utf-8") as fh:
             fh.write(json.dumps({
-                "event": "route", "ts": 1796381700.0, "tier": "flint",
+                "event": "route", "ts": 1796381700.0, "alias": "flint",
                 "model": "recursive/flint-v1.1:free", "vision_required": True,
             }) + "\n")
         agg = self._agg()
@@ -329,28 +329,28 @@ class TestDashboardAggregate(unittest.TestCase):
         self.assertFalse([a for a in alerts if a["level"] == "error"],
                          "no failing check should produce an error banner")
 
-    def test_a_configured_non_ladder_tier_is_not_flagged(self) -> None:
-        """A tier added to `tiers` but absent from the escalation ladder is legitimate.
+    def test_a_configured_non_ladder_alias_is_not_flagged(self) -> None:
+        """An alias added to `aliases` but absent from the escalation ladder is legitimate.
 
         `deep` (a local Basalt Qwen4 route) exists in the real config and is NOT on the ladder.
-        Checking against the ladder alone produced a false 'unexpected tier' failure.
+        Checking against the ladder alone produced a false 'unexpected alias' failure.
         """
         import json
 
         cfg = self.tmp / "config.yaml"
         cfg.write_text(
             "delegation:\n  backend: orchestrate\n  backends:\n    orchestrate:\n"
-            "      tiers:\n"
+            "      aliases:\n"
             "        - name: deep\n          model: qwen4-35b-a3b\n          supports_vision: true\n",
             encoding="utf-8",
         )
         with (self.data / "ledger.jsonl").open("a", encoding="utf-8") as fh:
             fh.write(json.dumps({
-                "event": "route", "ts": 1796381800.0, "tier": "deepseek",
+                "event": "route", "ts": 1796381800.0, "alias": "deepseek",
                 "model": "qwen4-35b-a3b", "agent_role": "scout",
             }) + "\n")
         agg = self._agg()
-        check = next(c for c in agg.overview()["health"]["checks"] if c["id"] == "tier_in_ladder")
+        check = next(c for c in agg.overview()["health"]["checks"] if c["id"] == "alias_in_ladder")
         self.assertTrue(check["ok"], check["detail"])
 
     def test_data_dir_matches_the_plugin_store_resolution(self) -> None:
@@ -374,17 +374,17 @@ class TestDashboardAggregate(unittest.TestCase):
         )
 
     def test_settings_come_from_the_same_config_the_plugin_reads(self) -> None:
-        """Configured tiers must be visible, or every real tier looks 'unexpected'.
+        """Configured aliases must be visible, or every real alias looks 'unexpected'.
 
-        With config resolution broken, `tiers` was empty and the `tier_in_ladder` check flagged the
-        agent's real `deep` tier as an unknown defect. This asserts the settings loader really
-        parses a tiers array — the fixture's config declares one tier, so a non-empty result with
-        that tier proves the path works.
+        With config resolution broken, `aliases` was empty and the `alias_in_ladder` check flagged the
+        agent's real `deep` alias as an unknown defect. This asserts the settings loader really
+        parses an aliases array — the fixture's config declares one alias, so a non-empty result with
+        that alias proves the path works.
         """
         cfg = self.tmp / "config.yaml"
         cfg.write_text(
             "delegation:\n  backend: orchestrate\n  backends:\n    orchestrate:\n"
-            "      tiers:\n"
+            "      aliases:\n"
             "        - name: deepseek\n          model: deepseek/deepseek-v4.1-flash\n"
             "          supports_vision: true\n",
             encoding="utf-8",
@@ -392,11 +392,16 @@ class TestDashboardAggregate(unittest.TestCase):
         agg = self._agg()
         settings = agg.read_settings()
         self.assertTrue(settings.get("config_found"), f"config not resolved from {agg._config_path()}")
-        names = {t["name"] for t in settings["tiers"]}
-        # Configured tiers plus the always-appended judge (sol), which is display-only.
-        self.assertEqual(names, {"deepseek", "sol"}, f"tier parsing produced {names}")
-        self.assertTrue(next(t for t in settings["tiers"] if t["name"] == "sol").get("single_shot"))
-        self.assertTrue(settings["tiers"][0]["supports_vision"])
+        names = {t["name"] for t in settings["aliases"]}
+        # Configured aliases plus the always-appended judge (sol), which is display-only.
+        self.assertEqual(names, {"deepseek", "sol"}, f"alias parsing produced {names}")
+        self.assertTrue(next(t for t in settings["aliases"] if t["name"] == "sol").get("single_shot"))
+        # `supports_vision` is deliberately NOT a headline column any more (R23) — the capability
+        # claim now travels as `trust_supports_vision`, which the Config toggle and the health
+        # checks read. Asserting the removed key would re-introduce the column the cleanup removed.
+        _ds = next(t for t in settings["aliases"] if t["name"] == "deepseek")
+        self.assertNotIn("supports_vision", _ds, "vision must not be a headline row column (R23)")
+        self.assertTrue(_ds["trust_supports_vision"], "the configured vision claim must survive")
 
     def test_desktop_event_rows_use_absolute_timestamps(self) -> None:
         """Event rows must show a wall-clock stamp, not "Ns ago".
@@ -417,29 +422,29 @@ class TestDashboardAggregate(unittest.TestCase):
         self.assertFalse(ago_cells, f"event rows still use relative time: {ago_cells[:3]}")
         self.assertIn("function ago(", text)
 
-    def test_basalt_tiers_are_found_by_provider_not_name(self) -> None:
-        """Renaming a Basalt tier must not disable offline reroute or vision.
+    def test_basalt_aliases_are_found_by_provider_not_name(self) -> None:
+        """Renaming a Basalt alias must not disable offline reroute or vision.
 
-        Both used to compare against the literal "local". A config that renamed the tier kept working
+        Both used to compare against the literal "local". A config that renamed the alias kept working
         for plain routing but silently lost its offline reroute and reported text-only, so image tasks
-        were escalated to the paid tier while a free local vision model was available.
+        were escalated to the paid alias while a free local vision model was available.
         """
         from orchestrate.settings import BASALT_PROVIDER, load_settings
 
-        cfg = {"delegation": {"backends": {"orchestrate": {"tiers": [
-            {"name": "renamed_local", "provider": BASALT_PROVIDER, "model": "qwen4-35b-a3b-256k",
+        cfg = {"delegation": {"backends": {"orchestrate": {"aliases": [
+            {"name": "renamed_local", "provider": BASALT_PROVIDER, "model": "qwen4-35b-a3b-512k",
              "context_length": 131072, "supports_vision": True},
             {"name": "flint", "provider": "commandcode", "model": "recursive/flint-v1.1:free",
              "context_length": 262144, "supports_vision": False},
         ]}}}}
         s = load_settings(cfg)
-        self.assertTrue(s.is_basalt_tier("renamed_local"))
-        self.assertFalse(s.is_basalt_tier("flint"))
-        self.assertEqual(s.basalt_tier_names(), ["renamed_local"])
-        # The probe URL is derived from the Basalt tier, whatever it is called.
+        self.assertTrue(s.is_basalt_alias("renamed_local"))
+        self.assertFalse(s.is_basalt_alias("flint"))
+        self.assertEqual(s.basalt_alias_names(), ["renamed_local"])
+        # The probe URL is derived from the Basalt alias, whatever it is called.
         self.assertIn("8081", s.basalt_health_url)
 
-    def test_escalation_skips_the_sibling_local_tier(self) -> None:
+    def test_escalation_skips_the_sibling_local_alias(self) -> None:
         """qwen4x4 and swiftx1 are the same box: a failure climbs provider, not window.
 
         Escalating a failed local task onto the other local model would spend the retry on the same
@@ -454,34 +459,34 @@ class TestDashboardAggregate(unittest.TestCase):
         # qwen4 -> flint. The sibling rule still holds even though swift is no longer ON the ladder:
         # the pair must never bounce a retry onto the other profile, because the rig only holds one
         # at a time and the other request 500s.
-        self.assertEqual(tracker.next_tier("qwen4"), "beam")
-        self.assertEqual(tracker.next_tier("swift"), "beam",
+        self.assertEqual(tracker.next_alias("qwen4"), "beam")
+        self.assertEqual(tracker.next_alias("swift"), "beam",
                          "a swift failure must climb to a DIFFERENT provider, never to qwen4")
-        self.assertEqual(tracker.next_tier("flint"), "beam",
+        self.assertEqual(tracker.next_alias("flint"), "beam",
                          "flint is an ALTERNATIVE to qwen4, never a rung: it climbs provider-side")
         # Legacy names still resolve, so a config written before the rename keeps working.
-        self.assertEqual(tracker.next_tier("qwen4x4"), "beam")
-        self.assertEqual(tracker.next_tier("swiftx1"), "beam")
+        self.assertEqual(tracker.next_alias("qwen4x4"), "beam")
+        self.assertEqual(tracker.next_alias("swiftx1"), "beam")
 
-    def test_retired_tier_names_are_not_reported_as_defects(self) -> None:
+    def test_retired_alias_names_are_not_reported_as_defects(self) -> None:
         """Historical ledger rows using `local`/`deep` are a vocabulary change, not a failure.
 
-        After the qwen4x4/swiftx1 split those rows made the tier invariant fail on every load, which
+        After the qwen4x4/swiftx1 split those rows made the alias invariant fail on every load, which
         reported the plugin as broken when it was working.
         """
         ledger = [
-            {"event": "route", "ts": 1.0, "tier": "local", "label": "local:scout"},
-            {"event": "route", "ts": 2.0, "tier": "deep", "label": "deep"},
-            {"event": "route", "ts": 3.0, "tier": "qwen4", "label": "qwen4x4:coder"},
+            {"event": "route", "ts": 1.0, "alias": "local", "label": "local:scout"},
+            {"event": "route", "ts": 2.0, "alias": "deep", "label": "deep"},
+            {"event": "route", "ts": 3.0, "alias": "qwen4", "label": "qwen4x4:coder"},
         ]
-        health = self._agg()._health({"tiers": [{"name": "qwen4"},
+        health = self._agg()._health({"aliases": [{"name": "qwen4"},
                                                {"name": "swift"},
                                                {"name": "flint"},
                                                {"name": "beam"},
                                                {"name": "deepseek"}]},
                                     {}, ledger, {})
-        tier_check = next(c for c in health["checks"] if c["id"] == "tier_in_ladder")
-        self.assertTrue(tier_check["ok"], tier_check["detail"])
+        alias_check = next(c for c in health["checks"] if c["id"] == "alias_in_ladder")
+        self.assertTrue(alias_check["ok"], alias_check["detail"])
 
     def test_probe_reports_engine_channels_not_the_subagent_cap(self) -> None:
         """/orchestrate probe must not print the subagent cap as the engine's lane count.
@@ -498,9 +503,9 @@ class TestDashboardAggregate(unittest.TestCase):
             "max_parallel_subagents": 12,
             "qwen4_channels": 4,
             "local_context_window": 131072,
-            "tiers": [
+            "aliases": [
                 {"name": "qwen4", "provider": "custom:basalt",
-                 "model": "qwen4-35b-a3b-256k", "context_length": 131072,
+                 "model": "qwen4-35b-a3b-512k", "context_length": 131072,
                  "supports_vision": True},
                 {"name": "flint", "provider": "commandcode",
                  "model": "recursive/flint-v1.1:free", "context_length": 262144,
@@ -537,7 +542,7 @@ class TestDashboardAggregate(unittest.TestCase):
         from orchestrate.commands import OrchestrateCommand
         from orchestrate.store import OrchestrateStore
 
-        cfg = {"delegation": {"backends": {"orchestrate": {"tiers": [
+        cfg = {"delegation": {"backends": {"orchestrate": {"aliases": [
             {"name": "qwen4", "provider": "custom:basalt", "model": "m", "context_length": 131072},
             {"name": "flint", "provider": "commandcode", "model": "recursive/flint-v1.1:free",
              "context_length": 262144},
@@ -567,18 +572,18 @@ class TestDashboardAggregate(unittest.TestCase):
         self.assertNotIn("timed out", out)
         self.assertIn("Effective offline routes:", out)
 
-    def test_status_dispatch_summary_names_configured_tiers(self) -> None:
-        """The status line must name the CONFIGURED tiers, not a fixed list.
+    def test_status_dispatch_summary_names_configured_aliases(self) -> None:
+        """The status line must name the CONFIGURED aliases, not a fixed list.
 
-        It was hardcoded as `local/flint/beam/deepseek`, so after the local tiers were renamed every
+        It was hardcoded as `local/flint/beam/deepseek`, so after the local aliases were renamed every
         local dispatch disappeared from the line and `local` reported 0 forever — the numbers looked
         like delegation had stopped when it had not.
         """
         from orchestrate.commands import OrchestrateCommand
         from orchestrate.store import OrchestrateStore
 
-        settings = load_settings({"delegation": {"backends": {"orchestrate": {"tiers": [
-            {"name": "qwen4", "provider": "custom:basalt", "model": "qwen4-35b-a3b-256k",
+        settings = load_settings({"delegation": {"backends": {"orchestrate": {"aliases": [
+            {"name": "qwen4", "provider": "custom:basalt", "model": "qwen4-35b-a3b-512k",
              "context_length": 524288},
             {"name": "swift", "provider": "custom:basalt", "model": "swift15-nvfp4-lamina-256k",
              "context_length": 262144},
@@ -589,16 +594,16 @@ class TestDashboardAggregate(unittest.TestCase):
             store=OrchestrateStore(data_dir=self.tmp / "summary"),
             get_settings=lambda: settings,
         )
-        # Retired names fold into what they ACTUALLY were, not into whichever tier looks closest.
+        # Retired names fold into what they ACTUALLY were, not into whichever alias looks closest.
         # `local` was an older name for the local slot, so it folds to `qwen4`. But `deep` was the
         # old name for DEEPSEEK — folding it into qwen4 reclassified paid dispatches as free local
         # work, which inflated the free share and hid DeepSeek spend (#review).
-        out = cmd._tier_dispatch_summary(settings, {"local": 6, "deep": 1, "deepseek": 7, "flint": 2})
+        out = cmd._alias_dispatch_summary(settings, {"local": 6, "deep": 1, "deepseek": 7, "flint": 2})
         self.assertIn("qwen4=6", out)
         self.assertNotIn("local=", out)
         self.assertNotIn("deep=", out)
         self.assertIn("deepseek=8", out, "the old `deep` name must fold into deepseek, not qwen4")
-        self.assertEqual(cmd._tier_dispatch_summary(settings, {}), "none")
+        self.assertEqual(cmd._alias_dispatch_summary(settings, {}), "none")
 
     def test_page_header_and_tabs_are_sticky(self) -> None:
         """The title and tab bar must stay put while a long view scrolls.
@@ -642,7 +647,10 @@ class TestDashboardAggregate(unittest.TestCase):
         after the bar has to be outside it, or the bar's border trims it away.
         """
         text = (PLUGIN_ROOT / "desktop" / "plugin.js").read_text(encoding="utf-8", errors="replace")
-        sticky = text.split("sticky: {", 1)[1].split("}\n", 1)[0]
+        # Split on "}" WITHOUT assuming the newline: this file is CRLF on Windows, so a split on
+        # "}\n" finds nothing and raises IndexError before any assertion runs — a test that cannot
+        # run at all, reported as an error rather than a failure.
+        sticky = text.split("sticky: {", 1)[1].split("}", 1)[0]
         self.assertNotIn("paddingBottom", sticky.replace(" ", ""))
         self.assertNotIn("padding: '20px 24px 16px'", sticky)
         # A dedicated body wrapper supplies the gap, and every view is rendered inside it.
@@ -650,9 +658,20 @@ class TestDashboardAggregate(unittest.TestCase):
         body = text.split("body: {", 1)[1].split("}", 1)[0]
         self.assertIn("paddingTop", body)
         self.assertIn("gap", body)
-        body_block = text.split("style: S.body,", 1)[1]
+        # The body wrapper is now `PanelSurface`, which spreads S.body AND the first-load paint
+        # state (`...S.body, ...loadingPhaseStyle(hasData)`). Assert on the wrapper's presence and
+        # on every view being rendered inside it, rather than on one exact spread expression —
+        # pinning the literal broke the moment the loading phase was added, without the layout
+        # guarantee changing at all.
+        self.assertIn("S.body", text)
+        surface_at = text.find("function PanelSurface(")
+        self.assertGreaterEqual(surface_at, 0, "the spaced body wrapper (PanelSurface) is gone")
+        body_block = text[surface_at:]
+        # GatesView is gone ON PURPOSE: the Gates tab was merged into Timeline (R6/R7), so the list
+        # of views that must sit in the spaced body wrapper is the views that still exist. Asserting
+        # a removed view is how a consolidation gets reverted by a test that was never updated.
         for view in ("OverviewView", "RoutesView", "TimelineView", "BudgetView",
-                     "GatesView", "HealthView", "ConfigView"):
+                     "HealthView", "ConfigView"):
             self.assertIn(view, body_block, f"{view} must render inside the spaced body wrapper")
         # Tabs keep only their own inline spacing, not a margin that leaks past the border.
         self.assertIn("margin: '14px 0 10px'", text)
@@ -717,7 +736,7 @@ class TestDashboardAggregate(unittest.TestCase):
         self.assertEqual(agg._fmt_iso(expected), "2026-12-05T10:30:00Z")
 
     def test_sol_is_visible_but_never_counted_as_a_dispatch(self) -> None:
-        """Sol must appear in routes/tiers/roles, and must NOT inflate dispatch totals.
+        """Sol must appear in routes/aliases/roles, and must NOT inflate dispatch totals.
 
         It is the single-shot judge: it produces gate events, not `route` events, so it was absent
         everywhere despite judging every gate call. Showing it is right; counting its gate calls as
@@ -725,26 +744,26 @@ class TestDashboardAggregate(unittest.TestCase):
         being excluded from the dispatch total.
         """
         agg = self._agg()
-        # Sol is appended alongside a real ladder; with no config there are no tiers to join.
+        # Sol is appended alongside a real ladder; with no config there are no aliases to join.
         cfg = self.tmp / "config.yaml"
         cfg.write_text(
             "model:\n  default: x\n"
             "delegation:\n  backends:\n    orchestrate:\n"
-            "        tiers:\n"
+            "        aliases:\n"
             "          - name: flint\n            model: recursive/flint-v1.1:free\n"
-            "        default_tier: flint\n",
+            "        default_alias: flint\n",
             encoding="utf-8",
         )
         data = agg.overview(basalt_online=False)
-        routes = {r["tier"]: r for r in data["routes"]}
+        routes = {r["alias"]: r for r in data["routes"]}
         self.assertIn("sol", routes, "sol must appear in the Routes table")
         if routes["sol"]["dispatches"]:
             self.assertEqual(routes["sol"]["counted_from"], "gate_calls")
             self.assertTrue(routes["sol"]["single_shot"])
 
-        tiers = {t["name"]: t for t in data["config"]["tiers"]}
-        self.assertIn("sol", tiers, "sol must appear in the tier ladder")
-        self.assertTrue(tiers["sol"]["single_shot"])
+        aliases = {t["name"]: t for t in data["config"]["aliases"]}
+        self.assertIn("sol", aliases, "sol must appear in the alias ladder")
+        self.assertTrue(aliases["sol"]["single_shot"])
 
         o = data["overview"]
         # The split must be internally consistent and must ignore judge calls.
@@ -833,9 +852,9 @@ class TestDashboardAggregate(unittest.TestCase):
         """
         from orchestrate.settings import (
             DEFAULT_BILLING,
-            METERED_TIERS,
+            METERED_ALIASES,
             NON_MONETARY_CAP_UNITS,
-            PLAN_TIERS,
+            PLAN_ALIASES,
             UNMETERED_CLASSES,
             normalize_billing,
         )
@@ -847,14 +866,14 @@ class TestDashboardAggregate(unittest.TestCase):
         for capped in ("flint", "beam"):
             self.assertEqual(DEFAULT_BILLING.get(capped), "request_cap", capped)
         self.assertEqual(DEFAULT_BILLING.get("solar"), "usage_cap")
-        self.assertIn("deepseek", METERED_TIERS)
-        self.assertIn("sol", PLAN_TIERS)
-        self.assertFalse(METERED_TIERS & PLAN_TIERS, "a tier cannot be both")
+        self.assertIn("deepseek", METERED_ALIASES)
+        self.assertIn("sol", PLAN_ALIASES)
+        self.assertFalse(METERED_ALIASES & PLAN_ALIASES, "an alias cannot be both")
 
         # Only local counts as truly unmetered. Everything else consumes something.
         self.assertEqual(UNMETERED_CLASSES, frozenset({"unmetered"}))
-        for tier in ("flint", "beam", "solar", "deepseek", "sol"):
-            self.assertNotIn(DEFAULT_BILLING[tier], UNMETERED_CLASSES, tier)
+        for alias in ("flint", "beam", "solar", "deepseek", "sol"):
+            self.assertNotIn(DEFAULT_BILLING[alias], UNMETERED_CLASSES, alias)
 
         # A request cap and a usage cap are measured in different units, and must say so.
         self.assertEqual(NON_MONETARY_CAP_UNITS["request_cap"], "requests")
@@ -895,19 +914,19 @@ class TestDashboardAggregate(unittest.TestCase):
         # Plan work comes from gate events, not route events. The fixture has one gate call, so a
         # hard 0 here is the bug this asserts against: Sol spends allowance and must be visible.
         self.assertEqual(o["plan_dispatches"], o.get("judge_calls_total", 0),
-                         "plan work is the judge's gate calls, not dispatched tiers")
+                         "plan work is the judge's gate calls, not dispatched aliases")
         self.assertGreaterEqual(o["metered_dispatches"], 0)
 
     def test_billing_health_check_catches_an_unknown_class(self) -> None:
         """An unknown billing class must fail the invariant, not be silently treated as free."""
         agg = self._agg()
-        settings = {"tiers": [{"name": "x", "billing": "barter"}]}
+        settings = {"aliases": [{"name": "x", "billing": "barter"}]}
         health = agg._health(settings, {}, [], {})
         check = next(c for c in health["checks"] if c["id"] == "billing_classes_valid")
         self.assertFalse(check["ok"])
         self.assertIn("barter", check["detail"])
 
-        ok = agg._health({"tiers": [{"name": "x", "billing": "metered"}]}, {}, [], {})
+        ok = agg._health({"aliases": [{"name": "x", "billing": "metered"}]}, {}, [], {})
         self.assertTrue(next(c for c in ok["checks"] if c["id"] == "billing_classes_valid")["ok"])
 
     # ------------------------------------------------------------------ Command Code billing
@@ -1009,17 +1028,17 @@ class TestDashboardAggregate(unittest.TestCase):
                                 "a computed figure must carry its caveat, not silently pose as a bill")
 
     def test_model_served_check_catches_the_stale_model_id(self) -> None:
-        """A tier pointing at a model the server does not offer must fail the invariant.
+        """An alias pointing at a model the server does not offer must fail the invariant.
 
         This is the exact defect that killed three subagents in 1.4s: config declared
         qwen4-35b-a3b-np8-512k while the server advertised np4-512k, so every local dispatch 404'd
-        before the child ran. Reachability alone would have reported the tier as healthy.
+        before the child ran. Reachability alone would have reported the alias as healthy.
         """
         agg = self._agg()
-        served = ["qwen4-35b-a3b-256k", "swift15-nvfp4-lamina-256k"]
+        served = ["qwen4-35b-a3b-512k", "swift15-nvfp4-lamina-256k"]
         settings = {
-            "tiers": [
-                {"name": "qwen4", "model": "qwen4-35b-a3b-256k", "provider": "custom:basalt"},
+            "aliases": [
+                {"name": "qwen4", "model": "qwen4-35b-a3b-512k", "provider": "custom:basalt"},
                 {"name": "swift", "model": "swift15-nvfp4-lamina-256k", "provider": "custom:basalt"},
             ],
             "served_models": served,
@@ -1028,7 +1047,7 @@ class TestDashboardAggregate(unittest.TestCase):
                      if c["id"] == "local_models_served")
         self.assertTrue(check["ok"], check["detail"])
 
-        settings["tiers"][0]["model"] = "qwen4-35b-a3b-np8-512k"
+        settings["aliases"][0]["model"] = "qwen4-35b-a3b-np8-512k"
         check = next(c for c in agg._health(settings, {}, [], {})["checks"]
                      if c["id"] == "local_models_served")
         self.assertFalse(check["ok"], "a stale model id must fail")
@@ -1050,15 +1069,15 @@ class TestDashboardAggregate(unittest.TestCase):
         agg = self._agg()
         settings = {
             "max_parallel_subagents": 12,
-            "tiers": [
+            "aliases": [
                 {"name": "qwen4", "channels": 4, "provider": "custom:basalt",
-                 "model": "qwen4-35b-a3b-256k"},
+                 "model": "qwen4-35b-a3b-512k"},
                 {"name": "swift", "channels": 1, "provider": "custom:basalt",
                  "model": "swift15-nvfp4-lamina-256k"},
                 {"name": "flint", "provider": "commandcode", "model": "flint"},
             ],
-            "free_tier_cap_overflow": "deepseek",
-            "default_tier": "qwen4",
+            "free_alias_cap_overflow": "deepseek",
+            "default_alias": "qwen4",
         }
         cap = agg._capacity_view(settings)
         self.assertEqual(cap["max_parallel_subagents"], 12)
@@ -1069,7 +1088,7 @@ class TestDashboardAggregate(unittest.TestCase):
         self.assertEqual(cap["local_ceiling"], 4)
         self.assertEqual(cap["local_slots"], 4, "exclusive: max profile, not the sum")
         self.assertEqual(cap["queues_beyond_slots"], 8)
-        names = {t["tier"] for t in cap["local_tiers"]}
+        names = {t["alias"] for t in cap["local_aliases"]}
         self.assertEqual(names, {"qwen4", "swift"})
         self.assertIn("deepseek", cap["overflow_targets"])
 
@@ -1088,7 +1107,7 @@ class TestDashboardAggregate(unittest.TestCase):
         rows = [
             {"type": "api_call", "ts": ts, "model": "deepseek/deepseek-v4.1-flash",
              "in_new": 1_000_000, "cache_read": 0, "out": 0},
-            {"type": "api_call", "ts": ts, "model": "qwen4-35b-a3b-256k",
+            {"type": "api_call", "ts": ts, "model": "qwen4-35b-a3b-512k",
              "in_new": 5000, "cache_read": 0, "out": 100},
             {"type": "api_call", "ts": ts, "model": "gpt-6.2-sol",
              "in_new": 5000, "cache_read": 0, "out": 100},
@@ -1103,7 +1122,7 @@ class TestDashboardAggregate(unittest.TestCase):
         # list must exceed member by exactly the inverse of the discount
         self.assertAlmostEqual(out["usd_month_list"] / out["usd_month"], 1 / 0.40, places=2)
 
-    # ------------------------------------------------- role / tier / model editing
+    # ------------------------------------------------- role / alias / model editing
 
     def _writable_config(self) -> Path:
         """A real config.yaml in the fixture home, so apply_setting can read and rewrite it."""
@@ -1111,11 +1130,11 @@ class TestDashboardAggregate(unittest.TestCase):
         cfg.write_text(
             "model:\n  default: x\n"
             "delegation:\n  backends:\n    orchestrate:\n"
-            "      default_tier: qwen4\n"
-            "      role_default_tiers:\n        coder: qwen4\n        thinker: beam\n"
-            "      offline_role_tiers:\n        coder: flint\n"
-            "      tiers:\n"
-            "        - name: qwen4\n          model: qwen4-35b-a3b-256k\n"
+            "      default_alias: qwen4\n"
+            "      role_default_aliases:\n        coder: qwen4\n        thinker: beam\n"
+            "      offline_role_aliases:\n        coder: flint\n"
+            "      aliases:\n"
+            "        - name: qwen4\n          model: qwen4-35b-a3b-512k\n"
             "          provider: custom:basalt\n"
             "        - name: deepseek\n          model: deepseek/deepseek-v4.1-flash\n"
             "          provider: commandcode\n"
@@ -1130,71 +1149,76 @@ class TestDashboardAggregate(unittest.TestCase):
     def test_swapping_a_model_is_validated_against_the_served_catalogue(self) -> None:
         """A local model swap must be checked against /v1/models, not trusted.
 
-        A tier pointing at a model id the rig does not serve fails EVERY dispatch to it instantly
+        An alias pointing at a model id the rig does not serve fails EVERY dispatch to it instantly
         with HTTP 404 — that is what killed three subagents in 1.4s, and it is indistinguishable
-        from "the tier is fine" if nothing verifies the id.
+        from "the alias is fine" if nothing verifies the id.
         """
         import yaml
         agg = self._agg()
         cfg = self._writable_config()
-        served = ["qwen4-35b-a3b-256k", "qwen4-35b-a3b", "swift15-nvfp4-lamina-256k"]
+        served = ["qwen4-35b-a3b-512k", "qwen4-35b-a3b", "swift15-nvfp4-lamina-256k"]
 
-        ok = agg.apply_setting("tier_model", {"qwen4": "qwen4-35b-a3b"},
+        ok = agg.apply_setting("alias_model", {"qwen4": "qwen4-35b-a3b"},
                                {"served_models": served})
         self.assertTrue(ok["ok"], ok)
         models = {t["name"]: t["model"]
                   for t in yaml.safe_load(cfg.read_text(encoding="utf-8"))
-                  ["delegation"]["backends"]["orchestrate"]["tiers"]}
+                  ["delegation"]["backends"]["orchestrate"]["aliases"]}
         self.assertEqual(models["qwen4"], "qwen4-35b-a3b")
 
-        bad = agg.apply_setting("tier_model", {"qwen4": "ghost-model"},
+        bad = agg.apply_setting("alias_model", {"qwen4": "ghost-model"},
                                 {"served_models": served})
         self.assertFalse(bad["ok"])
         self.assertIn("not served", bad["error"])
 
-        # Unverifiable must refuse rather than silently accept: accepting an id we cannot check is
-        # exactly how the stale np8 id survived in config while the rig served np4.
-        blind = agg.apply_setting("tier_model", {"qwen4": "whatever"}, {"served_models": []})
-        self.assertFalse(blind["ok"])
-        self.assertIn("Cannot verify", blind["error"])
+        # Unverifiable ids: ACCEPTED with an explicit warning, not refused.
+        #
+        # The stale-id guard is the branch above — when the catalogue is reachable, anything it does
+        # not serve is refused (that is what catches `np8`). With no catalogue at all there is
+        # nothing to check, so a refusal only dead-ends the operator mid-restart. What must never
+        # happen is a SILENT accept, so the warning and `served_from` are the assertion.
+        blind = agg.apply_setting("alias_model", {"qwen4": "whatever"}, {"served_models": []})
+        self.assertTrue(blind["ok"], blind)
+        self.assertIn("could not verify model id", str(blind.get("warning") or ""))
+        self.assertEqual(blind.get("served_from"), "none")
 
-    def test_a_cloud_tier_may_take_an_unverified_model_id(self) -> None:
+    def test_a_cloud_alias_may_take_an_unverified_model_id(self) -> None:
         """Cloud catalogues are far larger than anything probed here, so they are not blocked."""
         import yaml
         agg = self._agg()
         cfg = self._writable_config()
-        out = agg.apply_setting("tier_model", {"deepseek": "deepseek/deepseek-v4-pro"},
-                                {"served_models": ["qwen4-35b-a3b-256k"]})
+        out = agg.apply_setting("alias_model", {"deepseek": "deepseek/deepseek-v4-pro"},
+                                {"served_models": ["qwen4-35b-a3b-512k"]})
         self.assertTrue(out["ok"], out)
         models = {t["name"]: t["model"]
                   for t in yaml.safe_load(cfg.read_text(encoding="utf-8"))
-                  ["delegation"]["backends"]["orchestrate"]["tiers"]}
+                  ["delegation"]["backends"]["orchestrate"]["aliases"]}
         self.assertEqual(models["deepseek"], "deepseek/deepseek-v4-pro")
 
     def test_role_assignment_sets_both_online_and_offline_maps(self) -> None:
         """A role must not route sensibly with Basalt up and nonsense with it down.
 
-        Editing only `role_default_tiers` left the offline map pointing somewhere unrelated, which
+        Editing only `role_default_aliases` left the offline map pointing somewhere unrelated, which
         is invisible until the rig goes away — the worst time to discover it.
         """
         import yaml
         agg = self._agg()
         cfg = self._writable_config()
-        out = agg.apply_setting("tier_assignment", {"coder": "beam"})
+        out = agg.apply_setting("alias_assignment", {"coder": "beam"})
         self.assertTrue(out["ok"], out)
         block = yaml.safe_load(cfg.read_text(encoding="utf-8"))["delegation"]["backends"]["orchestrate"]
-        self.assertEqual(block["role_default_tiers"]["coder"], "beam")
-        self.assertEqual(block["offline_role_tiers"]["coder"], "beam",
+        self.assertEqual(block["role_default_aliases"]["coder"], "beam")
+        self.assertEqual(block["offline_role_aliases"]["coder"], "beam",
                          "the offline map must move with the online one")
 
         # Clearing means "no explicit intent" and must drop the key from BOTH maps.
-        agg.apply_setting("tier_assignment", {"coder": ""})
+        agg.apply_setting("alias_assignment", {"coder": ""})
         block = yaml.safe_load(cfg.read_text(encoding="utf-8"))["delegation"]["backends"]["orchestrate"]
-        self.assertNotIn("coder", block["role_default_tiers"])
-        self.assertNotIn("coder", block["offline_role_tiers"])
+        self.assertNotIn("coder", block["role_default_aliases"])
+        self.assertNotIn("coder", block["offline_role_aliases"])
 
-        self.assertFalse(agg.apply_setting("tier_assignment", {"sysadmin": "beam"})["ok"])
-        self.assertFalse(agg.apply_setting("tier_assignment", {"coder": "ghost"})["ok"])
+        self.assertFalse(agg.apply_setting("alias_assignment", {"sysadmin": "beam"})["ok"])
+        self.assertFalse(agg.apply_setting("alias_assignment", {"coder": "ghost"})["ok"])
 
     def test_role_and_model_edits_preserve_every_top_level_key(self) -> None:
         """A write may not drop unrelated config. A whole-file dump once lost 22 top-level keys."""
@@ -1202,8 +1226,8 @@ class TestDashboardAggregate(unittest.TestCase):
         agg = self._agg()
         cfg = self._writable_config()
         before = yaml.safe_load(cfg.read_text(encoding="utf-8"))
-        agg.apply_setting("tier_assignment", {"thinker": "deepseek"})
-        agg.apply_setting("tier_model", {"flint": "recursive/other:free"})
+        agg.apply_setting("alias_assignment", {"thinker": "deepseek"})
+        agg.apply_setting("alias_model", {"flint": "recursive/other:free"})
         after = yaml.safe_load(cfg.read_text(encoding="utf-8"))
         self.assertEqual(set(before), set(after))
         self.assertEqual(len(before), len(after))
@@ -1230,13 +1254,13 @@ class TestDashboardAggregate(unittest.TestCase):
         self.assertIn("colorScheme: 'dark'", text,
                       "without color-scheme the OS paints a light popup under light text")
 
-    def test_renaming_a_tier_cascades_to_every_reference(self) -> None:
-        """A rename must move every key that names the tier, or it silently misroutes.
+    def test_renaming_a_alias_cascades_to_every_reference(self) -> None:
+        """A rename must move every key that names the alias, or it silently misroutes.
 
         `flint` is referenced by the cap table, the overflow target, both role maps and the
-        escalation ladder. Renaming only the tier left all of them pointing at a name that no
+        escalation ladder. Renaming only the alias left all of them pointing at a name that no
         longer exists — the health check then reports a dangling escalation target, and a role
-        routes to a tier that cannot be resolved.
+        routes to an alias that cannot be resolved.
         """
         import yaml
         agg = self._agg()
@@ -1244,15 +1268,15 @@ class TestDashboardAggregate(unittest.TestCase):
         cfg.write_text(
             "model:\n  default: x\n"
             "delegation:\n  backends:\n    orchestrate:\n"
-            "      default_tier: qwen4\n"
-            "      free_tier_cap_overflow: deepseek\n"
-            "      free_tier_monthly_cap:\n        flint: 1000\n"
+            "      default_alias: qwen4\n"
+            "      free_alias_cap_overflow: deepseek\n"
+            "      free_alias_monthly_cap:\n        flint: 1000\n"
             "      telemetry:\n        escalation_ladder:\n"
             "        - qwen4\n        - flint\n        - deepseek\n"
-            "      role_default_tiers:\n        coder: qwen4\n"
-            "      offline_role_tiers:\n        coder: flint\n        scout: flint\n"
-            "      tiers:\n"
-            "      - name: qwen4\n        model: qwen4-35b-a3b-256k\n"
+            "      role_default_aliases:\n        coder: qwen4\n"
+            "      offline_role_aliases:\n        coder: flint\n        scout: flint\n"
+            "      aliases:\n"
+            "      - name: qwen4\n        model: qwen4-35b-a3b-512k\n"
             "        provider: custom:basalt\n"
             "      - name: flint\n        model: recursive/flint-v1.1:free\n"
             "        provider: commandcode\n"
@@ -1261,25 +1285,25 @@ class TestDashboardAggregate(unittest.TestCase):
             encoding="utf-8",
         )
         before = yaml.safe_load(cfg.read_text(encoding="utf-8"))
-        out = agg.apply_setting("tier_rename", {"flint": "fast-local"})
+        out = agg.apply_setting("alias_rename", {"flint": "fast-local"})
         self.assertTrue(out["ok"], out)
 
         after = yaml.safe_load(cfg.read_text(encoding="utf-8"))
         block = after["delegation"]["backends"]["orchestrate"]
-        self.assertEqual([t["name"] for t in block["tiers"]],
+        self.assertEqual([t["name"] for t in block["aliases"]],
                          ["qwen4", "fast-local", "deepseek"])
-        self.assertIn("fast-local", block["free_tier_monthly_cap"])
-        self.assertNotIn("flint", block["free_tier_monthly_cap"])
-        self.assertEqual(block["offline_role_tiers"]["coder"], "fast-local")
-        self.assertEqual(block["offline_role_tiers"]["scout"], "fast-local")
+        self.assertIn("fast-local", block["free_alias_monthly_cap"])
+        self.assertNotIn("flint", block["free_alias_monthly_cap"])
+        self.assertEqual(block["offline_role_aliases"]["coder"], "fast-local")
+        self.assertEqual(block["offline_role_aliases"]["scout"], "fast-local")
         self.assertEqual(block["telemetry"]["escalation_ladder"],
                          ["qwen4", "fast-local", "deepseek"])
         # And nothing else in the file may change shape.
         self.assertEqual(set(before), set(after))
 
-        self.assertFalse(agg.apply_setting("tier_rename", {"beam": "deepseek"})["ok"],
+        self.assertFalse(agg.apply_setting("alias_rename", {"beam": "deepseek"})["ok"],
                          "renaming onto an existing name must be refused")
-        self.assertFalse(agg.apply_setting("tier_rename", {"ghost": "x"})["ok"])
+        self.assertFalse(agg.apply_setting("alias_rename", {"ghost": "x"})["ok"])
 
     def test_pricing_loads_without_sys_path(self) -> None:
         """The dashboard loads _aggregate by FILE PATH, so `import pricing` fails in the app.
@@ -1312,25 +1336,25 @@ class TestDashboardAggregate(unittest.TestCase):
     def test_no_dispatch_share_can_exceed_one_hundred_percent(self) -> None:
         """A percentage over 100 is a denominator bug, and it was on screen as "sol · 133.3%".
 
-        `dispatches_by_tier` includes sol's gate calls, but the chart divided every row by
+        `dispatches_by_alias` includes sol's gate calls, but the chart divided every row by
         `dispatches_total`, which excludes them. Sol's bar ran wider than the chart on the one panel
-        whose entire claim is that its numbers can be trusted. Tiers divide by routed dispatches;
+        whose entire claim is that its numbers can be trusted. Aliases divide by routed dispatches;
         sol divides by all model work.
         """
         agg = self._agg()
         o = agg.overview(basalt_online=False)["overview"]
         model_work = o["model_work_total"]
         total = o["dispatches_total"]
-        by_tier = o["dispatches_by_tier"]
+        by_alias = o["dispatches_by_alias"]
         self.assertGreater(model_work, 0)
         # The invariant the UI now relies on: every row has a denominator it fits inside.
-        for tier, n in by_tier.items():
-            denom = model_work if tier == "sol" else total
+        for alias, n in by_alias.items():
+            denom = model_work if alias == "sol" else total
             if denom:
                 self.assertLessEqual(n / denom, 1.0 + 1e-9,
-                                     f"{tier} share exceeds 100% ({n}/{denom})")
+                                     f"{alias} share exceeds 100% ({n}/{denom})")
         # And sol must actually be in the chart, or the guard above is vacuous.
-        self.assertIn("sol", by_tier)
+        self.assertIn("sol", by_alias)
 
     def test_free_share_counts_plan_work_from_gate_calls(self) -> None:
         """plan=0 while gate calls exist is the defect, so assert it cannot regress.
@@ -1352,9 +1376,9 @@ class TestDashboardAggregate(unittest.TestCase):
     def test_every_editable_setting_has_a_control_in_the_ui(self) -> None:
         """An editable key with no control is a feature that does not exist.
 
-        `tier_rename` was implemented, tested and shipped on the backend while the Tier ladder still
+        `alias_rename` was implemented, tested and shipped on the backend while the Alias ladder still
         rendered the name as a read-only pill — so the capability was invisible. The same had
-        happened to `free_tier_cap_overflow`, which decides whether a capped free tier refuses work
+        happened to `free_alias_cap_overflow`, which decides whether a capped free alias refuses work
         or spills to a paid model. Both were reachable only by hand-editing YAML.
 
         This asserts the advertised editable surface and the UI agree, so a key cannot be added to
@@ -1389,24 +1413,24 @@ class TestDashboardAggregate(unittest.TestCase):
             if re.match(r"\s*,\s*[\w.\[\]]+\s*,", tail):
                 tabulated.add(key)
         invoked |= tabulated
-        missing = [k for k in mod.SETTINGS_WRITE_INTENT["editable"] if k not in invoked and k != 'free_tier_monthly_cap']
+        missing = [k for k in mod.SETTINGS_WRITE_INTENT["editable"] if k not in invoked and k != 'free_alias_monthly_cap']
         self.assertEqual(missing, [], f"editable but never saved by the UI: {missing}")
 
-    def test_tier_name_is_an_input_not_a_label(self) -> None:
-        """The rename control must actually be an editable field in the tier table.
+    def test_alias_name_is_an_input_not_a_label(self) -> None:
+        """The rename control must actually be an editable field in the alias table.
 
-        A read-only pill for the tier name is exactly what shipped while `tier_rename` existed on
-        the backend. Counting inputs is not enough — it must read the tier name and offer to save it.
+        A read-only pill for the alias name is exactly what shipped while `alias_rename` existed on
+        the backend. Counting inputs is not enough — it must read the alias name and offer to save it.
         """
         from pathlib import Path as _P
         ui = (PLUGIN_ROOT / "desktop" / "plugin.js").read_text(encoding="utf-8", errors="replace")
-        self.assertIn("name:${t.name}", ui, "no per-tier name draft key")
-        self.assertIn("'tier_rename'", ui, "the rename action is not wired to the UI")
+        self.assertIn("name:${t.name}", ui, "no per-alias name draft key")
+        self.assertIn("'alias_rename'", ui, "the rename action is not wired to the UI")
         # The old read-only rendering must be gone.
         self.assertNotIn(
             "children: jsx('span', { style: S.pill(C.muted), children: t.name })",
             ui,
-            "the tier name is still a read-only pill",
+            "the alias name is still a read-only pill",
         )
 
     # ------------------------------------------- qwen4 / swift exclusivity ("no more parallelism")
@@ -1443,36 +1467,36 @@ class TestDashboardAggregate(unittest.TestCase):
         Escalating onto the sibling would ask the busy rig for the other model, which is a
         guaranteed KV-pool 500 — the retry cannot succeed by construction.
         """
-        from orchestrate.settings import BASALT_SIBLING_TIERS, canonical_tier
+        from orchestrate.settings import BASALT_SIBLING_ALIASES, canonical_alias
 
-        self.assertEqual(BASALT_SIBLING_TIERS["qwen4"], frozenset({"swift"}))
-        self.assertEqual(BASALT_SIBLING_TIERS["swift"], frozenset({"qwen4"}))
-        self.assertEqual(canonical_tier("qwen4x4"), "qwen4")
-        self.assertEqual(canonical_tier("swiftx1"), "swift")
-        self.assertEqual(canonical_tier("flint"), "flint")
+        self.assertEqual(BASALT_SIBLING_ALIASES["qwen4"], frozenset({"swift"}))
+        self.assertEqual(BASALT_SIBLING_ALIASES["swift"], frozenset({"qwen4"}))
+        self.assertEqual(canonical_alias("qwen4x4"), "qwen4")
+        self.assertEqual(canonical_alias("swiftx1"), "swift")
+        self.assertEqual(canonical_alias("flint"), "flint")
 
     def test_retired_aliases_are_banned_by_whole_name_not_substring(self) -> None:
         """`-np4` also matches the legitimate `qwen4-35b-a3b-256k`.
 
-        A substring ban on "np>=1" disabled the tier actually in use while claiming to protect it.
+        A substring ban on "np>=1" disabled the alias actually in use while claiming to protect it.
         The ban must match whole alias names.
         """
         agg = self._agg()
 
-        def check(tiers):
-            health = agg._health({"tiers": tiers}, {}, {}, {})
+        def check(aliases):
+            health = agg._health({"aliases": aliases}, {}, {}, {})
             return next(c for c in health["checks"] if c["id"] == "no_banned_local_profiles")
 
         banned = check([{"name": "x", "model": "swift15-iq3_xxs-np8-65k",
                          "provider": "custom:basalt"}])
         self.assertFalse(banned["ok"])
         # The model we actually run contains "-np4" and must PASS.
-        legit = check([{"name": "qwen4", "model": "qwen4-35b-a3b-256k",
+        legit = check([{"name": "qwen4", "model": "qwen4-35b-a3b-512k",
                         "provider": "custom:basalt"}])
         self.assertTrue(legit["ok"], "the np4-512k profile is the one in use and must not be banned")
 
     def test_capacity_reports_the_ceiling_not_the_sum(self) -> None:
-        """Two Basalt tiers are alternatives; advertising their slot SUM invents capacity.
+        """Two Basalt aliases are alternatives; advertising their slot SUM invents capacity.
 
         4 + 1 = 5 was printed earlier and is physically impossible with one resident profile. The
         ceiling is 4.
@@ -1480,7 +1504,7 @@ class TestDashboardAggregate(unittest.TestCase):
         agg = self._agg()
         settings = {
             "max_parallel_subagents": 12,
-            "tiers": [
+            "aliases": [
                 {"name": "qwen4", "provider": "custom:basalt", "channels": 4},
                 {"name": "swift", "provider": "custom:basalt", "channels": 1},
             ],
@@ -1495,39 +1519,39 @@ class TestDashboardAggregate(unittest.TestCase):
         """A guarded reroute must not flag the role that was protected.
 
         `coder` showed amber because 3 of its 5 events were vision reroutes: an image task was sent
-        to a text-only tier and moved to a capable one. That is the guard working. The verdict now
-        reads the DELIBERATE tier, and the reroutes are reported separately.
+        to a text-only alias and moved to a capable one. That is the guard working. The verdict now
+        reads the DELIBERATE alias, and the reroutes are reported separately.
         """
         agg = self._agg()
         # The fixture has a flint row with basalt_offline_reroute and a vision-rerouted one is added
         # here, so both guard paths are covered.
         with (self.data / "ledger.jsonl").open("a", encoding="utf-8") as fh:
             fh.write(json.dumps({
-                "event": "route", "ts": "2026-12-05T12:00:00Z", "tier": "deepseek",
-                "requested_tier": "qwen4", "agent_role": "coder", "label": "deepseek:coder",
+                "event": "route", "ts": "2026-12-05T12:00:00Z", "alias": "deepseek",
+                "requested_alias": "qwen4", "agent_role": "coder", "label": "deepseek:coder",
                 "vision_required": True, "vision_rerouted": True,
                 "model": "deepseek/deepseek-v4.1-flash",
             }) + "\n")
         roles = {r["role"]: r for r in agg.overview(basalt_online=False)["roles"]}
         coder = roles["coder"]
         self.assertGreaterEqual(coder.get("vision_reroutes", 0), 1)
-        # A vision reroute must never BECOME the role's deliberate tier — that is the whole point.
-        self.assertNotEqual(coder.get("deliberate_tier"), "deepseek",
-                            "a vision reroute must not become the role's deliberate tier")
+        # A vision reroute must never BECOME the role's deliberate alias — that is the whole point.
+        self.assertNotEqual(coder.get("deliberate_alias"), "deepseek",
+                            "a vision reroute must not become the role's deliberate alias")
 
         # Now give coder one DELIBERATE qwen4 dispatch. With a genuine qwen4 was its intent, the
         # verdict must be OK even though the reroute is still the most recent event — because the
         # guard move is excluded from the verdict, not merely outvoted.
         with (self.data / "ledger.jsonl").open("a", encoding="utf-8") as fh:
             fh.write(json.dumps({
-                "event": "route", "ts": "2026-12-05T12:05:00Z", "tier": "qwen4",
-                "agent_role": "coder", "label": "qwen4:coder", "model": "qwen4-35b-a3b-256k",
+                "event": "route", "ts": "2026-12-05T12:05:00Z", "alias": "qwen4",
+                "agent_role": "coder", "label": "qwen4:coder", "model": "qwen4-35b-a3b-512k",
             }) + chr(10))
         # Basalt ONLINE: the intent is the online map (coder -> qwen4), which is the state the
         # deliberate qwen4 dispatch was made under.
         coder = {r["role"]: r for r in agg.overview(basalt_online=True)["roles"]}["coder"]
-        self.assertEqual(coder.get("deliberate_tier"), "qwen4")
-        self.assertEqual(coder.get("intended_tier"), "qwen4")
+        self.assertEqual(coder.get("deliberate_alias"), "qwen4")
+        self.assertEqual(coder.get("intended_alias"), "qwen4")
         self.assertTrue(coder.get("matches_intended"),
                         "the guarded reroute must not colour a role whose deliberate route is right")
 
@@ -1607,40 +1631,40 @@ class TestDashboardAggregate(unittest.TestCase):
                       "completion tokens; update pricing.REASONING_IN_OUTPUT to False and say so")
 
     def test_routes_lists_current_routes_only(self) -> None:
-        """A superseded model is dropped; the TIER still appears, at zero.
+        """A superseded model is dropped; the ALIAS still appears, at zero.
 
-        Routes answers "where can work go now". A row for a model the tier no longer serves
+        Routes answers "where can work go now". A row for a model the alias no longer serves
         describes a route that does not exist, and sitting it beside the live one invites reading
-        retired traffic as present capability. The tier must still be listed — otherwise a repointed
-        tier vanishes until its first call, which is what made a correct config look broken.
+        retired traffic as present capability. The alias must still be listed — otherwise a repointed
+        alias vanishes until its first call, which is what made a correct config look broken.
         """
         agg = self._agg()
         settings = {
-            "tiers": [
-                {"name": "qwen4", "model": "qwen4-35b-a3b-256k", "provider": "custom:basalt"},
+            "aliases": [
+                {"name": "qwen4", "model": "qwen4-35b-a3b-512k", "provider": "custom:basalt"},
                 {"name": "flint", "model": "recursive/flint-v1.1:free", "provider": "commandcode"},
             ],
         }
         ledger = [
-            {"event": "route", "ts": 1000.0, "tier": "qwen4",
-             "model": "qwen4-35b-a3b-256k", "label": "qwen4:scout"},
-            # Superseded model, same tier: must NOT appear as its own row.
-            {"event": "route", "ts": 1100.0, "tier": "qwen4",
+            {"event": "route", "ts": 1000.0, "alias": "qwen4",
+             "model": "qwen4-35b-a3b-512k", "label": "qwen4:scout"},
+            # Superseded model, same alias: must NOT appear as its own row.
+            {"event": "route", "ts": 1100.0, "alias": "qwen4",
              "model": "qwen4-35b-a3b-np4-512k", "label": "qwen4x4:scout"},
-            # A tier the config no longer declares must also be gone.
-            {"event": "route", "ts": 1200.0, "tier": "gone", "model": "old-model",
+            # An alias the config no longer declares must also be gone.
+            {"event": "route", "ts": 1200.0, "alias": "gone", "model": "old-model",
              "label": "gone:scout"},
         ]
-        rows = {(r["tier"], r["model"]): r for r in agg._route_rows(ledger, settings)}
+        rows = {(r["alias"], r["model"]): r for r in agg._route_rows(ledger, settings)}
 
-        self.assertEqual(rows[("qwen4", "qwen4-35b-a3b-256k")]["dispatches"], 1)
+        self.assertEqual(rows[("qwen4", "qwen4-35b-a3b-512k")]["dispatches"], 1)
         self.assertNotIn(("qwen4", "qwen4-35b-a3b-np4-512k"), rows,
                          "a superseded model must not have its own row")
         self.assertFalse([k for k in rows if k[0] == "gone"])
 
-        # With NO traffic at all, both configured tiers are still listed at zero.
-        empty = {(r["tier"], r["model"]): r for r in agg._route_rows([], settings)}
-        for name, model in (("qwen4", "qwen4-35b-a3b-256k"),
+        # With NO traffic at all, both configured aliases are still listed at zero.
+        empty = {(r["alias"], r["model"]): r for r in agg._route_rows([], settings)}
+        for name, model in (("qwen4", "qwen4-35b-a3b-512k"),
                             ("flint", "recursive/flint-v1.1:free")):
             self.assertIn((name, model), empty)
             self.assertEqual(empty[(name, model)]["dispatches"], 0)
@@ -1685,18 +1709,28 @@ class TestDashboardAggregate(unittest.TestCase):
         import datetime as dt_mod
 
         agg = self._agg()
-        # Seed under a LITERAL ISO key, independent of the code under test: 2026-12-06 is 2026-W49
-        # by ISO but 2026-W48 by %W. Seeding with agg._budget_week_key() would make the test
-        # self-fulfilling — a broken key would agree with itself and pass.
+        # The view looks the week up under the CURRENT week key (that is what the store writes when
+        # usage happens), so seed under today's real ISO key — computed here with stdlib
+        # `isocalendar()`, independently of the code under test, so a broken key cannot agree with
+        # itself and pass.
+        #
+        # The 2026-12-06 literal is kept as a SEPARATE, time-independent pin below: that date is
+        # 2026-W49 by ISO and 2026-W48 by %W, which is precisely the disagreement that made
+        # `sol_week` read 0 for all of December.
+        _iso = dt_mod.datetime.now().isocalendar()
+        today_key = f"{_iso[0]}-W{_iso[1]:02d}"
+        _pinned_epoch = 1796481600.0          # 2026-12-06T12:00:00Z
+        self.assertEqual(agg._budget_week_key(_pinned_epoch), "2026-W49",
+                         "the week key must be ISO (W49), not %W (W48)")
+
         budget = {
-            "daily": {"2026-12-06": 0},
-            "weekly": {"2026-W49": 13},
-            "total": 13, "tier_requests": {}, "tier_requests_month": {},
+            "daily": {agg._budget_day_key(): 0},
+            "weekly": {today_key: 13},
+            "total": 13, "alias_requests": {}, "alias_requests_month": {},
         }
-        with mock.patch.object(agg, "_budget_day_key", return_value="2026-12-06"):
-            view = agg._budget_view(budget, {"tiers": [], "billing_reset_day": 4}, [])
+        view = agg._budget_view(budget, {"aliases": [], "billing_reset_day": 4}, [])
         self.assertEqual(view["sol_week"], 13,
-                         "the view must find the count stored under the ISO week key")
+                         f"the view must find the count stored under the ISO week key ({today_key})")
         self.assertEqual(view["sol_total"], 13)
 
     def test_a_sol_stop_records_why_it_stopped(self) -> None:
@@ -1709,7 +1743,7 @@ class TestDashboardAggregate(unittest.TestCase):
         agg = self._agg()
         ledger = [
             {"ts": "2026-12-06T09:00:00Z", "event": "gate", "gate": "sol_check",
-             "verdict": "stop", "judge_tier": "sol", "model": "gpt-6.2-sol",
+             "verdict": "stop", "judge_alias": "sol", "model": "gpt-6.2-sol",
              "blocking_reason": "the fix is not portable to Windows",
              "findings": [{"severity": "A", "file": "dashboard/_aggregate.py",
                            "issue": "%G-W%V can raise ValueError", "fix": "use isocalendar()"}]},
@@ -1758,18 +1792,18 @@ class TestDashboardAggregate(unittest.TestCase):
         self.assertEqual(n4, 1, "an existing lifetime counter must not leak into a new change")
         self.assertEqual(counts, {"ccc": 1})
 
-    def test_every_tier_name_in_the_ledger_can_escalate(self) -> None:
-        """A tier that appears in history but cannot escalate is a silent dead end.
+    def test_every_alias_name_in_the_ledger_can_escalate(self) -> None:
+        """An alias that appears in history but cannot escalate is a silent dead end.
 
-        The ledger carries `local` (6 dispatches) and `deep` (1) from before the tier split. Without
-        a legacy alias they were neither rungs nor roles, so next_tier() returned None and a FAILING
+        The ledger carries `local` (6 dispatches) and `deep` (1) from before the alias split. Without
+        a legacy alias they were neither rungs nor roles, so next_alias() returned None and a FAILING
         task on those names was never retried anywhere — it just stopped. Anything escaper can see
         as a starting point must be able to move.
         """
         root = str(Path(__file__).resolve().parent.parent)
         if root not in sys.path:
             sys.path.insert(0, root)
-        from orchestrate.settings import canonical_tier
+        from orchestrate.settings import canonical_alias
         from orchestrate.telemetry.config import TelemetryConfig
         from orchestrate.telemetry.escalation import TaskEscalationTracker
 
@@ -1778,16 +1812,16 @@ class TestDashboardAggregate(unittest.TestCase):
         top = cfg.escalation_ladder[-1]
 
         for name in ("qwen4x4", "swiftx1", "local"):
-            self.assertNotEqual(canonical_tier(name), name,
-                                f"{name} is a pre-rename tier and must resolve")
-            self.assertIsNotNone(tracker.next_tier(name),
+            self.assertNotEqual(canonical_alias(name), name,
+                                f"{name} is a pre-rename alias and must resolve")
+            self.assertIsNotNone(tracker.next_alias(name),
                                  f"{name} must escalate, not dead-end")
 
         # Reaching the TOP of the ladder legitimately returns None: there is nowhere above.
-        self.assertIsNone(tracker.next_tier(top))
-        self.assertEqual(tracker.next_tier("beam"), "deepseek")
+        self.assertIsNone(tracker.next_alias(top))
+        self.assertEqual(tracker.next_alias("beam"), "deepseek")
         # An unknown name refuses rather than guessing a rung.
-        self.assertIsNone(tracker.next_tier("bogus"))
+        self.assertIsNone(tracker.next_alias("bogus"))
 
     def test_push_gate_cannot_be_bypassed_with_git_options_before_push(self) -> None:
         """`git --git-dir=.git push --all` was AUTHORIZED, with no flag inspection at all.
@@ -1834,32 +1868,32 @@ class TestDashboardAggregate(unittest.TestCase):
             self.assertIsNone(push_authorization_problem(cmd, repo, sha),
                               f"legitimate push was refused: {cmd}")
 
-    def test_free_tier_usage_is_counted_in_api_requests_not_dispatches(self) -> None:
+    def test_free_alias_usage_is_counted_in_api_requests_not_dispatches(self) -> None:
         """The cap is 1000 REQUESTS a month; counting dispatches under-reports by an order of magnitude.
 
-        reserve_tier_slot() increments once per dispatch, so 8 flint dispatches recorded 8 while the
+        reserve_alias_slot() increments once per dispatch, so 8 flint dispatches recorded 8 while the
         provider charged 243 for those same children — a child that greps, reads and retries issues a
-        request per tool turn. The tier therefore looked 1% used while it was 24% spent, and would
+        request per tool turn. The alias therefore looked 1% used while it was 24% spent, and would
         have been refused mid-run with no warning. Telemetry has one row per actual call.
         """
         agg = self._agg()
-        settings = {"tiers": [
+        settings = {"aliases": [
             {"name": "flint", "model": "recursive/flint-v1.1:free", "provider": "commandcode"},
-        ], "free_tier_monthly_cap": {"flint": 1000}, "billing_reset_day": 4}
+        ], "free_alias_monthly_cap": {"flint": 1000}, "billing_reset_day": 4}
 
         # 40 API requests on the current model, one dispatch, nothing in the reservation counter.
         rows = [{"ts": "2026-12-06T10:00:00Z", "model": "recursive/flint-v1.1:free"}
                 for _ in range(40)]
         with mock.patch.object(agg, "_tail_jsonl", return_value=rows),              mock.patch.object(agg, "_cycle_start", return_value=("2026-12-04", "2027-01-04")):
-            budget = {"daily": {}, "weekly": {}, "total": 1, "tier_requests": {},
-                      "tier_requests_month": {"2026-12": {"flint": 1}}}
+            budget = {"daily": {}, "weekly": {}, "total": 1, "alias_requests": {},
+                      "alias_requests_month": {"2026-12": {"flint": 1}}}
             view = agg._budget_view(budget, settings, [])
 
-        tier = next(t for t in view["tiers"] if t["tier"] == "flint")
-        self.assertEqual(tier["api_requests"], 40)
-        self.assertEqual(tier["dispatches"], 0)      # no route events in this ledger
-        self.assertEqual(tier["used"], 40, "must report requests, not the 1 reservation")
-        self.assertEqual(tier["counted_from"], "api_requests")
+        alias = next(t for t in view["aliases"] if t["alias"] == "flint")
+        self.assertEqual(alias["api_requests"], 40)
+        self.assertEqual(alias["dispatches"], 0)      # no route events in this ledger
+        self.assertEqual(alias["used"], 40, "must report requests, not the 1 reservation")
+        self.assertEqual(alias["counted_from"], "api_requests")
 
     def test_command_code_usage_is_read_from_the_provider_not_computed(self) -> None:
         """The card must show the provider's own figures.
@@ -1899,25 +1933,25 @@ class TestDashboardAggregate(unittest.TestCase):
         root = str(Path(__file__).resolve().parent.parent)
         if root not in sys.path:
             sys.path.insert(0, root)
-        from orchestrate.settings import ROLE_DEFAULT_TIERS, OFFLINE_ROLE_TIERS
+        from orchestrate.settings import ROLE_DEFAULT_ALIASES, OFFLINE_ROLE_ALIASES
         from orchestrate.telemetry.config import TelemetryConfig
         from orchestrate.telemetry.escalation import TaskEscalationTracker
 
         cfg = TelemetryConfig()
         self.assertNotIn("flint", cfg.escalation_ladder,
                          "flint must not be a rung: a failed task should climb provider-side")
-        self.assertNotIn("flint", set(ROLE_DEFAULT_TIERS.values()),
+        self.assertNotIn("flint", set(ROLE_DEFAULT_ALIASES.values()),
                          "no role may default to flint; it is the OFFLINE alternative")
 
         tracker = TaskEscalationTracker(cfg, None)
-        self.assertEqual(tracker.next_tier("flint"), "beam",
+        self.assertEqual(tracker.next_alias("flint"), "beam",
                          "a failed flint task must still be retried, and not on a local sibling")
         for local in ("qwen4", "swift"):
-            self.assertNotEqual(tracker.next_tier(local), "flint",
+            self.assertNotEqual(tracker.next_alias(local), "flint",
                                 f"a {local} failure must climb providers, not to flint")
 
     def test_specialist_and_reviewer_fall_to_beam_not_flint(self) -> None:
-        """Basalt going down must not downgrade the strongest roles to the weakest free tier.
+        """Basalt going down must not downgrade the strongest roles to the weakest free alias.
 
         They are already on deepseek, so an offline fallback that lands them on flint is not a
         fallback — it is a quality cliff on exactly the work that needs the most reasoning.
@@ -1925,21 +1959,21 @@ class TestDashboardAggregate(unittest.TestCase):
         root = str(Path(__file__).resolve().parent.parent)
         if root not in sys.path:
             sys.path.insert(0, root)
-        from orchestrate.settings import OFFLINE_ROLE_TIERS
+        from orchestrate.settings import OFFLINE_ROLE_ALIASES
 
         for role in ("specialist", "reviewer"):
-            self.assertEqual(OFFLINE_ROLE_TIERS.get(role), "beam",
+            self.assertEqual(OFFLINE_ROLE_ALIASES.get(role), "beam",
                              f"{role} must fall to beam when Basalt is down, never flint")
         # thinker is already beam; scout/worker/coder are the Basalt-class roles that legitimately
-        # fall to a free worker tier — solar (524k) in preference to flint (262k).
-        self.assertEqual(OFFLINE_ROLE_TIERS.get("thinker"), "beam")
+        # fall to a free worker alias — solar (524k) in preference to flint (262k).
+        self.assertEqual(OFFLINE_ROLE_ALIASES.get("thinker"), "beam")
         for role in ("scout", "worker", "coder"):
-            self.assertEqual(OFFLINE_ROLE_TIERS.get(role), "solar")
+            self.assertEqual(OFFLINE_ROLE_ALIASES.get(role), "solar")
 
-    def test_free_tier_taken_while_basalt_is_up_is_flagged(self) -> None:
+    def test_free_alias_taken_while_basalt_is_up_is_flagged(self) -> None:
         """Documents a rule, but the router should SAY when it sees it broken.
 
-        After flint stopped being a default, the remaining way to overspend is choosing a free tier
+        After flint stopped being a default, the remaining way to overspend is choosing a free alias
         while the local rig is healthy. That is legitimate only for light parallelism, so it is
         tagged rather than blocked — but a silent tag is how 243 requests disappeared unnoticed.
         """
@@ -1951,29 +1985,29 @@ class TestDashboardAggregate(unittest.TestCase):
         # Drive the predicate directly: the route path needs a live probe and a real config, and
         # what is under test is the classification, not the plumbing around it.
         prov = OrchestrateDelegationProvider()
-        tier = "flint"
+        alias = "flint"
         self.assertTrue(
             prov._avoidable_free_spend(
-                tier="flint", requested_tier="qwen4", basalt_offline=False,
+                alias="flint", requested_alias="qwen4", basalt_offline=False,
             ),
             "flint chosen for a qwen4 task while Basalt is up must be flagged",
         )
         # A Basalt-offline reroute is exactly why flint exists, so it is NOT avoidable spend.
         self.assertFalse(
             prov._avoidable_free_spend(
-                tier="flint", requested_tier="qwen4", basalt_offline=True,
+                alias="flint", requested_alias="qwen4", basalt_offline=True,
             ),
         )
         # Asking for flint explicitly is a deliberate choice about parallelism.
         self.assertFalse(
             prov._avoidable_free_spend(
-                tier="flint", requested_tier="flint", basalt_offline=False,
+                alias="flint", requested_alias="flint", basalt_offline=False,
             ),
         )
-        # A paid tier is never "free spend".
+        # A paid alias is never "free spend".
         self.assertFalse(
             prov._avoidable_free_spend(
-                tier="deepseek", requested_tier="qwen4", basalt_offline=False,
+                alias="deepseek", requested_alias="qwen4", basalt_offline=False,
             ),
         )
 
@@ -1987,9 +2021,9 @@ class TestDashboardAggregate(unittest.TestCase):
         only the loaded profile counts.
         """
         agg = self._agg()
-        settings = {"tiers": [], "escalation_ladder": ["qwen4"]}
+        settings = {"aliases": [], "escalation_ladder": ["qwen4"]}
 
-        healthy = agg._health(settings, {}, [], {}, loaded_models=["qwen4-35b-a3b-256k"])
+        healthy = agg._health(settings, {}, [], {}, loaded_models=["qwen4-35b-a3b-512k"])
         check = next(c for c in healthy["checks"] if c["id"] == "no_banned_profile_resident")
         self.assertTrue(check["ok"], "a registered-but-not-loaded alias must not be flagged")
 
@@ -2098,10 +2132,10 @@ class TestDashboardAggregate(unittest.TestCase):
             tail = ui[m.end():m.end() + 90]
             if re.match(r"\s*,\s*[\w.\[\]]+\s*,", tail):
                 invoked.add(m.group(1))
-        # One editable key deliberately has no Config-tab control: the free-tier cap is owned by the
+        # One editable key deliberately has no Config-tab control: the free-alias cap is owned by the
         # Budget view. Requiring it here would force a duplicate, which is exactly what made the page
         # long. It is still editable, just not from here.
-        budget_owned = {"free_tier_monthly_cap"}
+        budget_owned = {"free_alias_monthly_cap"}
         missing = [k for k in mod.SETTINGS_WRITE_INTENT["editable"]
                    if k not in invoked and k not in budget_owned]
         self.assertEqual(missing, [], f"editable but no control can render: {missing}")
@@ -2111,7 +2145,7 @@ class TestDashboardAggregate(unittest.TestCase):
         self.assertIn("telemetry", payload, "controls need the telemetry map")
         self.assertIn("basalt_health_url", payload)
         self.assertIn("basalt_probe_timeout_s", payload)
-        self.assertIn("local_offline_tier", payload)
+        self.assertIn("local_offline_alias", payload)
         self.assertIn("edit_tools", payload)
         self.assertIn("shell_tools", payload)
 
@@ -2175,7 +2209,7 @@ class TestDashboardAggregate(unittest.TestCase):
         no other test, so a stale sentence ships forever.
         """
         root = Path(__file__).resolve().parent.parent
-        # Not just markdown: the tier count is also asserted in plain Python docstrings and the
+        # Not just markdown: the alias count is also asserted in plain Python docstrings and the
         # plugin manifest, which is what a user sees in the plugin list.
         docs = ["README.md", "INTEGRATION.md", "skills/orchestrate/SKILL.md", "config.example.yaml",
                 "plugin.yaml", "dashboard/manifest.json", "__init__.py", "settings.py",
@@ -2185,9 +2219,9 @@ class TestDashboardAggregate(unittest.TestCase):
             (r"does not swap it", "the profiles DO swap, ~20-25s per switch"),
             (r"4x the context", "flint has the SAME 262,144 context"),
             (r"4.u00d7 the context", "flint has the SAME 262,144 context"),
-            (r"\b4 slots\b", "each local tier has 1 channel"),
+            (r"\b4 slots\b", "each local alias has 1 channel"),
             (r"\b8 lanes\b", "Basalt runs ONE profile at a time"),
-            (r"\b5-tier\b", "there are seven dispatchable tiers"),
+            (r"\b5-alias\b", "there are seven dispatchable aliases"),
             # A test count in prose goes stale every time a test is added, so assert there IS a count
             # rather than pinning it — and check it against the real number at the end of this test.
             (r"qwen4-35b-a3b-np4-512k", "that profile is retired"),
@@ -2237,7 +2271,7 @@ class TestDashboardAggregate(unittest.TestCase):
         guard = threading.Lock()
 
         def worker(st):
-            res = st.reserve_tier_slot("flint", cap)
+            res = st.reserve_alias_slot("flint", cap)
             with guard:
                 granted.append(bool(res.get("granted")))
 
@@ -2288,11 +2322,11 @@ class TestDashboardAggregate(unittest.TestCase):
         # A control bound to a field the payload lacks renders as "undefined".
         self.assertFalse(result["leaks"], "a control rendered undefined/NaN — payload field missing")
 
-    def test_cli_and_dashboard_report_the_same_free_tier_usage(self) -> None:
+    def test_cli_and_dashboard_report_the_same_free_alias_usage(self) -> None:
         """Two surfaces printing the same counter must print the same number.
 
         `/orchestrate budget` used the dispatch reservation (8) while the panel used API requests
-        (243) for the same tier at the same moment. The cap is defined in REQUESTS, so the CLI
+        (243) for the same alias at the same moment. The cap is defined in REQUESTS, so the CLI
         under-reported by ~20x — a number meaning different things in two places is worse than one
         honest number, because neither can be trusted.
         """
@@ -2308,9 +2342,9 @@ class TestDashboardAggregate(unittest.TestCase):
         cmd = OrchestrateCommand(store=store, get_settings=lambda: settings)
 
         # Both implementations read the same telemetry; they must agree row-for-row.
-        cli_counts = cmd._api_requests_per_tier(settings)
+        cli_counts = cmd._api_requests_per_alias(settings)
         self.assertIsInstance(cli_counts, dict)
-        for tier, n in cli_counts.items():
+        for alias, n in cli_counts.items():
             self.assertIsInstance(n, int)
             self.assertGreater(n, 0)
 
@@ -2471,10 +2505,10 @@ class TestDashboardAggregate(unittest.TestCase):
             self.assertIsNone(push_authorization_problem(cmd, repo, sha),
                               f"safe push refused: {cmd}")
 
-    def test_no_shipped_text_states_the_wrong_tier_count(self) -> None:
-        """A tier count in prose is a claim about code, and it drifted twice.
+    def test_no_shipped_text_states_the_wrong_alias_count(self) -> None:
+        """An alias count in prose is a claim about code, and it drifted twice.
 
-        The plugin went 5 -> 6 -> 7 tiers across shipped text with every count hand-written in
+        The plugin went 5 -> 6 -> 7 aliases across shipped text with every count hand-written in
         README, plugin.yaml, manifest.json, config.example.yaml, SKILL.md and four docstrings. Each
         time a grep found the stale ones only because someone remembered to look.
 
@@ -2485,15 +2519,15 @@ class TestDashboardAggregate(unittest.TestCase):
         root = Path(__file__).resolve().parent.parent
         if str(root) not in sys.path:
             sys.path.insert(0, str(root))
-        from orchestrate.settings import DEFAULT_TIERS
+        from orchestrate.settings import DEFAULT_ALIASES
 
-        # The prose count includes the Sol JUDGE as a tier: before solar existed there were five
-        # dispatchable tiers (qwen4, swift, flint, beam, deepseek) and the shipped text said
-        # "6-tier", counting Sol. So the number is DEFAULT_TIERS plus the judge — get this wrong and
+        # The prose count includes the Sol JUDGE as an alias: before solar existed there were five
+        # dispatchable aliases (qwen4, swift, flint, beam, deepseek) and the shipped text said
+        # "6-alias", counting Sol. So the number is DEFAULT_ALIASES plus the judge — get this wrong and
         # the guard demands a count nobody means.
-        from orchestrate.settings import DEFAULT_TIERS as _DT
-        real = len(_DT) + 1     # + Sol, the single-shot judge
-        pattern = _re.compile(r"\b(\d+)[-\s]tiers?\b", _re.I)
+        from orchestrate.settings import DEFAULT_ALIASES as _DA
+        real = len(_DA) + 1     # + Sol, the single-shot judge
+        pattern = _re.compile(r"\b(\d+)[-\s]aliases?\b", _re.I)
         skip = {"tests", "output", "cache", ".git", "plugin-data"}
         offenders = []
         for path in root.rglob("*"):
@@ -2513,7 +2547,7 @@ class TestDashboardAggregate(unittest.TestCase):
                     offenders.append(f"{path.relative_to(root).as_posix()}:{line} "
                                      f"'{m.group(0)}' (real: {real})")
         self.assertEqual(offenders, [],
-                         "shipped text states a tier count that does not match DEFAULT_TIERS")
+                         "shipped text states an alias count that does not match DEFAULT_ALIASES")
 
     def test_aux_routes_expose_provider_and_model_for_every_task(self) -> None:
         """Compression ran invisibly as `auto` + empty model and silently billed the main provider.
@@ -2623,7 +2657,7 @@ class TestDashboardAggregate(unittest.TestCase):
         `build_turn_context` calls `int(conv.get(...))` inside `on_pre_llm_call`, so a string or
         null counter raised ValueError/TypeError on EVERY turn — the conversation was unusable until
         someone hand-edited state.json. Same shape in store.py: one ill-typed value in budget.json
-        disabled the tier cap. A counter is bookkeeping; unreadable must mean 0.
+        disabled the alias cap. A counter is bookkeeping; unreadable must mean 0.
         """
         root = str(Path(__file__).resolve().parent.parent)
         if root not in sys.path:
@@ -2654,18 +2688,18 @@ class TestDashboardAggregate(unittest.TestCase):
         d = Path(_tempfile.mkdtemp(dir=str(self.tmp)))
         st = store.OrchestrateStore(data_dir=str(d))
         for payload in (
-            {"daily": "lots", "tier_requests_month": {}},
-            {"daily": {"2026-12-06": "bad"}, "tier_requests_month": {"flint": "many"}},
-            {"daily": {}, "tier_requests_month": "nope"},
-            {"daily": [1, 2, 3], "tier_requests_month": {}},
+            {"daily": "lots", "alias_requests_month": {}},
+            {"daily": {"2026-12-06": "bad"}, "alias_requests_month": {"flint": "many"}},
+            {"daily": {}, "alias_requests_month": "nope"},
+            {"daily": [1, 2, 3], "alias_requests_month": {}},
         ):
             (d / "budget.json").write_text(_json.dumps(payload), encoding="utf-8")
             for label, fn in (
                 ("budget_status", lambda: st.budget_status(50, 300)),
-                ("month_tier_usage", st.month_tier_usage),
+                ("month_alias_usage", st.month_alias_usage),
                 ("record_sol_spend", lambda: st.record_sol_spend(1)),
-                ("reserve_tier_slot", lambda: st.reserve_tier_slot("flint", 1000)),
-                ("record_tier_dispatch", lambda: st.record_tier_dispatch("flint", 1)),
+                ("reserve_alias_slot", lambda: st.reserve_alias_slot("flint", 1000)),
+                ("record_alias_dispatch", lambda: st.record_alias_dispatch("flint", 1)),
             ):
                 try:
                     fn()
@@ -2721,7 +2755,7 @@ class TestDashboardAggregate(unittest.TestCase):
     def test_plain_counters_survive_concurrent_processes(self) -> None:
         """The counter increments lost 70% of their writes across processes.
 
-        `reserve_tier_slot` took a cross-process file lock, but `record_tier_dispatch` and
+        `reserve_alias_slot` took a cross-process file lock, but `record_alias_dispatch` and
         `record_sol_spend` still read-modify-wrote the same JSON under a process-local RLock only.
         Measured with four processes x 80 increments: dispatch landed 83 of 320, sol landed 50 of 320
         — silently, because the plan payload still parses and nothing reports a lost update.
@@ -2747,7 +2781,7 @@ class TestDashboardAggregate(unittest.TestCase):
             "d, mode, n = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
             "st = OrchestrateStore(data_dir=d)\n"
             "for _ in range(n):\n"
-            "    if mode == 'dispatch': st.record_tier_dispatch('qwen4', 1)\n"
+            "    if mode == 'dispatch': st.record_alias_dispatch('qwen4', 1)\n"
             "    else: st.record_sol_spend(1)\n"
         )
 
@@ -2772,7 +2806,7 @@ class TestDashboardAggregate(unittest.TestCase):
             old_override = os.environ.pop("ORCHESTRATE_DATA_DIR", None)
             try:
                 st = OrchestrateStore(data_dir=d)
-                got = (st.tier_request_counts().get("qwen4", 0) if mode == "dispatch"
+                got = (st.alias_request_counts().get("qwen4", 0) if mode == "dispatch"
                        else st.budget_status(per_day=0, per_week=0)["total_all_time"])
             finally:
                 if old_override is not None:
@@ -2833,9 +2867,18 @@ class TestDashboardAggregate(unittest.TestCase):
         stripped = re.sub(r'"(?:\\.|[^"\\])*"', '""', stripped)
 
         suspicious = set()
+        # JS GLOBALS are not "undeclared". The guard's target is a mis-merged constant
+        # (TAB_TAB_POLL_MS), not the language itself: `JSON`, `Math`, `Number`, `Date` etc. are
+        # always available and a check that flags them fires on correct code — which trains people
+        # to delete the check.
+        _JS_GLOBALS = {
+            "JSON", "Math", "Number", "String", "Boolean", "Array", "Object", "Date", "Error",
+            "RegExp", "Promise", "Map", "Set", "WeakMap", "WeakSet", "Symbol", "BigInt",
+            "Infinity", "NaN", "Intl", "Reflect", "Proxy", "Buffer", "URL", "URLSearchParams",
+        }
         for match in re.finditer(r"(?:^|[^.\w$])([A-Z][A-Z0-9_]{3,})\b", stripped):
             name = match.group(1)
-            if name in imported or name in declared:
+            if name in imported or name in declared or name in _JS_GLOBALS:
                 continue
             tail = stripped[match.end():]
             if re.match(r"^\s*:", tail):  # object key, not a reference
@@ -2888,11 +2931,11 @@ class TestDashboardAggregate(unittest.TestCase):
         self.assertTrue(intent["supported"], "write support is advertised")
         self.assertIn("editable", intent)
         # Every writable key must be validated by apply_setting; an unlisted key is refused.
-        self.assertIn("free_tier_monthly_cap", intent["editable"])
-        self.assertIn("default_tier", intent["editable"])
+        self.assertIn("free_alias_monthly_cap", intent["editable"])
+        self.assertIn("default_alias", intent["editable"])
 
-    def test_apply_setting_refuses_unknown_keys_and_tiers(self) -> None:
-        """The writer must not invent config. Unknown keys and tiers are refused with a reason."""
+    def test_apply_setting_refuses_unknown_keys_and_aliases(self) -> None:
+        """The writer must not invent config. Unknown keys and aliases are refused with a reason."""
         agg = self._agg()
 
         # A config must exist for the writer to validate against; build one in the test home.
@@ -2900,9 +2943,9 @@ class TestDashboardAggregate(unittest.TestCase):
         cfg.write_text(
             "model:\n  default: x\n"
             "delegation:\n  backends:\n    orchestrate:\n"
-            "        tiers:\n"
+            "        aliases:\n"
             "          - name: flint\n            model: recursive/flint-v1.1:free\n"
-            "        default_tier: flint\n",
+            "        default_alias: flint\n",
             encoding="utf-8",
         )
         self.assertTrue(agg._config_path().exists(),
@@ -2913,13 +2956,13 @@ class TestDashboardAggregate(unittest.TestCase):
         self.assertIn("not editable", out["error"])
         self.assertIn("editable", out)
 
-        # A tier that is not configured cannot be set as the default.
-        out = agg.apply_setting("default_tier", "nonexistent_tier")
+        # An alias that is not configured cannot be set as the default.
+        out = agg.apply_setting("default_alias", "nonexistent_alias")
         self.assertFalse(out["ok"])
-        self.assertIn("unknown tier", out["error"])
+        self.assertIn("unknown alias", out["error"])
 
         # A negative cap is refused; 0 means unlimited and IS allowed.
-        out = agg.apply_setting("free_tier_monthly_cap", {"flint": -5})
+        out = agg.apply_setting("free_alias_monthly_cap", {"flint": -5})
         self.assertFalse(out["ok"])
 
         # An out-of-range parallel count is refused.
@@ -2941,15 +2984,15 @@ class TestDashboardAggregate(unittest.TestCase):
             "delegation:\n"
             "  backends:\n"
             "    orchestrate:\n"
-            "        tiers:\n"
+            "        aliases:\n"
             "          - name: t1\n            model: m1\n"
-            "        default_tier: t1\n"
+            "        default_alias: t1\n"
             "  model: ''\n"
             "  adaptive_local: true\n"
             "display:\n  compact: true\n"
         )
         block = yaml.safe_load(raw)["delegation"]["backends"]["orchestrate"]
-        block["default_tier"] = "t1"
+        block["default_alias"] = "t1"
         out = agg._splice_orchestrate_block(raw, block)
         parsed = yaml.safe_load(out)
         # Every top-level key survives, and so do the block's own siblings.
@@ -2959,7 +3002,7 @@ class TestDashboardAggregate(unittest.TestCase):
         self.assertIn("compact", parsed["display"])
         # The orchestrate block reparses with the same shape.
         self.assertEqual(
-            parsed["delegation"]["backends"]["orchestrate"]["tiers"][0]["name"], "t1"
+            parsed["delegation"]["backends"]["orchestrate"]["aliases"][0]["name"], "t1"
         )
 
 
@@ -3030,7 +3073,7 @@ class FakeCtx:
 
 class _MockBasaltHandler(http.server.BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802
-        body = json.dumps({"data": [{"id": "qwen4-35b-a3b-256k"}]}).encode("utf-8")
+        body = json.dumps({"data": [{"id": "qwen4-35b-a3b-512k"}]}).encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
@@ -3076,7 +3119,7 @@ class TestOrchestratePluginV2(unittest.TestCase):
                 "backend": "orchestrate",
                 "backends": {
                     "orchestrate": {
-                        "default_tier": "qwen4",
+                        "default_alias": "qwen4",
                         "max_parallel_subagents": 8,
                         "basalt_health_url": "http://127.0.0.1:1/v1/models",
                         "basalt_probe_timeout_s": 0.2,
@@ -3104,39 +3147,39 @@ class TestOrchestratePluginV2(unittest.TestCase):
         self.assertEqual(ctx.aux_tasks["judge_sol"]["defaults"], {})
         self.assertEqual(ctx.aux_tasks["judge_fallback"]["defaults"], {})
 
-    def test_5_tier_routing_and_live_basalt_online_offline_reroute(self) -> None:
+    def test_5_alias_routing_and_live_basalt_online_offline_reroute(self) -> None:
         srv, thread, live_url = _start_mock_basalt()
         try:
             cfg = json.loads(json.dumps(self.config))
             cfg["delegation"]["backends"]["orchestrate"]["basalt_health_url"] = live_url
-            cfg["delegation"]["backends"]["orchestrate"]["tiers"] = [
+            cfg["delegation"]["backends"]["orchestrate"]["aliases"] = [
                 dict(t, health_url=live_url) if t["name"] == "qwen4" else dict(t)
-                for t in load_settings(cfg).tiers
+                for t in load_settings(cfg).aliases
             ]
             dcfg = cfg["delegation"]
 
             logged: list[dict[str, Any]] = []
             provider = OrchestrateDelegationProvider(health=self.health, on_route=logged.append)
 
-            tmap = load_settings(cfg).tier_map()
-            self.assertEqual(tmap["qwen4"]["context_length"], 262144)
+            tmap = load_settings(cfg).alias_map()
+            self.assertEqual(tmap["qwen4"]["context_length"], 524288)
             self.assertEqual(tmap["flint"]["context_length"], 262144)
             self.assertEqual(tmap["solar"]["context_length"], 524288)
             self.assertEqual(tmap["beam"]["context_length"], 1000000)
             self.assertEqual(tmap["deepseek"]["context_length"], 1000000)
 
             r_scout = provider.route_task({"agent_role": "scout", "goal": "map files"}, dcfg)
-            self.assertEqual(r_scout["model"], "qwen4-35b-a3b-256k")
+            self.assertEqual(r_scout["model"], "qwen4-35b-a3b-512k")
             self.assertEqual(r_scout["fallback_providers"], [])
             self.assertNotIn("reasoning_effort", r_scout)
             self.assertEqual(r_scout["label"], "qwen4:scout")
 
             r_worker = provider.route_task({"agent_role": "worker", "goal": "mapped edit"}, dcfg)
-            self.assertEqual(r_worker["model"], "qwen4-35b-a3b-256k")
+            self.assertEqual(r_worker["model"], "qwen4-35b-a3b-512k")
             self.assertEqual(r_worker["label"], "qwen4:worker")
 
             r_coder = provider.route_task({"agent_role": "coder", "goal": "write tests"}, dcfg)
-            self.assertEqual(r_coder["model"], "qwen4-35b-a3b-256k")
+            self.assertEqual(r_coder["model"], "qwen4-35b-a3b-512k")
             self.assertNotIn("reasoning_effort", r_coder)
 
             r_thinker = provider.route_task({"agent_role": "thinker", "goal": "refactor module"}, dcfg)
@@ -3150,7 +3193,7 @@ class TestOrchestratePluginV2(unittest.TestCase):
             self.assertEqual(r_rev["model"], "deepseek/deepseek-v4.1-flash")
 
             with self.assertRaises(DelegationRouteError):
-                provider.route_task({"tier": "sol", "goal": "sneak sol"}, dcfg)
+                provider.route_task({"alias": "sol", "goal": "sneak sol"}, dcfg)
 
             # Shut down Basalt -> ALL of Basalt's work goes to Flint (same intelligence class).
             # Beam is reserved for thinker-class work and must NOT pick up cheap research.
@@ -3174,8 +3217,8 @@ class TestOrchestratePluginV2(unittest.TestCase):
             self.assertEqual(r_thinker_off["model"], "reflection/beam-contributor:free")
             self.assertEqual(r_thinker_off["label"], "beam:thinker")
 
-            # A bare `tier=local` (no role) also degrades to Flint, not Beam.
-            r_local_off = provider.route_task({"tier": "qwen4", "goal": "anything"}, dcfg)
+            # A bare `alias=local` (no role) also degrades to Flint, not Beam.
+            r_local_off = provider.route_task({"alias": "qwen4", "goal": "anything"}, dcfg)
             self.assertEqual(r_local_off["model"], "upstage/solar-mini-4-5:free")
 
             rt = OrchestrateRuntime(
@@ -3279,7 +3322,7 @@ class TestOrchestratePluginV2(unittest.TestCase):
             )
             self.assertEqual(res1["verdict"], "change")
             self.assertFalse(res1["edits_unblocked"])
-            self.assertEqual(res1["judge_tier"], "sol")
+            self.assertEqual(res1["judge_alias"], "sol")
             # A 'change' verdict no longer blocks anything.
             self.assertIsNone(
                 runtime.on_pre_tool_call(conversation_id="c1", tool_name="patch",
@@ -3331,16 +3374,24 @@ class TestOrchestratePluginV2(unittest.TestCase):
             self.assertEqual(res3["verdict"], "release")
             self.assertTrue(res3["fallback_used"])
             self.assertEqual(res3["fallback_reason"], "sol_budget_exhausted")
-            self.assertEqual(res3["judge_tier"], "fallback_deepseek")
+            self.assertEqual(res3["judge_alias"], "fallback_deepseek")
             released_fp = res3["fingerprint"]
 
             # THE REGRESSION THIS TEST USED TO MISS: staging the identical change must not void
             # the release. The old fingerprint hashed `git status` and the staged/unstaged split,
             # so `git add` alone changed it and every real commit was blocked.
             run_git(repo, "add", "-A")
-            _, fp_after_add = gitstate.compute_diff_fingerprint(str(repo))
+            # Compare the quantity the RELEASE actually stores — `collect_snapshot().fingerprint`,
+            # which hashes the captured `git diff HEAD` text. `compute_diff_fingerprint` answers a
+            # different question (a tree-level hash) and is kept only as the snapshot's internal
+            # consistency probe, so comparing against it here would be comparing two unrelated
+            # values and the assertion could never hold.
+            _after_add = gitstate.collect_snapshot(
+                str(repo), max_diff_chars=load_settings({}).max_diff_chars
+            )
+            self.assertIsNotNone(_after_add)
             self.assertEqual(
-                fp_after_add[:16], released_fp,
+                _after_add.fingerprint[:16], released_fp,
                 "staging a byte-identical change must not change the fingerprint",
             )
 
@@ -3433,8 +3484,8 @@ class TestOrchestratePluginV2(unittest.TestCase):
         def worker(idx: int) -> None:
             try:
                 for step in range(10):
-                    self.store.record_tier_dispatch("flint" if idx % 2 == 0 else "beam", 1)
-                    self.store.append_ledger("route", worker=idx, step=step, tier="qwen4")
+                    self.store.record_alias_dispatch("flint" if idx % 2 == 0 else "beam", 1)
+                    self.store.append_ledger("route", worker=idx, step=step, alias="qwen4")
                     self.store.update_conv(f"conv-{idx}", last_failed_command=f"step-{step}")
             except Exception as exc:
                 errors.append(exc)
@@ -3446,7 +3497,7 @@ class TestOrchestratePluginV2(unittest.TestCase):
             t.join()
 
         self.assertEqual(errors, [])
-        counts = self.store.tier_request_counts()
+        counts = self.store.alias_request_counts()
         self.assertEqual(counts["flint"], 40)
         self.assertEqual(counts["beam"], 40)
         self.assertGreaterEqual(len(self.store.read_ledger(limit=100)), 80)
@@ -3722,7 +3773,7 @@ class OrchestrateV3TelemetryTests(unittest.TestCase):
                 {"agent_role": "worker", "goal": "Fix parser bug", "conversation_id": "c-esc"},
                 cfg_dict,
             )
-            self.assertEqual(r1["model"], "qwen4-35b-a3b-256k")
+            self.assertEqual(r1["model"], "qwen4-35b-a3b-512k")
 
             tracker.on_subagent_start(
                 conversation_id="c-esc",
@@ -3736,7 +3787,7 @@ class OrchestrateV3TelemetryTests(unittest.TestCase):
                 child_subagent_id="t1",
                 status="failed",
                 error="stuck",
-                model="qwen4-35b-a3b-256k",
+                model="qwen4-35b-a3b-512k",
             )
             r2 = provider.route_task(
                 {"agent_role": "worker", "goal": "Fix parser bug", "conversation_id": "c-esc"},
@@ -3783,7 +3834,7 @@ class OrchestrateV3TelemetryTests(unittest.TestCase):
         self.assertIn("Session Token Spread", tok_out)
         self.assertIn("100% non-Sol", tok_out)
         # This fixture records a flint child; the assertion is about token accounting per route, not
-        # about which free tier the offline reroute prefers.
+        # about which free alias the offline reroute prefers.
         self.assertIn("recursive/flint-v1.1:free", tok_out)
 
         orch_tok = ctx.commands["orchestrate"]["handler"]("tokens 24h", conversation_id="conv-9")
@@ -3803,7 +3854,7 @@ class OrchestrateV3TelemetryTests(unittest.TestCase):
         self.assertEqual(reset_snap["totals"]["total"], 0)
 
     def test_vision_tasks_never_land_on_text_only_flint_or_beam(self) -> None:
-        """Flint and Beam are text-only APIs, so an image task must reroute to a vision tier."""
+        """Flint and Beam are text-only APIs, so an image task must reroute to a vision alias."""
         from orchestrate.health import ProbeResult
 
         cfg = {"delegation": {"backend": "orchestrate", "backends": {"orchestrate": {}}}}
@@ -3814,8 +3865,8 @@ class OrchestrateV3TelemetryTests(unittest.TestCase):
         health.check = lambda *a, **k: online  # type: ignore[assignment]
         provider = OrchestrateDelegationProvider(health=health)
         # Deterministic capability: a unit test must not depend on a live Basalt server. A Basalt
-        # tier is vision-capable when its OWN model advertises image input; simulate that here.
-        # URL-aware: a reachable endpoint reports the tier's model as vision-capable; the closed-port
+        # alias is vision-capable when its OWN model advertises image input; simulate that here.
+        # URL-aware: a reachable endpoint reports the alias's model as vision-capable; the closed-port
         # case below must still resolve to text-only so the reroute path is exercised.
         provider._probe_vision = (  # type: ignore[assignment]
             lambda url, settings, model_id="": "127.0.0.1:9" not in str(url)
@@ -3823,37 +3874,44 @@ class OrchestrateV3TelemetryTests(unittest.TestCase):
         seen: list[dict[str, Any]] = []
         provider._on_route = seen.append  # type: ignore[assignment]
 
-        # coder is a LOCAL role now, and the local tier accepts images, so this never leaves the box
-        # and costs nothing. Routing an image task to the paid tier while a free vision model is
+        # coder is a LOCAL role now, and the local alias accepts images, so this never leaves the box
+        # and costs nothing. Routing an image task to the paid alias while a free vision model is
         # resident is exactly the waste this guard is meant to prevent.
         r = provider.route_task(
             {"agent_role": "coder", "goal": "read screenshot", "vision_required": True}, cfg
         )
-        self.assertEqual(r["model"], "qwen4-35b-a3b-256k")
+        # The MODEL ID is deliberately not pinned here. `resolve_model()` follows whatever id the
+        # rig actually serves (that is its whole job — a hardcoded id 404s after a re-provision), so
+        # asserting one exact re-quantisation string makes this test fail every time the rig is
+        # re-provisioned and says nothing about vision routing. The invariant under test is: the
+        # image task stayed on the local vision alias and was NOT rerouted to a text-only one.
+        self.assertTrue(str(r["model"]).startswith("qwen4-35b-a3b"), r["model"])
+        self.assertNotIn("flint", str(r["model"]).lower())
+        self.assertNotIn("beam", str(r["model"]).lower())
         self.assertNotIn("vision-rerouted", r["label"])
         self.assertFalse(seen[-1]["vision_rerouted"])
-        self.assertEqual(seen[-1]["requested_tier"], "qwen4")
+        self.assertEqual(seen[-1]["requested_alias"], "qwen4")
 
-        # beam (thinker) -> deepseek, not the 65k local tier
+        # beam (thinker) -> deepseek, not the 65k local alias
         r = provider.route_task(
             {"agent_role": "thinker", "goal": "read diagram", "vision_required": True}, cfg
         )
         self.assertEqual(r["model"], "deepseek/deepseek-v4.1-flash")
         self.assertTrue(seen[-1]["vision_rerouted"])
 
-        # explicit tier=flint cannot smuggle an image task onto a text-only model
+        # explicit alias=flint cannot smuggle an image task onto a text-only model
         r = provider.route_task(
-            {"tier": "flint", "goal": "ocr this", "vision_required": True}, cfg
+            {"alias": "flint", "goal": "ocr this", "vision_required": True}, cfg
         )
         self.assertNotIn(r["model"], {"recursive/flint-v1.1:free", "reflection/beam-contributor:free"})
 
-        # already-vision-capable tiers: deepseek is trusted statically; local is probed, and when
+        # already-vision-capable aliases: deepseek is trusted statically; local is probed, and when
         # the probe cannot CONFIRM image support it must not be assumed capable (that assumption
         # sent an image to a text-only quant and the child had to decode the PNG by hand).
         # The probe reads basalt_health_url directly, so point it at a closed port: this asserts
         # the unconfirmed case deterministically instead of depending on a live dev server.
         seen.clear()
-        r = provider.route_task({"tier": "deepseek", "goal": "look", "vision_required": True}, cfg)
+        r = provider.route_task({"alias": "deepseek", "goal": "look", "vision_required": True}, cfg)
         self.assertFalse(seen[-1]["vision_rerouted"], "deepseek")
 
         unconfirmed_cfg = {
@@ -3866,12 +3924,12 @@ class OrchestrateV3TelemetryTests(unittest.TestCase):
         }
         seen.clear()
         r = provider.route_task(
-            {"tier": "qwen4", "goal": "look", "vision_required": True}, unconfirmed_cfg
+            {"alias": "qwen4", "goal": "look", "vision_required": True}, unconfirmed_cfg
         )
         self.assertTrue(seen[-1]["vision_rerouted"], "local must be probed, not assumed")
         self.assertEqual(r["model"], "deepseek/deepseek-v4.1-flash")
 
-        # a text task from coder stays on the local tier: coder is a local role, and Flint is only
+        # a text task from coder stays on the local alias: coder is a local role, and Flint is only
         # its overflow when Basalt is offline or full.
         #
         # The occupancy probe is stubbed IDLE here, and the local lease is CLEARED first.
@@ -3880,7 +3938,7 @@ class OrchestrateV3TelemetryTests(unittest.TestCase):
         # 1. DEPENDENCE ON LIVE INFRASTRUCTURE. `cfg` names no basalt_health_url, so _probe_load hits
         #    the real /slots endpoint and the assertion passed or failed according to whatever the
         #    machine happened to be generating. It did exactly that — green, then red, no code change.
-        # 2. THE LEASE IS PER-PROVIDER STATE. The earlier `tier: qwen4` vision call above claimed the
+        # 2. THE LEASE IS PER-PROVIDER STATE. The earlier `alias: qwen4` vision call above claimed the
         #    single local slot for one probe TTL, and a claim is deliberately sticky so two back-to-back
         #    dispatches cannot both land on it. That means the later coder task correctly queues away
         #    from the slot this test itself just took — a correct routing decision that the fixture
@@ -3895,23 +3953,24 @@ class OrchestrateV3TelemetryTests(unittest.TestCase):
             r = provider.route_task({"agent_role": "coder", "goal": "fix lint"}, cfg)
         finally:
             provider._probe_load = real_probe  # type: ignore[assignment]
-        self.assertEqual(r["model"], "qwen4-35b-a3b-256k")
+        # Not pinned to a quant string: the local resolver follows the id the rig actually serves.
+        self.assertTrue(str(r["model"]).startswith("qwen4-35b-a3b"), r["model"])
 
-    def test_tiers_use_providers_that_exist_on_this_host(self) -> None:
+    def test_aliases_use_providers_that_exist_on_this_host(self) -> None:
         """Guard the model/provider ids against the drift that broke routing."""
         cfg = {"delegation": {"backend": "orchestrate", "backends": {"orchestrate": {}}}}
-        tiers = load_settings(cfg).tier_map()
+        aliases = load_settings(cfg).alias_map()
         # Basalt takes bare ids; a `basalt/` prefix 404s on its /v1/chat/completions.
-        self.assertEqual(tiers["qwen4"]["model"], "qwen4-35b-a3b-256k")
-        self.assertFalse(tiers["qwen4"]["model"].startswith("basalt/"))
+        self.assertEqual(aliases["qwen4"]["model"], "qwen4-35b-a3b-512k")
+        self.assertFalse(aliases["qwen4"]["model"].startswith("basalt/"))
         # Flint/Beam come from Command Code, not OpenRouter, and are text-only.
         for name in ("flint", "beam"):
-            self.assertEqual(tiers[name]["provider"], "commandcode", name)
-            self.assertFalse(tiers[name]["supports_vision"], name)
+            self.assertEqual(aliases[name]["provider"], "commandcode", name)
+            self.assertFalse(aliases[name]["supports_vision"], name)
         # The vendor-prefixed DeepSeek id is rejected with 400 by the endpoint.
-        self.assertEqual(tiers["deepseek"]["model"], "deepseek/deepseek-v4.1-flash")
-        self.assertEqual(tiers["deepseek"]["provider"], "commandcode")
-        self.assertTrue(tiers["deepseek"]["supports_vision"])
+        self.assertEqual(aliases["deepseek"]["model"], "deepseek/deepseek-v4.1-flash")
+        self.assertEqual(aliases["deepseek"]["provider"], "commandcode")
+        self.assertTrue(aliases["deepseek"]["supports_vision"])
 
     def test_engine_reports_real_window_and_clones_without_deepcopy(self) -> None:
         """The wrapper must expose the inner compressor's window and clone without pickling locks."""
@@ -4001,10 +4060,18 @@ class TestAskUserRelay(unittest.TestCase):
         }
         ctx = self._ctx(conv)
 
-        self.assertIn("SOL ASKED YOU A QUESTION", ctx)
+        # The banner wording is "THE JUDGE (sol_plan/sol_check) ASKED YOU A QUESTION…". Assert on the
+        # load-bearing words and the structure, not a capitalisation that a wording polish changed:
+        # the guarantee is that the questions are relayed verbatim, via clarify, and that the model
+        # is NOT told to keep building.
+        self.assertIn("ASKED YOU A QUESTION", ctx)
+        self.assertIn("sol_plan/sol_check", ctx)
+        self.assertIn("clarify tool", ctx)
         self.assertIn("drop the legacy", ctx)
         self.assertIn("maintenance window", ctx)
-        self.assertIn("clarify tool", ctx)
+        # Both questions must be enumerated, not summarised into one line.
+        self.assertIn("1. Should the migration", ctx)
+        self.assertIn("2. Is a 15-minute", ctx)
         # It must NOT tell the model to keep building.
         self.assertNotIn("ACTION REQUIRED: File edits", ctx)
 
@@ -4065,7 +4132,7 @@ class TestSolGateQuotaReporting(unittest.TestCase):
             {"gate": "plan", "goal": "g", "plan": "p", "files": [], "risks": "", "excerpts": ""}
         ))
         self.assertTrue(out["ok"])
-        self.assertEqual(out["judge_tier"], "fallback_quota")
+        self.assertEqual(out["judge_alias"], "fallback_quota")
         self.assertTrue(out["fallback_used"])
         self.assertTrue(out["sol_unavailable"])
         self.assertIn("sol_unavailable", out["fallback_reason"])
@@ -4088,7 +4155,7 @@ class TestSolGateQuotaReporting(unittest.TestCase):
         out2 = json.loads(gates2.sol_plan(
             {"gate": "plan", "goal": "g", "plan": "p", "files": [], "risks": "", "excerpts": ""}
         ))
-        self.assertEqual(out2["judge_tier"], "sol")
+        self.assertEqual(out2["judge_alias"], "sol")
         self.assertFalse(out2["sol_unavailable"])
         self.assertFalse(out2["fallback_used"])
 
@@ -4149,7 +4216,7 @@ class TestSolBudgetUncapped(unittest.TestCase):
         out = json.loads(gates.sol_plan(
             {"gate": "plan", "goal": "g", "plan": "p", "files": [], "risks": "", "excerpts": ""}
         ))
-        self.assertEqual(out["judge_tier"], "sol", "uncapped gate must actually call Sol")
+        self.assertEqual(out["judge_alias"], "sol", "uncapped gate must actually call Sol")
         self.assertFalse(out["fallback_used"])
         self.assertEqual(out["fallback_reason"], "")
 
@@ -4197,7 +4264,7 @@ class TestMonthlyAllowance(unittest.TestCase):
         lock = threading.Lock()
 
         def worker() -> None:
-            res = store.reserve_tier_slot("flint", 3)
+            res = store.reserve_alias_slot("flint", 3)
             with lock:
                 granted.append(bool(res["granted"]))
 
@@ -4212,15 +4279,15 @@ class TestMonthlyAllowance(unittest.TestCase):
     def test_cap_is_per_model_not_shared(self) -> None:
         store = OrchestrateStore(data_dir=self.tmp / "per_model")
         for _ in range(5):
-            store.reserve_tier_slot("flint", 5)
+            store.reserve_alias_slot("flint", 5)
         self.assertTrue(store.quota_status("flint", 5)["exhausted"])
         self.assertFalse(store.quota_status("beam", 5)["exhausted"],
                          "beam has its own 1000; flint's usage must not consume it")
 
     def test_month_rollover_resets_the_allowance(self) -> None:
         store = OrchestrateStore(data_dir=self.tmp / "rollover")
-        store.reserve_tier_slot("flint", 2, month="2026-12")
-        store.reserve_tier_slot("flint", 2, month="2026-12")
+        store.reserve_alias_slot("flint", 2, month="2026-12")
+        store.reserve_alias_slot("flint", 2, month="2026-12")
         self.assertTrue(store.quota_status("flint", 2, month="2026-12")["exhausted"])
         self.assertFalse(store.quota_status("flint", 2, month="2027-01")["exhausted"])
 
@@ -4228,12 +4295,12 @@ class TestMonthlyAllowance(unittest.TestCase):
         store = OrchestrateStore(data_dir=self.tmp / "overflow")
         provider = self._provider(store)
         cfg = {"delegation": {"backends": {"orchestrate": {
-            "free_tier_monthly_cap": {"flint": 1, "beam": 1},
-            "free_tier_cap_overflow": "deepseek",
+            "free_alias_monthly_cap": {"flint": 1, "beam": 1},
+            "free_alias_cap_overflow": "deepseek",
         }}}}
-        first = provider.route_task({"agent_role": "scout", "tier": "flint", "goal": "a"}, cfg)
+        first = provider.route_task({"agent_role": "scout", "alias": "flint", "goal": "a"}, cfg)
         self.assertEqual(first["model"], "recursive/flint-v1.1:free")
-        second = provider.route_task({"agent_role": "scout", "tier": "flint", "goal": "b"}, cfg)
+        second = provider.route_task({"agent_role": "scout", "alias": "flint", "goal": "b"}, cfg)
         self.assertEqual(second["model"], "deepseek/deepseek-v4.1-flash")
         self.assertIn("cap-overflow", second["label"])
 
@@ -4241,19 +4308,19 @@ class TestMonthlyAllowance(unittest.TestCase):
         store = OrchestrateStore(data_dir=self.tmp / "refuse")
         provider = self._provider(store)
         cfg = {"delegation": {"backends": {"orchestrate": {
-            "free_tier_monthly_cap": {"flint": 1},
-            "free_tier_cap_overflow": "refuse",
+            "free_alias_monthly_cap": {"flint": 1},
+            "free_alias_cap_overflow": "refuse",
         }}}}
-        provider.route_task({"agent_role": "scout", "tier": "flint", "goal": "a"}, cfg)
+        provider.route_task({"agent_role": "scout", "alias": "flint", "goal": "a"}, cfg)
         with self.assertRaises(DelegationRouteError) as cm:
-            provider.route_task({"agent_role": "scout", "tier": "flint", "goal": "b"}, cfg)
+            provider.route_task({"agent_role": "scout", "alias": "flint", "goal": "b"}, cfg)
         self.assertIn("exhausted", str(cm.exception))
 
     def test_budget_command_shows_monthly_headroom(self) -> None:
         store = OrchestrateStore(data_dir=self.tmp / "cmd")
         cmd = OrchestrateCommand(store=store, get_settings=lambda: load_settings(
             {"delegation": {"backends": {"orchestrate": {
-                "free_tier_monthly_cap": {"flint": 1000, "beam": 1000}}}}}
+                "free_alias_monthly_cap": {"flint": 1000, "beam": 1000}}}}}
         ), health=BasaltHealthMonitor())
         out = cmd.handle("budget", conversation_id="c")
         self.assertIn("flint: 0/1000", out)
@@ -4501,24 +4568,24 @@ class TestGateScope(unittest.TestCase):
         """An installation still on the old `scout: beam` default must be told, not silently stuck."""
         with self.assertWarns(UserWarning) as caught:
             settings = load_settings({"delegation": {"backends": {"orchestrate": {
-                "offline_role_tiers": {"scout": "beam"},
+                "offline_role_aliases": {"scout": "beam"},
             }}}})
         self.assertIn("scout", str(caught.warning))
         # The override is still honoured — we warn, we do not override the operator.
-        self.assertEqual(settings.offline_role_tiers["scout"], "beam")
+        self.assertEqual(settings.offline_role_aliases["scout"], "beam")
 
     def test_default_offline_mapping_prefers_solar_over_flint(self) -> None:
-        """The shipped default: Basalt-class roles go to the free tier with the bigger window.
+        """The shipped default: Basalt-class roles go to the free alias with the bigger window.
 
         solar (524k) and flint (262k) are the same free, text-only intelligence class, so the tie
         breaks on context: on a long research sweep the difference is one compaction versus three.
         flint remains configured as the second fallback, which is asserted separately.
         """
-        defaults = load_settings(None).offline_role_tiers
+        defaults = load_settings(None).offline_role_aliases
         for role in ("scout", "worker", "coder"):
             self.assertEqual(defaults[role], "solar", f"{role} should prefer solar")
         self.assertEqual(defaults["thinker"], "beam")
-        # The strongest roles still drop to beam, never to a 262k/524k free tier.
+        # The strongest roles still drop to beam, never to a 262k/524k free alias.
         self.assertEqual(defaults["specialist"], "beam")
         self.assertEqual(defaults["reviewer"], "beam")
 
@@ -4528,9 +4595,9 @@ class TestGateScope(unittest.TestCase):
 
         settings = load_settings(None)
         # Only flint configured (solar absent) -> flint must still be selected.
-        tiers = {"flint": {"name": "flint", "provider": "commandcode"}}
-        picked = OrchestrateDelegationProvider(health=None)._pick_offline_tier(
-            "scout", settings, tiers)
+        aliases = {"flint": {"name": "flint", "provider": "commandcode"}}
+        picked = OrchestrateDelegationProvider(health=None)._pick_offline_alias(
+            "scout", settings, aliases)
         self.assertEqual(picked, "flint")
 
     def test_index_hidden_by_worktree_cannot_commit_an_unreviewed_version(self) -> None:
@@ -4576,8 +4643,17 @@ class TestGateScope(unittest.TestCase):
         (repo / "app.py").write_text("x = 2  # approved\n", encoding="utf-8")
 
         # The worktree-vs-HEAD fingerprint still matches the release...
-        _, live = gitstate.compute_diff_fingerprint(str(repo))
-        self.assertEqual(live, snap.fingerprint, "precondition: the fingerprint is unchanged")
+        #
+        # Compare against the SAME quantity the release stores: `collect_snapshot().fingerprint`
+        # hashes the captured diff text. `compute_diff_fingerprint` answers a different question
+        # (a tree-level hash) and is retained only as the snapshot's internal consistency probe, so
+        # asserting on it here would be comparing two unrelated values.
+        live_snap = gitstate.collect_snapshot(
+            str(repo), max_diff_chars=load_settings(None).max_diff_chars
+        )
+        self.assertIsNotNone(live_snap)
+        self.assertEqual(live_snap.fingerprint, snap.fingerprint,
+                         "precondition: the worktree fingerprint is unchanged")
 
         # ...but the commit must be refused because the index carries other content.
         blocked = self.runtime.on_pre_tool_call(
@@ -4819,7 +4895,7 @@ class TestGateScope(unittest.TestCase):
     def test_monthly_cap_disk_failure_does_not_break_dispatch(self) -> None:
         """A locked/unwritable budget file must not become a total dispatch outage.
 
-        ``reserve_tier_slot`` raises PermissionError after retrying; that used to escape
+        ``reserve_alias_slot`` raises PermissionError after retrying; that used to escape
         ``_apply_monthly_cap`` and fail the whole route, so a bookkeeping problem stopped all work.
         """
         from orchestrate.health import ProbeResult
@@ -4829,8 +4905,8 @@ class TestGateScope(unittest.TestCase):
                 "backend": "orchestrate",
                 "backends": {
                     "orchestrate": {
-                        "free_tier_monthly_cap": {"flint": 5},
-                        "free_tier_cap_overflow": "deepseek",
+                        "free_alias_monthly_cap": {"flint": 5},
+                        "free_alias_cap_overflow": "deepseek",
                     }
                 },
             }
@@ -4840,11 +4916,11 @@ class TestGateScope(unittest.TestCase):
             url="x", online=False, status_code=None, latency_ms=1, checked_at=0.0, error="off"
         )
         store = mock.MagicMock()
-        store.reserve_tier_slot.side_effect = PermissionError("budget.json is locked")
+        store.reserve_alias_slot.side_effect = PermissionError("budget.json is locked")
         provider = OrchestrateDelegationProvider(health=health, quota=store)
 
-        # Must NOT raise: the free tier is still usable, the cap is simply unenforced for now.
-        # Asserted on the TIER, not a model id: which free tier wins the offline reroute is a
+        # Must NOT raise: the free alias is still usable, the cap is simply unenforced for now.
+        # Asserted on the ALIAS, not a model id: which free alias wins the offline reroute is a
         # separate policy (solar, then flint) and this test is about a bookkeeping failure.
         r = provider.route_task({"agent_role": "coder", "goal": "do work"}, cfg)
         self.assertEqual(r["label"].split(":")[0], "solar")
@@ -4937,23 +5013,23 @@ class TestGateScope(unittest.TestCase):
     def test_budget_reset_preserves_monthly_quota_usage(self) -> None:
         """`/orchestrate budget reset` must NOT zero the provider-side monthly quota counters.
 
-        reset_budget rebuilt the payload without `tier_requests_month`, so a routine Sol-counter
+        reset_budget rebuilt the payload without `alias_requests_month`, so a routine Sol-counter
         reset silently put flint/beam back to 0/1000 and the next 1000 requests overshot the real
         provider quota. It is not a spend counter; it mirrors what the provider has already metered.
         """
         store = OrchestrateStore(data_dir=str(self.tmp / "budget_store"))
-        store.reserve_tier_slot("flint", 1000)
-        store.reserve_tier_slot("flint", 1000)
+        store.reserve_alias_slot("flint", 1000)
+        store.reserve_alias_slot("flint", 1000)
         before = store.quota_status("flint", 1000)
         self.assertEqual(before["used"], 2)
 
-        store.reset_budget(include_tiers=False)
+        store.reset_budget(include_aliases=False)
 
         after = store.quota_status("flint", 1000)
         self.assertEqual(after["used"], 2, "monthly quota usage must survive a budget reset")
 
         # Even the fuller reset must not touch it: only an explicit month rollover should.
-        store.reset_budget(include_tiers=True)
+        store.reset_budget(include_aliases=True)
         self.assertEqual(store.quota_status("flint", 1000)["used"], 2)
 
     def test_clustered_short_push_flags_are_refused(self) -> None:
@@ -4996,13 +5072,13 @@ class TestGateScope(unittest.TestCase):
         # A benign short flag cluster (`-q` quiet, `-v` verbose) is still allowed.
         self.assertIsNone(rules.push_authorization_problem("git push -qv origin main", repo_s, head))
 
-    def test_sol_tier_cannot_be_reached_through_a_role(self) -> None:
-        """The subagent-Sol ban must hold for role maps and default_tier, not just `tier='sol'`.
+    def test_sol_alias_cannot_be_reached_through_a_role(self) -> None:
+        """The subagent-Sol ban must hold for role maps and default_alias, not just `alias='sol'`.
 
-        Only the explicit-tier path was guarded, so `role_default_tiers: {specialist: sol}` routed
+        Only the explicit-alias path was guarded, so `role_default_aliases: {specialist: sol}` routed
         gpt-6.2-sol to a subagent.
         """
-        tiers = [
+        aliases = [
             {"name": "flint", "provider": "commandcode", "model": "recursive/flint-v1.1:free"},
             {"name": "sol", "provider": "openai-codex", "model": "gpt-6.2-sol"},
         ]
@@ -5011,7 +5087,7 @@ class TestGateScope(unittest.TestCase):
         provider = OrchestrateDelegationProvider(health=health)
 
         cfg = {"delegation": {"backend": "orchestrate", "backends": {"orchestrate": {
-            "tiers": tiers, "role_default_tiers": {"specialist": "sol"},
+            "aliases": aliases, "role_default_aliases": {"specialist": "sol"},
         }}}}
         with self.assertRaises(DelegationRouteError):
             provider.route_task({"agent_role": "specialist", "goal": "x"}, cfg)
@@ -5116,52 +5192,52 @@ class TestGateScope(unittest.TestCase):
         # --- delegation: the overflow target is metered ----------------------------------
         calls: list[str] = []
 
-        def reserve(tier: str, cap: int, period: str = "month") -> dict:
+        def reserve(alias: str, cap: int, period: str = "month") -> dict:
             # `period` is part of the real signature: flint and beam are capped PER DAY, so the
             # dispatch path must be able to ask for a day window or it silently books a day's usage
             # into a month's bucket.
-            calls.append(tier)
-            granted = tier != "flint"
-            return {"granted": granted, "tier": tier, "month": "2026-12", "bucket": "2026-12",
+            calls.append(alias)
+            granted = alias != "flint"
+            return {"granted": granted, "alias": alias, "month": "2026-12", "bucket": "2026-12",
                     "period": period, "used": 1, "cap": cap, "resets": "2026-13-01"}
 
         store = mock.MagicMock()
-        store.reserve_tier_slot.side_effect = reserve
+        store.reserve_alias_slot.side_effect = reserve
         prov = OrchestrateDelegationProvider(health=BasaltHealthMonitor(), quota=store)
         prov._health.check = lambda *a, **k: __import__(
             "orchestrate.health", fromlist=["ProbeResult"]
         ).ProbeResult(url="x", online=False, status_code=None, latency_ms=1,
                       checked_at=0.0, error="off")
         cfg = {"delegation": {"backend": "orchestrate", "backends": {"orchestrate": {
-            "tiers": [{"name": "flint", "provider": "c", "model": "f"},
+            "aliases": [{"name": "flint", "provider": "c", "model": "f"},
                       {"name": "beam", "provider": "c", "model": "b"}],
-            "free_tier_monthly_cap": {"flint": 1, "beam": 100},
-            "free_tier_cap_overflow": "beam"}}}}
+            "free_alias_monthly_cap": {"flint": 1, "beam": 100},
+            "free_alias_cap_overflow": "beam"}}}}
         prov.route_task({"agent_role": "coder", "goal": "t"}, cfg)
-        self.assertIn("beam", calls, "the overflow tier must also be reserved")
+        self.assertIn("beam", calls, "the overflow alias must also be reserved")
 
-        # --- delegation: refuse an image when no tier can accept one ---------------------
+        # --- delegation: refuse an image when no alias can accept one ---------------------
         from orchestrate.delegation import DelegationRouteError
 
         cfg_tonly = {"delegation": {"backend": "orchestrate", "backends": {"orchestrate": {
-            "tiers": [{"name": "flint", "provider": "c", "model": "f", "supports_vision": False}]}}}}
+            "aliases": [{"name": "flint", "provider": "c", "model": "f", "supports_vision": False}]}}}}
         with self.assertRaises(DelegationRouteError):
             OrchestrateDelegationProvider(health=BasaltHealthMonitor()).route_task(
-                {"tier": "flint", "goal": "img", "vision_required": True}, cfg_tonly
+                {"alias": "flint", "goal": "img", "vision_required": True}, cfg_tonly
             )
 
         # --- settings: cap merge, block extraction, window, bool coercion ----------------
         from orchestrate.settings import load_settings as _ls
 
-        self.assertEqual(_ls({"free_tier_monthly_cap": {"flint": 250}}).free_tier_monthly_cap["beam"], 1000)
+        self.assertEqual(_ls({"free_alias_monthly_cap": {"flint": 250}}).free_alias_monthly_cap["beam"], 1000)
         self.assertEqual(
-            _ls({"free_tier_monthly_cap": {"flint": "1000 req"}}).free_tier_monthly_cap["flint"], 1000,
+            _ls({"free_alias_monthly_cap": {"flint": "1000 req"}}).free_alias_monthly_cap["flint"], 1000,
             "an unparseable cap must keep the default, not become unmetered",
         )
-        self.assertEqual(_ls({"free_tier_monthly_cap": {"flint": 50}}).free_tier_monthly_cap["flint"], 50)
+        self.assertEqual(_ls({"free_alias_monthly_cap": {"flint": 50}}).free_alias_monthly_cap["flint"], 50)
         self.assertEqual(
             _ls({"local_context_window": 131072,
-                 "tiers": [{"name": "qwen4", "model": "m", "context_length": 131072}]}).local_context_window,
+                 "aliases": [{"name": "qwen4", "model": "m", "context_length": 131072}]}).local_context_window,
             131072,
         )
         self.assertFalse(_ls({"enabled_by_default": "false"}).enabled_by_default)
@@ -5188,8 +5264,8 @@ class TestGateScope(unittest.TestCase):
         """Status must name the real reroute map while Basalt is down.
 
         It used to print a hardcoded 'OFFLINE -> Beam/Flint' string, which went stale as soon as
-        the ladder was re-tiered (scout moved from Beam to Flint) and never reflected an
-        `offline_role_tiers` override. The user saw 'Beam/Flint' and could not tell what would
+        the ladder was re-aliased (scout moved from Beam to Flint) and never reflected an
+        `offline_role_aliases` override. The user saw 'Beam/Flint' and could not tell what would
         actually be used.
         """
         from orchestrate.commands import OrchestrateCommand
@@ -5209,10 +5285,10 @@ class TestGateScope(unittest.TestCase):
         self.assertNotIn("Beam/Flint", out)
         self.assertNotIn("OFFLINE -> Beam", out)
 
-        # Every role->tier the router will really use is named.
+        # Every role->alias the router will really use is named.
         self.assertIn("Basalt offline reroutes:", out)
-        for role, tier in (settings.offline_role_tiers or {}).items():
-            self.assertIn(f"{role} -> {tier}", out)
+        for role, alias in (settings.offline_role_aliases or {}).items():
+            self.assertIn(f"{role} -> {alias}", out)
 
         # scout must be shown on flint, not beam — the exact drift the user hit.
         self.assertIn("scout -> solar", out)
@@ -5221,7 +5297,7 @@ class TestGateScope(unittest.TestCase):
         # And the two counters are labelled so they cannot be read as contradicting.
         self.assertIn("Dispatches (lifetime):", out)
         # The line now names the unit it counts (API requests, not dispatches) — see
-        # test_cli_and_dashboard_report_the_same_free_tier_usage for why that distinction matters.
+        # test_cli_and_dashboard_report_the_same_free_alias_usage for why that distinction matters.
         # flint and beam are capped PER DAY, so the label is "today"; a monthly label was the bug.
         self.assertIn("API requests today", out)
 
@@ -5248,8 +5324,8 @@ class TestGateScope(unittest.TestCase):
         out = cmd.handle("probe", conversation_id="c-probe")
         self.assertIn("Basalt OFFLINE", out)
         self.assertIn("Effective offline routes:", out)
-        for role, tier in (settings.offline_role_tiers or {}).items():
-            self.assertIn(f"{role}->{tier}", out)
+        for role, alias in (settings.offline_role_aliases or {}).items():
+            self.assertIn(f"{role}->{alias}", out)
 
     def test_legacy_readonly_commands_config_warns_instead_of_failing(self) -> None:
         """An existing config with the removed allowlist must still load, loudly."""
@@ -5292,25 +5368,25 @@ class TestEscalationRealPayloads(unittest.TestCase):
             parent_session_id="p1", child_subagent_id="sa-1", child_session_id="c1",
             child_role="scout", child_status="failed",
         )
-        tier, escalated = tracker.resolve_route(
+        alias, escalated = tracker.resolve_route(
             session_id="p1", conversation_id="p1",
-            task={"goal": "map files"}, requested_tier="qwen4", role_hint="scout",
+            task={"goal": "map files"}, requested_alias="qwen4", role_hint="scout",
         )
         self.assertTrue(escalated, "a failed child must escalate its retry")
         # qwen4 -> beam is one rung now. flint is an ALTERNATIVE to qwen4, not a rung, so promoting
-        # a failed local task INTO it would re-run the same intelligence class on a metered tier.
-        self.assertEqual(tier, "beam")
+        # a failed local task INTO it would re-run the same intelligence class on a metered alias.
+        self.assertEqual(alias, "beam")
 
-    def test_unknown_tier_does_not_jump_to_the_top(self) -> None:
+    def test_unknown_alias_does_not_jump_to_the_top(self) -> None:
         from orchestrate.telemetry import TaskEscalationTracker, TelemetryConfig, TelemetryLedger
 
         cfg = TelemetryConfig(data_dir=self.tmp / "j")
         ledger = TelemetryLedger(cfg)
         self.addCleanup(ledger.close)
         tracker = TaskEscalationTracker(cfg, ledger)
-        # A bare role name must resolve through its default tier, never the ladder's end.
-        self.assertEqual(tracker.next_tier("scout"), "beam")
-        self.assertIsNone(tracker.next_tier("deepseek"))
+        # A bare role name must resolve through its default alias, never the ladder's end.
+        self.assertEqual(tracker.next_alias("scout"), "beam")
+        self.assertIsNone(tracker.next_alias("deepseek"))
 
 
 class TestTelemetryHygiene(unittest.TestCase):
@@ -5412,7 +5488,7 @@ class AuditFollowUpTests(unittest.TestCase):
         """A daily cap reported from the monthly bucket said 0 used and NOT exhausted.
 
         Measured: after four reservations against cap=3, `quota_status` returned used=0,
-        exhausted=False. `_next_overflow_tier` trusts that, so it picked a tier that was already
+        exhausted=False. `_next_overflow_alias` trusts that, so it picked an alias that was already
         spent and the overflow reroute failed at the provider.
         """
         root = str(pathlib.Path(__file__).resolve().parent.parent)
@@ -5422,12 +5498,12 @@ class AuditFollowUpTests(unittest.TestCase):
 
         st = OrchestrateStore(data_dir=str(self.tmp))
         for _ in range(3):
-            st.reserve_tier_slot("flint", 3, period="day")
-        fourth = st.reserve_tier_slot("flint", 3, period="day")
+            st.reserve_alias_slot("flint", 3, period="day")
+        fourth = st.reserve_alias_slot("flint", 3, period="day")
         self.assertFalse(fourth["granted"], "the 4th reservation must be refused against a cap of 3")
 
         qs = st.quota_status("flint", 3, period="day")
-        self.assertEqual(qs["used"], 3, "a daily-capped tier must report its DAY usage")
+        self.assertEqual(qs["used"], 3, "a daily-capped alias must report its DAY usage")
         self.assertTrue(qs["exhausted"], "3/3 today is exhausted")
         self.assertEqual(st.quota_status("flint", 3, period="month")["used"], 0,
                          "the monthly window must not see the daily reservations")
@@ -5435,7 +5511,7 @@ class AuditFollowUpTests(unittest.TestCase):
     def test_corrupt_cap_counter_fails_closed(self) -> None:
         """An unreadable spent-count must not be read as ZERO.
 
-        `tier_requests_month: {"2026-12": {"flint": "1000+"}}` was read as 0, so a fresh 1000
+        `alias_requests_month: {"2026-12": {"flint": "1000+"}}` was read as 0, so a fresh 1000
         requests were granted and 999 reported remaining. Against a provider cap that spends quota
         the user does not have.
         """
@@ -5445,23 +5521,23 @@ class AuditFollowUpTests(unittest.TestCase):
         from orchestrate.store import OrchestrateStore
 
         st = OrchestrateStore(data_dir=str(self.tmp))
-        # The corrupt value must sit in the bucket this tier ACTUALLY reads. flint is capped per
-        # DAY, so writing `tier_requests_month` puts the junk somewhere nothing looks — the test
+        # The corrupt value must sit in the bucket this alias ACTUALLY reads. flint is capped per
+        # DAY, so writing `alias_requests_month` puts the junk somewhere nothing looks — the test
         # would then "pass" against fail-open behaviour because the read never happened at all.
         day = time.strftime("%Y-%m-%d")
         (self.tmp / "budget.json").write_text(
-            json.dumps({"tier_requests_day": {day: {"flint": "1000+"}}}), encoding="utf-8")
-        res = st.reserve_tier_slot("flint", 1000)
-        self.assertEqual(res["period"], "day", "flint is a daily-capped tier")
+            json.dumps({"alias_requests_day": {day: {"flint": "1000+"}}}), encoding="utf-8")
+        res = st.reserve_alias_slot("flint", 1000)
+        self.assertEqual(res["period"], "day", "flint is a daily-capped alias")
         self.assertFalse(res["granted"],
                          "an unreadable counter must assume the cap is spent, not reset it")
         self.assertGreaterEqual(res["used"], 1000)
 
-        # The same junk in the bucket a MONTHLY tier reads must also fail closed there.
+        # The same junk in the bucket a MONTHLY alias reads must also fail closed there.
         (self.tmp / "budget.json").write_text(
-            json.dumps({"tier_requests_month": {time.strftime("%Y-%m"): {"deepseek": "9e9+"}}}),
+            json.dumps({"alias_requests_month": {time.strftime("%Y-%m"): {"deepseek": "9e9+"}}}),
             encoding="utf-8")
-        res = st.reserve_tier_slot("deepseek", 500, period="month")
+        res = st.reserve_alias_slot("deepseek", 500, period="month")
         self.assertFalse(res["granted"], "unreadable must fail closed on any period")
 
     def test_non_finite_counters_degrade_instead_of_raising(self) -> None:
@@ -5649,8 +5725,28 @@ class ConfigRenderHarnessTests(unittest.TestCase):
         counts = json.loads(line[-1])
 
         self.assertGreaterEqual(counts["inputs"], 46, "aux inputs are not rendering")
-        self.assertGreaterEqual(counts["selects"], 22, "aux selects are not rendering")
+        # 21, not 22: the vision cell became a CLICKABLE PILL (R23) instead of a select, which is
+        # exactly the change the user asked for ("maybe make the vision/text bubbles a clickable
+        # toggle"). The floor tracks the real control set; the vision pill is asserted separately
+        # below so removing it cannot pass by simply lowering a number.
+        self.assertGreaterEqual(counts["selects"], 21, "aux selects are not rendering")
         self.assertGreaterEqual(counts["buttons"], 41, "aux buttons are not rendering")
+        # One toggle per alias row: vision (R23) AND route enable/disable. If the vision pill
+        # regresses, buttons fall back below this and the select count is not the only tripwire.
+        # Write the dump to a TEMP file, never into the repo: an earlier version of this test left
+        # a `cache_dump.html` behind, which showed up as an untracked file in `git status` and could
+        # be swept into a commit.
+        import tempfile
+        _dump = pathlib.Path(tempfile.mkdtemp(prefix="orch_dump_")) / "dump.html"
+        html_all = subprocess.run(["node", "tests/render_config.cjs"], cwd=str(repo),
+                                  capture_output=True, text=True,
+                                  env={**os.environ, "ORCH_CONFIG_DUMP": str(_dump)})
+        self.assertEqual(html_all.returncode, 0)
+        dump = _dump.read_text(encoding="utf-8", errors="replace")
+        self.assertIn("Click to toggle vision capability", dump,
+                      "the vision toggle pill must still render per alias")
+        self.assertIn("Click to toggle whether this route is enabled", dump,
+                      "the per-route enable/disable toggle must still render")
         self.assertEqual(counts["textareas"], 2, "textarea count changed unexpectedly")
         self.assertFalse(counts["leaks"], "undefined/NaN leaked into the rendered markup")
         for section in ("Routing", "Guardrails", "Telemetry", "Editing"):
@@ -5725,18 +5821,18 @@ class ConfigViewDefectTests(unittest.TestCase):
         self.assertEqual(len(re.findall(r"\bjsx\('(?:div|select|span)', \{\s*[^}]*?\n\s+children: \[", src)), 0,
                          "a single-child jsx() was given a literal children array; use jsxs()")
 
-    def test_the_cap_label_names_the_per_tier_window(self) -> None:
+    def test_the_cap_label_names_the_per_alias_window(self) -> None:
         """The cap column said "Monthly cap" while flint/beam are capped PER DAY.
 
-        The payload carries `free_tier_cap_period` and ConfigView never read it, so live data was
+        The payload carries `free_alias_cap_period` and ConfigView never read it, so live data was
         labelled with the wrong unit — the same class of error as the monthly-bucket accounting bug.
         """
         src = self._src()
-        self.assertIn("free_tier_cap_period", src,
+        self.assertIn("free_alias_cap_period", src,
                       "ConfigView must read the cap window from the payload")
         self.assertIn("hasDailyCap", src, "the label must switch on the window")
         self.assertNotIn("children: 'Monthly cap' }),", src,
-                         "an unconditional 'Monthly cap' label misreports a per-day tier")
+                         "an unconditional 'Monthly cap' label misreports a per-day alias")
 
 if __name__ == "__main__":
     unittest.main()

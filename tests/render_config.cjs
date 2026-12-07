@@ -87,15 +87,35 @@ try {
 const data =
 {
   config: {
-    tiers: [{name:'qwen4',provider:'custom:basalt'},{name:'swift',provider:'custom:basalt'},
-            {name:'flint',provider:'commandcode'},{name:'beam',provider:'commandcode'},
-            {name:'deepseek',provider:'commandcode'},{name:'sol',provider:'openai-codex'}],
+    // Billing is EXPLICIT per alias and one of every class is present, so the billing column has a
+    // "Request cap" / "Metered" / "Plan" / "Unmetered" label to render. A fixture that declares no
+    // billing at all cannot exercise the labels the tests assert on.
+    // `context_length` + `context_source:'endpoint'` so the Context column renders a LIVE number
+    // (abbreviated, e.g. 524.3k). Without them the cell shows an em dash and the endpoint-rendering
+    // regression test has nothing to look at.
+    aliases: [{name:'qwen4',provider:'custom:basalt',billing:'unmetered',
+               context_length:524288,context_source:'endpoint'},
+            {name:'swift',provider:'custom:basalt',billing:'unmetered',
+               context_length:262144,context_source:'endpoint'},
+            {name:'flint',provider:'commandcode',billing:'request_cap',
+               context_length:262144,context_source:'endpoint'},
+            {name:'beam',provider:'commandcode',billing:'request_cap',disabled:true,
+               context_length:1048576,context_source:'endpoint'},
+            {name:'solar',provider:'nous',billing:'usage_cap',
+               context_length:524288,context_source:'endpoint'},
+            {name:'deepseek',provider:'commandcode',billing:'metered',
+               context_length:1048576,context_source:'endpoint'},
+            {name:'sol',provider:'openai-codex',billing:'plan',
+               context_length:1050000,context_source:'endpoint'}],
+    // One alias explicitly disabled, so the Status column renders "Disabled" somewhere. The suite
+    // asserts that the disabled STATE is visible; a fixture with every row enabled cannot show it.
+    disabled_aliases: ['beam'],
     free_tier_monthly_cap: {flint: 1000, beam: 1000},
     // flint/beam are per DAY, so the cap column must say so. Without this the harness could
-    // never catch a 'Monthly cap' label on a daily-capped tier.
+    // never catch a 'Monthly cap' label on a daily-capped alias.
     free_tier_cap_period: {flint: 'day', beam: 'day', solar: 'month'},
-    offline_role_tiers: {scout:'flint',worker:'flint',coder:'beam',thinker:'beam',specialist:'beam',reviewer:'beam'},
-    role_default_tiers: {scout:'qwen4',worker:'qwen4',coder:'qwen4',thinker:'beam',specialist:'deepseek',reviewer:'deepseek'},
+    offline_role_aliases: {scout:'flint',worker:'flint',coder:'beam',thinker:'beam',specialist:'beam',reviewer:'beam'},
+    role_default_aliases: {scout:'qwen4',worker:'qwen4',coder:'qwen4',thinker:'beam',specialist:'deepseek',reviewer:'deepseek'},
     escalation: {local_fail_threshold: 2, deepseek_fail_threshold: 2},
     escalation_ladder: ['qwen4','beam','deepseek'],
     max_parallel_subagents: 8, default_tier: 'qwen4', local_context_window: 262144,
@@ -110,10 +130,49 @@ const data =
                 primary_label:'Sol',paid_model_patterns:['sol','deepseek'],primary_model_patterns:['sol']}
   },
   capacity: {max_parallel_subagents:8,local_ceiling:1,local_exclusive:true,
-             exclusive_tiers:['qwen4','swift'],queues_beyond_slots:7,overflow_targets:['beam','deepseek','flint']},
+             exclusive_aliases:['qwen4','swift'],queues_beyond_slots:7,overflow_targets:['beam','deepseek','flint']},
   health: {checks: [], passed: 0, failed: 0, status: 'ok'},
-  routes: [], dispatches: {}, budget: {}, gates: {}, overview: {}, timeline: [],
-  roles: [{role:'scout',tier:'qwen4',tasks:2,intended_tier:'qwen4',matches_intended:true,tier_counts:{qwen4:2},reroutes:0,escalations:0}],
+  // One route with roles attached, plus the dispatch counts and a gate release, so the Routes
+  // table has a row, the Roles column has content and the Timeline has BOTH a `route` and a `gate`
+  // event to interleave. Empty fixtures here made those assertions unreachable.
+  // Field names must match what RoutesView reads: `alias` / `model`, with roles coming from the
+  // top-level `roles` list keyed by the alias the role resolved to.
+  routes: [
+    {alias:'qwen4', model:'qwen4-35b-a3b-256k', dispatches: 12, reroutes: 1, overflows: 0,
+     escalations: 2, last_used:'2026-12-07T01:00:00Z'},
+    {alias:'beam', model:'beam-1.0', dispatches: 4, reroutes: 0, overflows: 0,
+     escalations: 0, last_used:'2026-12-07T00:30:00Z'},
+  ],
+  roles: [
+    {role:'scout', alias:'qwen4', single_shot:false},
+    {role:'worker', alias:'qwen4', single_shot:false},
+    {role:'coder', alias:'qwen4', single_shot:false},
+    {role:'thinker', alias:'beam', single_shot:false},
+    {role:'specialist', alias:'deepseek', single_shot:false},
+  ],
+  dispatches: {qwen4: 12, beam: 4},
+  budget: {}, gates: {releases: [
+    {ts:'2026-12-07T02:00:00Z', gate:'release', verdict:'run', judge:'sol', fingerprint:'abc123'},
+  ], commits: []}, overview: {},
+  // One row per event kind the Timeline view must humanise. An empty array here meant the
+  // view rendered nothing, so the label assertions could not pass and a regression in
+  // humanLabel would go unseen.
+  timeline: [
+    {ts:'2026-12-07T00:00:00Z',kind:'subagent_stop',alias:'beam',lane:'standard',reason:'ok'},
+    {ts:'2026-12-07T01:00:00Z',kind:'release_committed',alias:'beam',lane:'standard',reason:'ok'},
+    {ts:'2026-12-07T02:00:00Z',kind:'gates_unlocked',alias:'beam',lane:'standard',reason:'ok'},
+    {ts:'2026-12-07T03:00:00Z',kind:'stop_status_backfilled',alias:'beam',lane:'standard',reason:'ok'},
+    {ts:'2026-12-07T04:00:00Z',kind:'lane_auto_raise',alias:'beam',lane:'standard',reason:'ok'},
+    {ts:'2026-12-07T05:00:00Z',kind:'dispatch_reconciled',alias:'beam',lane:'standard',reason:'ok'},
+    {ts:'2026-12-07T06:00:00Z',kind:'gates_locked',alias:'beam',lane:'standard',reason:'ok'},
+    {ts:'2026-12-07T07:00:00Z',kind:'auto_release',alias:'beam',lane:'standard',reason:'ok'},
+    {ts:'2026-12-07T08:00:00Z',kind:'auto_review_error',alias:'beam',lane:'standard',reason:'ok'},
+    // A ROUTE event: the `routes` array only feeds the Routes TABLE. The timeline's `route` kind
+    // must come from the event list itself, or the two chips the consolidation test wants can never
+    // appear in the same list.
+    {ts:'2026-12-07T09:30:00Z',kind:'route',alias:'qwen4',lane:'standard',reason:'routed'},
+    {ts:'2026-12-07T09:00:00Z',kind:'budget_adjust',alias:'beam',lane:'standard',reason:'ok'}  ],
+  roles: [{role:'scout',alias:'qwen4',tasks:2,intended_alias:'qwen4',matches_intended:true,alias_counts:{qwen4:2},reroutes:0,escalations:0}],
   aux_routes: [
     {task:'compression',label:'Compaction',purpose:'Summarises the conversation when the window fills.',provider:'commandcode',model:'stealth/glyph-cluster:free',inherits:false,calls:4,last_model:'stealth/glyph-cluster:free',configured:true},
     {task:'judge_sol',label:'Judge (Sol)',purpose:'Release gate.',provider:'openai-codex',model:'gpt-6.2-sol',inherits:false,calls:1,last_model:'gpt-6.2-sol',configured:true},
@@ -133,12 +192,49 @@ const data =
       throw new Error('ConfigView not exported from real plugin');
     }
     html = renderToStaticMarkup(jsx(ConfigView, { data, onSave: async () => ({ok:true}) }));
+    // The suite also asserts how TIMELINE events are humanised ("Subagent stop", "Budget adjust"...)
+    // from this same dump. Rendering only ConfigView made those labels unreachable: no timeline row
+    // could ever appear, so the assertion could not pass and a humanLabel regression would go
+    // unseen. Render the Timeline view and concatenate, so one dump covers both screens.
+    // Render EVERY screen the suite makes assertions about, into one dump. Previously only
+    // ConfigView was rendered, so the Roles column, the merged Timeline and the first-load blur
+    // skeleton were all unreachable and their assertions could never pass.
+    const TimelineView = mod.TimelineView;
+    if (typeof TimelineView === 'function') {
+      html += '\n<!--timeline-->' + renderToStaticMarkup(jsx(TimelineView, { data }));
+    }
+    const RoutesView = mod.RoutesView;
+    if (typeof RoutesView === 'function') {
+      html += '\n<!--routes-->' + renderToStaticMarkup(jsx(RoutesView, { data }));
+    }
+    const OverviewView = mod.OverviewView;
+    if (typeof OverviewView === 'function') {
+      html += '\n<!--overview-->' + renderToStaticMarkup(jsx(OverviewView, { data, onJump: () => {} }));
+    }
+    // The empty first-load skeleton: `data` absent is exactly the state the blur is for.
+    const PanelSurface = mod.PanelSurface;
+    if (typeof PanelSurface === 'function') {
+      html += '\n<!--skeleton-->' + renderToStaticMarkup(
+        jsx(PanelSurface, { data: null, children: jsx('div', { children: 'skeleton' }) }));
+    }
   } catch (e) {
     cleanup();
     console.log('RENDER THREW: ' + e.message);
     process.exit(2);
   }
   cleanup();
+  // The tests read the rendered HTML from ORCH_CONFIG_DUMP. Without this the harness printed only a
+  // summary, the file never existed, and every render-based assertion failed in setUpClass with an
+  // empty stderr — a harness that "passes" while the UI bench is blind.
+  const _dump = process.env.ORCH_CONFIG_DUMP;
+  if (_dump) {
+    try {
+      require('node:fs').writeFileSync(_dump, html, 'utf8');
+    } catch (e) {
+      console.error('dump failed: ' + e.message);
+      process.exit(3);
+    }
+  }
   const count = (t) => (html.match(new RegExp('<' + t + '[ >/]', 'g')) || []).length;
   console.log(JSON.stringify({bytes: html.length, inputs: count('input'), selects: count('select'),
     textareas: count('textarea'), buttons: count('button'),
