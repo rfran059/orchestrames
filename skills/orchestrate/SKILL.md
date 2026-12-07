@@ -37,6 +37,36 @@ Before every turn and before any local (`qwen4`/`swift`) dispatch, the plugin pr
 - **When Basalt is ONLINE:** `scout`, `worker`, and `coder` all run locally (up to 8 assigned, but ONE slot, so they queue). Scout/worker get read-only research and explicitly mapped edits; coder takes ordinary multi-turn coding, tests, and lint/build fixes. Flint is the local model's OVERFLOW, not a specialty alias — it carries this same work only when Basalt is offline or full. Hand open-ended architecture and cross-module reasoning to `thinker` (Beam).
 - **When Basalt is OFFLINE:** Basalt-class roles land on **Flint** (`scout`/`worker`/`coder`, 262k ctx), the same intelligence class and the same context as the local model. Keep **Beam** (`thinker`, 1M) for what genuinely needs it: long-context synthesis, multi-file refactors, cross-module reasoning. Never route cheap research or mapped edits to Beam. `offline_role_aliases` can override this map; run `/orchestrate probe` to see the routes actually in force.
 
+## Verifying a routing/capacity claim
+
+`_local_ceiling` reads an explicit per-alias `channels`, then a HARD `swift1_channels` ceiling for
+swift only, then the endpoint. qwen4 is deliberately NOT pinned: it serves 1..8 dynamically, so a
+hard pin would throttle a 4-slot engine. `/props total_slots` is ONE number broadcast to every
+Basalt alias, so removing the swift ceiling silently gives swift qwen4's lane count. When adding a
+ceiling test, build the config the plugin SHIPS (no `channels` overrides) — tests that hand-pass
+`channels=N` never exercise the production shape and cannot catch a leaked ceiling.
+
+## Gate checks are per-verb, not per-command
+
+A command can be BOTH a commit and a push (`git commit && git push`). The gate must run the commit
+checks whenever the command commits and the push checks whenever it pushes. Branching on `is_push`
+alone makes every commit-side check bypassable with `&&`.
+
+## A review must cover, or fingerprint, everything in the tree
+
+`collect_snapshot`'s `combined` text is both the judge's input AND the release-fingerprint input.
+Anything summarised out of that text (large files, omitted untracked entries) must still contribute a
+digest to it, or editing that content leaves the release fingerprint bit-identical and the commit gate
+compares equal.
+
+## Dead guards read as real
+
+Check that a guard's value is not hard-wired before trusting it. `store.is_unlocked()` returns False
+unconditionally — use `is_conv_unlocked(conv_id)`. A module constant nobody references (e.g. a
+`_MIN_ADMISSION_TTL_S` that was deleted) documents a guarantee the code deliberately does not make.
+Prove each guard non-vacuous by mutation; if the mutation is NOT caught, either the guard is redundant
+or the test asserts the wrong thing (a fake SHA can make a test pass for the wrong reason).
+
 ## What this plugin cannot do (read before trusting the gate)
 
 - **A green suite in your working directory is not a green suite.** Tests here add `ROOT.parent` to
