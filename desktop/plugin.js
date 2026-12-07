@@ -35,11 +35,11 @@ function dotColor(health) {
   return 'var(--muted-foreground, #71717a)'
 }
 
-function OrchestrateStatusChip({ ctx }) {
+function OrchestrateStatusChip({ ctx, data }) {
   const [windowMode, setWindowMode] = useState('session')
   const [pinned, setPinned] = useState(false)
   const [hovered, setHovered] = useState(false)
-  const [snapshots, setSnapshots] = useState({ session: null, '24h': null })
+  const [snapshots, setSnapshots] = useState(data ? { session: data, '24h': data } : { session: null, '24h': null })
   const [error, setError] = useState(null)
   const closeTimerRef = useRef(null)
 
@@ -277,6 +277,7 @@ function OrchestrateStatusChip({ ctx }) {
                     jsx('th', { style: thStyle, children: 'Cache R' }),
                     jsx('th', { style: thStyle, children: 'Cache W' }),
                     jsx('th', { style: thStyle, children: 'Out' }),
+                    jsx('th', { style: thStyle, children: 'Requests' }),
                     jsx('th', { style: thStyle, children: 'Tasks' }),
                   ],
                 }),
@@ -286,7 +287,7 @@ function OrchestrateStatusChip({ ctx }) {
                   routes.length === 0
                     ? jsx('tr', {
                         children: jsx('td', {
-                          colSpan: 6,
+                          colSpan: 7,
                           style: {
                             padding: '12px 6px',
                             textAlign: 'center',
@@ -329,6 +330,7 @@ function OrchestrateStatusChip({ ctx }) {
                                 jsx('td', { style: tdStyle, children: fmtTokens(r.cache_read) }),
                                 jsx('td', { style: tdStyle, children: fmtTokens(r.cache_write) }),
                                 jsx('td', { style: tdStyle, children: fmtTokens(r.out) }),
+                                jsx('td', { style: tdStyle, children: r.calls ? fmtTokens(r.calls) : '—' }),
                                 jsx('td', {
                                   style: tdStyle,
                                   children: r.tasks_total ? `${r.tasks_ok}/${r.tasks_total}` : '—',
@@ -348,6 +350,7 @@ function OrchestrateStatusChip({ ctx }) {
                               jsx('td', { style: tdStyle, children: fmtTokens(totals.cache_read) }),
                               jsx('td', { style: tdStyle, children: fmtTokens(totals.cache_write) }),
                               jsx('td', { style: tdStyle, children: fmtTokens(totals.out) }),
+                              jsx('td', { style: tdStyle, children: fmtTokens(routes.reduce((a, r) => a + (Number(r.calls) || 0), 0)) }),
                               jsx('td', { style: tdStyle, children: '—' }),
                             ],
                           },
@@ -416,7 +419,7 @@ function OrchestrateStatusChip({ ctx }) {
 const TAB_ID = 'orchestrate'
 const TAB_POLL_MS = 15000
 
-// Roles the router knows. Kept in sync with _aggregate.ROLE_TIERS; a name here that the backend does
+// Roles the router knows. Kept in sync with _aggregate.ROLE_ALIASES; a name here that the backend does
 // not validate would be refused on save, and one missing here would be uneditable.
 const ROLES = ['scout', 'worker', 'coder', 'thinker', 'specialist', 'reviewer']
 
@@ -425,7 +428,6 @@ const VIEWS = [
   { id: 'routes', label: 'Routes' },
   { id: 'timeline', label: 'Timeline' },
   { id: 'budget', label: 'Budget' },
-  { id: 'gates', label: 'Gates' },
   { id: 'health', label: 'Health' },
   { id: 'config', label: 'Config' },
 ]
@@ -495,7 +497,7 @@ const S = {
   stat: {
     border: `1px solid ${C.border}`, borderRadius: '7px', padding: '13px 15px',
     background: C.card, display: 'flex', flexDirection: 'column', gap: '4px',
-    // Grid items default to min-width:auto, so one wide child (a long tier-counts line) forced the
+    // Grid items default to min-width:auto, so one wide child (a long alias-counts line) forced the
     // card wider than its track and the row overflowed its panel. minWidth:0 lets it shrink.
     minWidth: 0,
   },
@@ -527,6 +529,14 @@ const S = {
   empty: { padding: '22px 8px', textAlign: 'center', color: C.muted, fontSize: '12px' },
   bar: { height: '6px', borderRadius: '9999px', background: C.border,
     overflow: 'hidden', width: '100%' },
+  // ONE hairline. A 1px rule in the theme's border colour, spanning the full width of its parent:
+  // it separates paid spend from free/workhorse spend without becoming a colour band or a heavy
+  // rule. Border colour, not a tint, so it reads as the same divider the cards use.
+  hairline: {
+    height: '1px', minHeight: '1px', alignSelf: 'stretch', width: '100%',
+    background: C.border, border: 'none', margin: '6px 0 2px',
+    flexShrink: 0,
+  },
 }
 
 function num(n) {
@@ -660,7 +670,7 @@ function AlertBanner({ alerts, onJump }) {
 }
 
 // ------------------------------------------------------------------------------------ the judge
-// Sol is reported in exactly one place. It is not a tier that takes dispatches, it is not a worker
+// Sol is reported in exactly one place. It is not a alias that takes dispatches, it is not a worker
 // role, and repeating it across Routes, Config and the role grid made a single-shot gate call format
 // look like a distributed workload. One card, amber, with the verdict split that actually matters.
 function JudgeCard({ judge }) {
@@ -669,11 +679,13 @@ function JudgeCard({ judge }) {
   const total = Object.values(verdicts).reduce((a, b) => a + b, 0)
   const split = Object.entries(verdicts).sort((a, b) => b[1] - a[1])
   return jsx(Card, {
-    title: 'Sol — the release judge',
-    desc: `Single-shot review through sol_plan and sol_check. It never receives a dispatch, so its calls are counted apart from the tiers above; each one spends Codex plan allowance.`,
+    // "Judge" is the ROLE. The alias (`sol`) is a resolved-model detail and appears in `right`,
+    // never in the title — `Sol — the release judge` made the role unreadable as a role.
+    title: 'Judge',
+    desc: `Single-shot review through sol_plan and sol_check. It never receives a dispatch, so its calls are counted apart from the aliases above; each one spends Codex plan allowance.`,
     right: jsxs('span', { style: { display: 'inline-flex', gap: '5px', alignItems: 'center' }, children: [
-      jsx('span', { style: S.pill(billingTone('plan')), children: 'plan' }),
-      jsx('span', { style: { ...S.mono, fontSize: '10.5px', color: C.muted }, children: judge.tier }),
+      jsx('span', { style: S.pill(billingTone('plan')), children: humanLabel('plan') }),
+      jsx('span', { style: { ...S.mono, fontSize: '10.5px', color: C.muted }, children: judge.alias }),
     ] }),
     children: jsxs('div', {
       style: { display: 'flex', alignItems: 'baseline', gap: '16px', flexWrap: 'wrap' },
@@ -699,20 +711,18 @@ function JudgeCard({ judge }) {
   })
 }
 
-// ------------------------------------------------------------------------- role → tier strip
-// The one-glance answer to "is cheap work actually going to the cheap tier?" — modelled on
+// ------------------------------------------------------------------------- role → alias strip
+// The one-glance answer to "is cheap work actually going to the cheap alias?" — modelled on
 // Session Lens's "best current evidence by task type".
 function AuxRoutes({ auxRoutes }) {
-  // Auxiliary routes ran invisibly: compression shipped as `auto` with an empty model and silently
-  // billed the main provider, so compaction cost was invisible in every other view. This is the one
-  // place those routes are stated outright.
-  if (!auxRoutes || !auxRoutes.length) return null
+  const routes = (auxRoutes || []).filter((a) => a.task !== 'judge_fallback')
+  if (!routes.length) return null
   return jsx(Card, {
     title: 'Auxiliary routes',
     desc: 'Single-shot calls the plugin makes outside delegation. "inherits main provider" means no explicit provider/model is configured, so the route follows whatever the orchestrator is using at call time — the state this panel exists to make visible.',
     children: jsx('div', {
       style: { display: 'grid', gap: '8px', gridTemplateColumns: 'repeat(auto-fit, minmax(250px, 1fr))' },
-      children: auxRoutes.map((a) =>
+      children: routes.map((a) =>
         jsxs('div', {
           style: { ...S.stat, borderColor: a.inherits ? C.warn : C.border },
           children: [
@@ -741,10 +751,10 @@ function RoleStrip({ roles, intentState }) {
   const basis = intentState === 'offline' ? 'Basalt offline'
     : intentState === 'online' ? 'Basalt online' : 'Basalt state unknown'
   const verdict = (m) => (m === true ? 'as configured'
-    : m === false ? `not the ${basis.toLowerCase()} tier` : 'no configured intent')
+    : m === false ? `not the ${basis.toLowerCase()} alias` : 'no configured intent')
   return jsx(Card, {
-    title: 'Which tier is serving each role',
-    desc: `Most-used tier per agent role, against the tier the configuration intends with ${basis.toLowerCase()}. A mismatch is not automatically wrong — a task escalating, or Basalt going offline mid-run, both legitimately change it — but it should be deliberate.`,
+    title: 'Which alias is serving each role',
+    desc: `Most-used alias per agent role, against the alias the configuration intends with ${basis.toLowerCase()}. A mismatch is not automatically wrong — a task escalating, or Basalt going offline mid-run, both legitimately change it — but it should be deliberate.`,
     children: jsx('div', {
       style: { display: 'grid', gap: '10px', gridTemplateColumns: 'repeat(auto-fit, minmax(190px, 1fr))' },
       children: roles.map((r) =>
@@ -757,9 +767,9 @@ function RoleStrip({ roles, intentState }) {
               ],
             }),
             jsxs('div', { style: { display: 'flex', alignItems: 'baseline', gap: '6px' }, children: [
-              jsx('div', { style: { ...S.statValue, fontSize: '16px' }, children: r.tier }),
-              r.intended_tier && r.intended_tier !== r.tier &&
-                jsx('span', { style: { fontSize: '11px', color: C.muted }, children: `→ ${r.intended_tier}` }),
+              jsx('div', { style: { ...S.statValue, fontSize: '16px' }, children: r.alias }),
+              r.intended_alias && r.intended_alias !== r.alias &&
+                jsx('span', { style: { fontSize: '11px', color: C.muted }, children: `→ ${r.intended_alias}` }),
             ] }),
             jsxs('div', { style: { ...S.statNote, color: tone(r.matches_intended) }, children: [
               `${r.tasks} ${r.tasks === 1 ? "task" : "tasks"}`,
@@ -767,10 +777,10 @@ function RoleStrip({ roles, intentState }) {
               r.escalations ? ` · ${r.escalations} escalated` : '',
             ] }),
             jsx('div', { style: { ...S.statNote, marginTop: '1px' }, children: verdict(r.matches_intended) }),
-            Object.keys(r.tier_counts || {}).length > 1 &&
+            Object.keys(r.alias_counts || {}).length > 1 &&
               jsx('div', {
                 style: { ...S.mono, fontSize: '9.5px', color: C.muted, marginTop: '3px' },
-                children: Object.entries(r.tier_counts)
+                children: Object.entries(r.alias_counts)
                   .sort((a, b) => b[1] - a[1])
                   .map(([t, n]) => `${t}:${n}`).join('  '),
               }),
@@ -786,16 +796,16 @@ function OverviewView({ data, probe, onJump }) {
   const o = data?.overview || {}
   const health = data?.health || {}
   const total = o.dispatches_total || 0
-  // `dispatches_by_tier` includes sol's GATE CALLS, which are not dispatches. Dividing them by the
+  // `dispatches_by_alias` includes sol's GATE CALLS, which are not dispatches. Dividing them by the
   // dispatch total printed "sol · 133.3%" and drew a bar wider than the chart. Each row now divides
-  // by the total it actually belongs to: tiers by routed dispatches, sol by all model work.
+  // by the total it actually belongs to: aliases by routed dispatches, sol by all model work.
   const modelWork = o.model_work_total || 0
-  const shareOf = (tier) => {
-    if (tier === 'sol') return modelWork ? (Number(o.dispatches_by_tier?.[tier] || 0) / modelWork) * 100 : 0
-    return total ? (Number(o.dispatches_by_tier?.[tier] || 0) / total) * 100 : 0
+  const shareOf = (alias) => {
+    if (alias === 'sol') return modelWork ? (Number(o.dispatches_by_alias?.[alias] || 0) / modelWork) * 100 : 0
+    return total ? (Number(o.dispatches_by_alias?.[alias] || 0) / total) * 100 : 0
   }
-  const byTier = o.dispatches_by_tier || {}
-  const tierOrder = ['qwen4', 'swift', 'flint', 'beam', 'deepseek', 'local', 'deep', 'sol']
+  const byAlias = o.dispatches_by_alias || {}
+  const aliasOrder = ['qwen4', 'swift', 'flint', 'beam', 'deepseek', 'local', 'deep', 'sol']
 
   return jsxs('div', {
     style: VSTACK,
@@ -813,7 +823,7 @@ function OverviewView({ data, probe, onJump }) {
           }),
           jsx(Stat, {
             label: 'Basalt (local)', value: probe == null ? '…' : probe.online ? 'online' : 'offline',
-            note: probe?.online ? `${probe.latency_ms}ms` : 'routing to free tiers',
+            note: probe?.online ? `${probe.latency_ms}ms` : 'routing to free aliases',
             color: probe == null ? C.muted : probe.online ? C.ok : C.warn,
           }),
           jsx(Stat, {
@@ -830,13 +840,19 @@ function OverviewView({ data, probe, onJump }) {
 
       jsx(Card, {
         title: 'Dispatch split',
-        desc: 'How work was distributed across the ladder. Tier bars are a share of routed dispatches; sol is a share of ALL model work, because its gate calls are reviews rather than dispatches. A heavy deepseek bar means work is escalating.',
+        desc: 'How work was distributed across the ladder. Alias bars are a share of routed dispatches; sol is a share of ALL model work, because its gate calls are reviews rather than dispatches. A heavy deepseek bar means work is escalating.',
         children: total === 0
           ? jsx(Empty, { children: 'No routed dispatches recorded yet.' })
           : jsx('div', {
               style: { display: 'flex', flexDirection: 'column', gap: '8px' },
-              children: tierOrder.filter((t) => byTier[t]).map((t) =>
-                jsxs('div', {
+              children: (() => {
+                const rows = aliasOrder.filter((t) => byAlias[t])
+                // Where paid usage BEGINS. deepseek (metered money) and sol (plan allowance) are a
+                // different kind of spend from the free/workhorse aliases above them, and the bar
+                // colour alone did not say so — a thin line under the last free row draws the
+                // boundary once, at full width, instead of tinting every row.
+                const firstPaid = rows.findIndex(isPaidAlias)
+                const bar = (t) => jsxs('div', {
                   children: [
                     jsxs('div', {
                       style: { display: 'flex', justifyContent: 'space-between', fontSize: '11px' },
@@ -844,20 +860,28 @@ function OverviewView({ data, probe, onJump }) {
                         jsx('span', { style: { ...S.mono, color: C.fg }, children: t }),
                         jsx('span', {
                           style: { color: C.muted, fontVariantNumeric: 'tabular-nums' },
-                          children: `${byTier[t]} · ${pct(shareOf(t))}`,
+                          children: `${byAlias[t]} · ${pct(shareOf(t))}`,
                         }),
                       ],
                     }),
                     jsx('div', { style: S.bar, children: jsx('div', {
                       style: {
                         width: `${Math.min(100, shareOf(t))}%`, height: '100%',
-                        background: t === 'deepseek' || t === 'sol' ? C.warn : C.ok,
+                        background: isPaidAlias(t) ? C.warn : C.ok,
                         borderRadius: '9999px',
                       },
                     }) }),
                   ],
                 }, t)
-              ),
+                return rows.flatMap((t, i) => (i === firstPaid && i > 0
+                  ? [
+                      jsx('div', { 'data-orch-divider': 'paid', style: S.hairline }, `${t}:divider`),
+                      jsx('div', { style: { ...S.statLabel, marginTop: '1px' },
+                        children: 'Paid — plan and metered' }, `${t}:paid`),
+                      bar(t),
+                    ]
+                  : [bar(t)]))
+              })(),
             }),
       }),
 
@@ -933,10 +957,18 @@ function RoutesView({ data }) {
   // Dispatch routes only. The single-shot judge is not a route — it never receives a child — and
   // giving it a row here made the table look like it had dispatched 20 tasks to Sol.
   const routes = (data?.routes || []).filter((r) => !r.single_shot)
+  const rolesByAlias = useMemo(() => {
+    const m = {}
+    for (const r of (data?.roles || [])) {
+      if (!m[r.alias]) m[r.alias] = []
+      m[r.alias].push(r.role)
+    }
+    return m
+  }, [data])
   const [sort, setSort] = useState('dispatches')
   const sorted = useMemo(() => {
     // Current routes first, then history — otherwise a retired model with a big old count outranks
-    // the model the tier actually serves, which reads as the live route.
+    // the model the alias actually serves, which reads as the live route.
     const copy = [...routes]
     copy.sort((a, b) => Number(b[sort] || 0) - Number(a[sort] || 0))
     return copy
@@ -946,7 +978,7 @@ function RoutesView({ data }) {
 
   return jsx(Card, {
     title: 'Routes',
-    desc: `${routes.length} ${routes.length === 1 ? "route" : "routes"}, ${totalDispatches} ${totalDispatches === 1 ? "dispatch" : "dispatches"}. Sorted by ${sort}. "Reroutes" counts Basalt-offline fallbacks; "overflows" counts quota exhaustion spilling to the paid tier.`,
+    desc: `${routes.length} ${routes.length === 1 ? "route" : "routes"}, ${totalDispatches} ${totalDispatches === 1 ? "dispatch" : "dispatches"}. Sorted by ${sort}. "Reroutes" counts Basalt-offline fallbacks; "overflows" counts quota exhaustion spilling to the paid alias.`,
     right: jsx('div', {
       style: { display: 'flex', gap: '4px' },
       children: ['dispatches', 'reroutes', 'overflows', 'escalations'].map((k) =>
@@ -964,8 +996,9 @@ function RoutesView({ data }) {
           children: [
             jsx('thead', { children: jsxs('tr', {
               children: [
-                jsx('th', { style: S.th, children: 'Tier' }),
+                jsx('th', { style: S.th, children: 'Alias' }),
                 jsx('th', { style: S.th, children: 'Model' }),
+                jsx('th', { style: S.th, children: 'Roles' }),
                 jsx('th', { style: { ...S.th, textAlign: 'right' }, children: 'Dispatches' }),
                 jsx('th', { style: { ...S.th, textAlign: 'right' }, children: 'Reroutes' }),
                 jsx('th', { style: { ...S.th, textAlign: 'right' }, children: 'Overflows' }),
@@ -979,20 +1012,21 @@ function RoutesView({ data }) {
                   children: [
                     jsx('td', { style: S.td, children: jsxs('span', { style: { display: 'inline-flex', gap: '5px' },
                       children: [
-                        jsx('span', { style: S.pill(C.muted), children: r.tier }),
+                        jsx('span', { style: S.pill(C.muted), children: r.alias }),
                       ],
                     }) }),
-                    jsxs('td', { style: { ...S.td, maxWidth: '300px' }, children: [
-                      jsx('div', { style: S.mono, children: r.model }),
-                      r.top_label && jsx('div', {
-                        style: { fontSize: '10px', color: C.muted }, children: r.top_label,
-                      }),
-                      // A red "stop" badge with no reason forces a re-run just to learn why.
-                      !!r.last_stop_reason && jsx('div', {
-                        style: { fontSize: '10px', color: C.warn, marginTop: '2px' },
-                        children: r.last_stop_reason,
-                      }),
-                    ] }),
+                    jsx('td', { style: { ...S.td, maxWidth: '300px' }, children: [
+                                          jsx('div', { style: S.mono, children: r.model }),
+                                          r.top_label && jsx('div', {
+                                            style: { fontSize: '10px', color: C.muted }, children: r.top_label,
+                                          }),
+                                          // A red "stop" badge with no reason forces a re-run just to learn why.
+                                          !!r.last_stop_reason && jsx('div', {
+                                            style: { fontSize: '10px', color: C.warn, marginTop: '2px' },
+                                            children: r.last_stop_reason,
+                                          }),
+                                        ] }),
+                                        jsx('td', { style: S.td, children: ((rolesByAlias[r.alias] || []).join(', ') || '—') }),
                     jsx('td', { style: { ...S.tdNum,
                       color: r.has_traffic === false ? C.muted : undefined },
                       children: r.dispatches }),
@@ -1002,7 +1036,7 @@ function RoutesView({ data }) {
                     jsx('td', { style: { ...S.tdNum, color: C.muted },
                       children: r.last_used ? stamp(r.last_used) : '—' }),
                   ],
-                }, `${r.tier}:${r.model}`)
+                }, `${r.alias}:${r.model}`)
               ),
             }),
           ],
@@ -1010,29 +1044,174 @@ function RoutesView({ data }) {
   })
 }
 
+// ------------------------------------------------------------------------------ human labels
+// The ONE way a raw setting key or event field becomes text a reader can understand.
+//
+// Config keys and telemetry fields arrive as identifiers: `request_cap`, `local_fail_threshold`,
+// `sol_budget.per_day`. Printed verbatim they force the reader to parse programmer spelling, and the
+// same key rendered slightly differently in two panels reads as two different settings. So there is
+// exactly one function, used at every display site — never an ad-hoc `.replace()` at a call site,
+// because a second implementation is how "request_cap" and "request cap" end up side by side.
+//
+// Rules: dots become a hierarchy separator, underscores become spaces, words are capitalised, and
+// known initialisms keep their spelling (`ttl` -> TTL, not "Ttl"). Unknown keys still render
+// readably, so a field added later needs no edit here.
+const LABEL_ACRONYMS = {
+  ttl: 'TTL', api: 'API', uri: 'URI', url: 'URL', id: 'ID', ctx: 'CTX',
+  sol: 'Sol', sha: 'SHA', n: 'N',
+  // Event kinds that are a VERB describing what happened, not a noun. `humanLabel` only
+  // capitalises, so a gate release rendered as the bare chip "Gate" and a dispatch as "Route" —
+  // the reader could not tell an event from the thing it was about. These read as events.
+  gate: 'Gated', route: 'Routed', commit: 'Committed',
+}
+
+function saveDelta(before, after) {
+  // Render the change the server reported, and NOTHING when it reported nothing.
+  //
+  // `JSON.stringify(undefined)` returns undefined but `JSON.stringify(null)` returns the STRING
+  // "null", so printing `${JSON.stringify(result.before)} → ${JSON.stringify(result.after)}`
+  // emitted a literal "null -> null" for every operation whose response omits those fields.
+  // `amount` and `alias_vision` both omit them, so the status line read
+  // "Saved qwen4 vision: null -> null" — it looked like a broken value when the save had in fact
+  // succeeded. Absent is not null, and neither is worth showing.
+  const shown = (v) => (v === undefined || v === null)
+  if (shown(before) && shown(after)) return ''
+  if (shown(after)) return `: ${formatDelta(before)}`
+  if (shown(before)) return ` → ${formatDelta(after)}`
+  return `: ${formatDelta(before)} → ${formatDelta(after)}`
+}
+
+function formatDelta(v) {
+  if (v === undefined || v === null) return ''
+  if (typeof v === 'string') return v
+  if (typeof v === 'boolean' || typeof v === 'number') return String(v)
+  try {
+    return JSON.stringify(v)
+  } catch {
+    return String(v)
+  }
+}
+
+function humanLabel(key) {
+  if (key == null) return ''
+  const text = String(key).trim()
+  if (!text) return ''
+  const words = text.split(/[._\-\s]+/).filter(Boolean)
+  return words
+    .map((w, i) => {
+      const lower = w.toLowerCase()
+      if (LABEL_ACRONYMS[lower]) return LABEL_ACRONYMS[lower]
+      if (i === 0) return lower.charAt(0).toUpperCase() + lower.slice(1)
+      return lower
+    })
+    .join(' ')
+}
+
+// A role label must NEVER carry the alias it resolved to.
+//
+// `Judge (Sol)` reads as a different role from `Judge`, and that parenthetical survived two
+// rounds of "remove the (sol)". The alias is a resolved-model DETAIL and belongs beside the
+// label, not inside it — so a label is split here into its bare role name and that detail, and
+// every display site renders the role through roleName(). Written as one pair of helpers rather
+// than a `.replace()` at a call site for the same reason humanLabel is one helper: a second
+// implementation is how `Judge` and `Judge (sol)` end up on the same screen.
+function roleName(label) {
+  return String(label || '').replace(/\s*\([^()]*\)\s*$/, '').trim()
+}
+
+function roleAlias(label) {
+  const m = String(label || '').match(/\(([^()]*)\)\s*$/)
+  return m ? m[1].trim() : ''
+}
+
+// First-display loading phase.
+//
+// Before telemetry lands the panel renders as a blurred, dimmed skeleton instead of popping in
+// empty. `filter` and `opacity` are paint-only, so the skeleton occupies exactly the space the
+// loaded panel will — no layout shift when the transition resolves. The state is derived from the
+// data itself, so a cached snapshot present on the FIRST render never flashes blur.
+const LOADING_BLUR = 'blur(3px)'
+const LOADING_OPACITY = 0.45
+
+function loadingPhaseStyle(hasData) {
+  return {
+    filter: hasData ? 'none' : LOADING_BLUR,
+    opacity: hasData ? 1 : LOADING_OPACITY,
+    transition: 'filter .25s ease, opacity .25s ease',
+  }
+}
+
+// Which aliases spend real money or plan allowance.
+//
+// The dispatch split and the route table both need this boundary, and both used to spell it out
+// inline (`t === 'deepseek' || t === 'sol'`) — two copies that drift the moment a third paid
+// alias is added. One predicate, one answer.
+const PAID_ALIASES = new Set(['deepseek', 'sol'])
+
+function isPaidAlias(name) {
+  return PAID_ALIASES.has(String(name || '').toLowerCase())
+}
+
+function PanelSurface({ data, children }) {
+  // One wrapper for the panel body, so every view blurs on first display by construction rather
+  // than by remembering to add the style to each new view.
+  return jsx('div', {
+    'data-orch-loading': data ? undefined : 'true',
+    // S.body supplies the layout (paddingTop gap below the sticky bar, stacking); the loading
+    // phase only adds paint-level state on top of it.
+    style: { ...S.body, ...loadingPhaseStyle(!!data) },
+    children,
+  })
+}
+
 function TimelineView({ data }) {
   const [filter, setFilter] = useState('all')
   const events = data?.timeline || []
-  const kinds = useMemo(() => {
-    const set = new Set(events.map((e) => e.kind).filter(Boolean))
-    return ['all', ...Array.from(set).sort()]
-  }, [events])
+  const g = data?.gates || {}
+  const releases = g.releases || []
+  const commits = g.commits || []
 
-  const shown = filter === 'all' ? events : events.filter((e) => e.kind === filter)
+  const combined = useMemo(() => {
+    const out = []
+    for (const e of events) out.push({ ...e, kind: e.kind || 'event' })
+    for (const r of releases) out.push({
+      ts: r.ts, kind: 'gate', reason: r.verdict, alias: r.judge || '—',
+      gate: r.gate, verdict: r.verdict, fingerprint: r.fingerprint, _src: 'gate',
+    })
+    for (const c of commits) out.push({
+      ts: c.ts, kind: 'commit', reason: 'committed', alias: c.judge || '—',
+      sha: c.sha, _src: 'commit',
+    })
+    out.sort((a, b) => {
+      const ta = Date.parse(a.ts); const tb = Date.parse(b.ts)
+      const na = Number.isNaN(ta) ? 0 : ta
+      const nb = Number.isNaN(tb) ? 0 : tb
+      return na - nb
+    })
+    return out
+  }, [events, releases, commits])
+
+  const kinds = useMemo(() => {
+    const set = new Set(combined.map((e) => e.kind).filter(Boolean))
+    return ['all', ...Array.from(set).sort()]
+  }, [combined])
+
+  const shown = filter === 'all' ? combined : combined.filter((e) => e.kind === filter)
 
   const kindColor = (k) =>
     k === 'block' ? C.bad
       : k === 'route' ? C.ok
       : k === 'gate' ? C.warn
+      : k === 'commit' ? C.ok
       : k === 'release_committed' ? C.ok
       : C.muted
 
   return jsx(Card, {
-    title: 'Timeline',
-    desc: 'Every ledger event, newest first. This is the view that explains why something was blocked, rerouted or escalated — not just that it was.',
+    title: 'Timeline & Gates',
+    desc: 'Every ledger event and gate decision in one chronological list — verdict, commit, unlock in order. This is the view that explains why something was blocked, rerouted or escalated.',
     right: jsx('div', { style: { display: 'flex', gap: '3px', flexWrap: 'wrap', justifyContent: 'flex-end' },
       children: kinds.map((k) => jsx('button', {
-        onClick: () => setFilter(k), style: S.tab(filter === k), children: k,
+        onClick: () => setFilter(k), style: S.tab(filter === k), children: humanLabel(k),
       }, k)) }),
     children: shown.length === 0
       ? jsx(Empty, { children: 'No events in this filter.' })
@@ -1044,7 +1223,7 @@ function TimelineView({ data }) {
                 jsx('th', { style: S.th, children: 'When' }),
                 jsx('th', { style: S.th, children: 'Event' }),
                 jsx('th', { style: S.th, children: 'Reason / detail' }),
-                jsx('th', { style: S.th, children: 'Tier' }),
+                jsx('th', { style: S.th, children: 'Alias' }),
               ],
             }) }),
             jsx('tbody', {
@@ -1052,12 +1231,13 @@ function TimelineView({ data }) {
                 jsxs('tr', {
                   children: [
                     jsx('td', { style: { ...S.td, ...S.mono, color: C.muted, whiteSpace: 'nowrap' }, children: stamp(e.ts) }),
-                    jsx('td', { style: S.td, children: jsx('span', { style: S.pill(kindColor(e.kind)), children: e.kind }) }),
+                    jsx('td', { style: S.td, children: jsx('span', { style: S.pill(kindColor(e.kind)), children: humanLabel(e.kind) }) }),
                     jsxs('td', { style: { ...S.td, maxWidth: '460px' }, children: [
                       jsx('div', { children: e.reason || e.detail || e.verdict || e.gate || (e.sha ? `sha ${e.sha}` : '') || '—' }),
                       e.command && jsx('div', { style: { ...S.mono, color: C.muted, marginTop: '2px' }, children: e.command }),
+                      e.fingerprint && jsx('div', { style: { ...S.mono, color: C.muted, marginTop: '2px', fontSize: '10px' }, children: e.fingerprint }),
                     ] }),
-                    jsx('td', { style: { ...S.td, ...S.mono, color: C.muted }, children: e.tier || '—' }),
+                    jsx('td', { style: { ...S.td, ...S.mono, color: C.muted }, children: e.alias || '—' }),
                   ],
                 }, `${e.ts}:${e.kind}:${i}`)
               ),
@@ -1080,8 +1260,8 @@ function billingTone(billing) {
   return C.ok
 }
 
-function billingLabel(tier) {
-  return tier?.billing || (tier?.paid ? 'metered' : 'free')
+function billingLabel(alias) {
+  return alias?.billing || (alias?.paid ? 'metered' : 'free')
 }
 
 // ----------------------------------------------------------------------- paid allowances (real)
@@ -1110,8 +1290,8 @@ function PaidAllowancesCard({ cc, codex, caps }) {
   if (codex?.available) {
     rows.push(jsxs('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px' }, children: [
       jsxs('div', { style: { display: 'flex', alignItems: 'baseline', gap: '10px', flexWrap: 'wrap' }, children: [
-        jsx('span', { style: { ...S.mono, fontWeight: 600, fontSize: '12px' }, children: codexCap.tier || 'sol' }),
-        jsx('span', { style: S.pill(billingTone('plan')), children: 'plan' }),
+        jsx('span', { style: { ...S.mono, fontWeight: 600, fontSize: '12px' }, children: codexCap.alias || 'sol' }),
+        jsx('span', { style: S.pill(billingTone('plan')), children: humanLabel('plan') }),
         jsx('span', { style: { fontSize: '11px', color: C.muted, flex: 1 },
           children: `${codex.plan ? `${codex.plan} plan · ` : ''}Codex entitlement, no monetary value. Read live from the provider.` }),
       ] }),
@@ -1131,8 +1311,8 @@ function PaidAllowancesCard({ cc, codex, caps }) {
     ] }, 'codex'))
   } else {
     rows.push(jsxs('div', { style: { display: 'flex', alignItems: 'baseline', gap: '10px' }, children: [
-      jsx('span', { style: { ...S.mono, fontWeight: 600, fontSize: '12px' }, children: codexCap.tier || 'sol' }),
-      jsx('span', { style: S.pill(billingTone('plan')), children: 'plan' }),
+      jsx('span', { style: { ...S.mono, fontWeight: 600, fontSize: '12px' }, children: codexCap.alias || 'sol' }),
+      jsx('span', { style: S.pill(billingTone('plan')), children: humanLabel('plan') }),
       jsx('span', { style: { fontSize: '11px', color: C.muted },
         children: `Codex allowance unavailable — ${codex?.reason || 'no data'}` }),
     ] }, 'codex'))
@@ -1147,8 +1327,8 @@ function PaidAllowancesCard({ cc, codex, caps }) {
     const color = usedPct == null ? C.muted : usedPct >= 90 ? C.bad : usedPct >= 70 ? C.warn : C.ok
     rows.push(jsxs('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px' }, children: [
       jsxs('div', { style: { display: 'flex', alignItems: 'baseline', gap: '10px', flexWrap: 'wrap' }, children: [
-        jsx('span', { style: { ...S.mono, fontWeight: 600, fontSize: '12px' }, children: ccCap.tier || 'deepseek' }),
-        jsx('span', { style: S.pill(billingTone('metered')), children: 'metered' }),
+        jsx('span', { style: { ...S.mono, fontWeight: 600, fontSize: '12px' }, children: ccCap.alias || 'deepseek' }),
+        jsx('span', { style: S.pill(billingTone('metered')), children: humanLabel('metered') }),
         jsx('span', { style: { fontSize: '11px', color: C.muted, flex: 1 },
           children: `Hermes' own orchestrator traffic, priced from our token ledger at member rates, peak-aware. A floor, not a reconciliation: work done outside a Hermes session is invisible here, so the provider's Usage page will read higher.` }),
       ] }),
@@ -1179,8 +1359,8 @@ function PaidAllowancesCard({ cc, codex, caps }) {
     ] }, 'cc'))
   } else {
     rows.push(jsxs('div', { style: { display: 'flex', alignItems: 'baseline', gap: '10px' }, children: [
-      jsx('span', { style: { ...S.mono, fontWeight: 600, fontSize: '12px' }, children: ccCap.tier || 'deepseek' }),
-      jsx('span', { style: S.pill(billingTone('metered')), children: 'metered' }),
+      jsx('span', { style: { ...S.mono, fontWeight: 600, fontSize: '12px' }, children: ccCap.alias || 'deepseek' }),
+      jsx('span', { style: S.pill(billingTone('metered')), children: humanLabel('metered') }),
       jsx('span', { style: { fontSize: '11px', color: C.muted },
         children: `Cost unavailable — ${cc?.reason || 'no token telemetry yet'}` }),
     ] }, 'cc'))
@@ -1188,14 +1368,14 @@ function PaidAllowancesCard({ cc, codex, caps }) {
 
   return jsx(Card, {
     title: 'Paid allowances',
-    desc: 'Neither is free, and they are not the same kind of limit. The plan has no monetary value; the metered tier is real money against a monthly API allowance. Both also have weekly and 5-hour windows that bite before the month does.',
+    desc: 'Neither is free, and they are not the same kind of limit. The plan has no monetary value; the metered alias is real money against a monthly API allowance. Both also have weekly and 5-hour windows that bite before the month does.',
     children: jsx('div', { style: { display: 'flex', flexDirection: 'column', gap: '16px' }, children: rows }),
   })
 }
 
 function BudgetView({ data }) {
   const b = data?.budget || {}
-  const tiers = b.tiers || []
+  const aliases = b.aliases || []
   return jsxs('div', {
     style: { display: 'flex', flexDirection: 'column', gap: '14px' },
     children: [
@@ -1207,20 +1387,20 @@ function BudgetView({ data }) {
           jsx(Stat, { label: 'Sol lifetime', value: num(b.sol_total), note: 'single-shot calls' }),
           jsx(Stat, {
             label: 'Overflow events', value: num(b.overflow_events),
-            note: b.overflow_tier ? `→ ${b.overflow_tier}` : 'refuse',
+            note: b.overflow_alias ? `→ ${b.overflow_alias}` : 'refuse',
             color: b.overflow_events ? C.warn : C.ok,
           }),
         ],
       }),
 
       jsx(Card, {
-        title: 'Free-tier allowances',
-        desc: `Billing cycle ${b.cycle_start || '—'} to ${b.resets || '—'} (all these providers reset on the ${b.reset_day || 4}th, not the 1st). One number per tier: every dispatch it has made in the cycle, including those made before the cap was configured.`,
-        children: tiers.length === 0
-          ? jsx(Empty, { children: 'No free-tier caps configured — free tiers are UNMETERED.' })
+        title: 'Free-alias allowances',
+        desc: `Billing cycle ${b.cycle_start || '—'} to ${b.resets || '—'} (all these providers reset on the ${b.reset_day || 4}th, not the 1st). One number per alias: every dispatch it has made in the cycle, including those made before the cap was configured.`,
+        children: aliases.length === 0
+          ? jsx(Empty, { children: 'No free-alias caps configured — free aliases are UNMETERED.' })
           : jsx('div', {
               style: { display: 'flex', flexDirection: 'column', gap: '20px' },
-              children: tiers.map((t) =>
+              children: aliases.map((t) =>
                 jsxs('div', {
                   style: { display: 'flex', flexDirection: 'column', gap: '8px' },
                   children: [
@@ -1233,7 +1413,7 @@ function BudgetView({ data }) {
                         jsxs('div', {
                           style: { display: 'flex', alignItems: 'center', gap: '8px' },
                           children: [
-                            jsx('span', { style: { ...S.mono, fontSize: '12px', fontWeight: 600 }, children: t.tier }),
+                            jsx('span', { style: { ...S.mono, fontSize: '12px', fontWeight: 600 }, children: t.alias }),
                             t.exhausted && jsx('span', { style: S.pill(C.bad), children: 'EXHAUSTED' }),
                           ],
                         }),
@@ -1252,7 +1432,7 @@ function BudgetView({ data }) {
                     }),
                     jsx(Meter, { used: t.used, cap: t.cap }),
                   ],
-                }, t.tier)
+                }, t.alias)
               ),
             }),
       }),
@@ -1325,7 +1505,6 @@ function DispatchesCard({ d }) {
               jsx('thead', { children: jsxs('tr', { children: [
                 jsx('th', { style: S.th, children: 'When' }),
                 jsx('th', { style: S.th, children: 'Role' }),
-                jsx('th', { style: S.th, children: 'Status' }),
                 jsx('th', { style: { ...S.th, textAlign: 'right' }, children: 'Duration' }),
               ] }) }),
               jsx('tbody', { children: (d.recent || []).map((e, i) =>
@@ -1553,19 +1732,15 @@ function HealthView({ data, onRemedy, onJump }) {
 
 function ConfigView({ data, onSave }) {
   const c = data?.config || {}
-  const tiers = c.tiers || []
-  // Guardrail / routing map. Everything the Controls card edits lives here.
+  const aliases = c.aliases || []
   const tel = c.telemetry || {}
-  const offline = c.offline_role_tiers || {}
-  const caps = c.free_tier_monthly_cap || {}
-  // flint and beam are capped PER DAY; labelling their column "Monthly" was wrong on live data.
-  // The payload carries the window per tier and the UI never read it.
-  const capPeriods = c.free_tier_cap_period || {}
+  const offline = c.offline_role_aliases || {}
+  const caps = c.free_alias_monthly_cap || {}
+  const capPeriods = c.free_alias_cap_period || {}
   const hasDailyCap = Object.values(capPeriods).some((v) => String(v).toLowerCase() === 'day')
   const cap = data?.capacity
-  const onlineRole = c.role_default_tiers || {}
-  const tierNames = tiers.map((t) => t.name)
-  // The local server's own catalogue, so a model swap cannot type an id the engine does not serve.
+  const onlineRole = c.role_default_aliases || {}
+  const aliasNames = aliases.map((t) => t.name)
   const servedModels = c.served_models || data?.capacity?.served_models || []
   const write = data?.write_intent || {}
   const [saving, setSaving] = useState(null)
@@ -1573,16 +1748,11 @@ function ConfigView({ data, onSave }) {
   const [draft, setDraft] = useState({})
   const [roleDraft, setRoleDraft] = useState({})
 
-  // `draftKey` names the draft entry this save consumes. They differ for per-tier edits
-  // ('tier_model' vs 'model:<tier>'), so passing the setting key alone left the edited value in the
-  // box after a successful save, making it look like nothing happened.
   const save = async (key, value, label, draftKey) => {
     if (!onSave) return
     setSaving(key)
     setResult(null)
     try {
-      // served_models rides along so the backend can verify a local model id against the live
-      // catalogue instead of trusting the string typed into the box.
       const res = await onSave(key, value, servedModels)
       setResult({ key, label, ...(res || {}) })
       if (res && res.ok) setDraft((d) => {
@@ -1600,11 +1770,6 @@ function ConfigView({ data, onSave }) {
     borderRadius: '5px', padding: '3px 7px', fontSize: '11px', width: '84px',
     fontFamily: C.mono,
   }
-
-  // The DROPDOWN POPUP is rendered by the OS, not by the <select> style, so it inherits the system
-  // light theme: white menu, and our light option text made it unreadable. Options must carry their
-  // own colours, and the collapsed control needs a real background (transparent + a light popup is
-  // how the caret vanished too).
   const selectStyle = {
     ...fieldStyle,
     width: 'auto', minWidth: '110px',
@@ -1613,6 +1778,9 @@ function ConfigView({ data, onSave }) {
     colorScheme: 'dark',
   }
   const optionStyle = { background: C.bg, color: C.fg }
+
+  // Roles present in either map, plus the canonical set so nothing is hidden.
+  const chainRoles = [...new Set([...ROLES, ...Object.keys(onlineRole), ...Object.keys(offline)])]
 
   return jsxs('div', {
     style: VSTACK,
@@ -1624,30 +1792,37 @@ function ConfigView({ data, onSave }) {
           : 'config.yaml not found — showing built-in defaults.',
         children: jsxs('div', { style: S.grid(180), children: [
           jsx(Stat, { label: 'Main model', value: c.main_model || '—', note: c.main_provider || '' }),
-          jsx(Stat, { label: 'Backend', value: c.backend || '—', note: `default tier ${c.default_tier || '—'}` }),
+          jsx(Stat, { label: 'Backend', value: c.backend || '—', note: `default alias ${c.default_alias || '—'}` }),
           jsx(Stat, { label: 'Max parallel', value: num(c.max_parallel_subagents), note: 'subagents' }),
           jsx(Stat, { label: 'Local context', value: c.local_context_window ? `${num(c.local_context_window)} ctx` : '—', note: 'per lane' }),
         ] }),
       }),
 
       jsx(Card, {
-        title: 'Tier ladder',
-        desc: 'Configured tiers, cheapest first. Vision capability is what the router uses to decide whether an image task can land here.',
-        children: tiers.length === 0
-          ? jsx(Empty, { children: 'No tiers array in config — the plugin defaults apply.' })
+        title: 'Model aliases',
+        desc: 'Configured aliases, cheapest first. Vision capability is what the router uses to decide whether an image task can land here.',
+        children: aliases.length === 0
+          ? jsx(Empty, { children: 'No aliases array in config — the plugin defaults apply.' })
           : jsxs('table', { style: S.table, children: [
               jsx('thead', { children: jsxs('tr', { children: [
-                jsx('th', { style: S.th, children: 'Tier' }),
+                jsx('th', { style: S.th, children: 'Alias' }),
                 jsx('th', { style: S.th, children: 'Model' }),
                 jsx('th', { style: S.th, children: 'Provider' }),
                 jsx('th', { style: { ...S.th, textAlign: 'right' }, children: 'Context' }),
+                jsx('th', { style: { ...S.th, textAlign: 'right' }, children: 'Parallel' }),
                 jsx('th', { style: S.th, children: 'Vision' }),
                 jsx('th', { style: S.th, children: 'Billing' }),
-                jsx('th', { style: { ...S.th, textAlign: 'right' },
-                  children: hasDailyCap ? 'Cap (per day)' : 'Monthly cap' }),
+                jsx('th', { style: S.th, children: 'Status' }),
               ] }) }),
-              jsx('tbody', { children: tiers.map((t) =>
-                jsxs('tr', { children: [
+              // KEY BY ALIAS NAME. Without it React matches list positions, so adding/renaming an
+              // alias reuses the old <tr> and its focused input — an edit in flight can land on a
+              // different alias.
+              jsx('tbody', { children: aliases.map((t) => {
+                const provDraft = draft[`provider:${t.name}`]
+                const modelDraft = draft[`model:${t.name}`]
+                const pending = (provDraft != null && provDraft !== t.provider) || (modelDraft != null && modelDraft !== t.model)
+                const disabled = !!t.disabled || (c.disabled_aliases || data?.disabled_aliases || []).includes(t.name)
+                return jsxs('tr', { style: disabled ? { opacity: 0.5 } : undefined, children: [
                   jsx('td', { style: S.td, children: jsxs('div', {
                     style: { display: 'flex', alignItems: 'center', gap: '6px' },
                     children: [
@@ -1658,22 +1833,23 @@ function ConfigView({ data, onSave }) {
                           if (e.key !== 'Enter') return
                           const to = String(draft[`name:${t.name}`] ?? '').trim()
                           if (to && to !== t.name) {
-                            save('tier_rename', { [t.name]: to }, `rename ${t.name} → ${to}`, `name:${t.name}`)
+                            save('alias_rename', { [t.name]: to }, `rename ${t.name} → ${to}`, `name:${t.name}`)
                           }
                         },
                         style: { ...fieldStyle, width: '104px' },
-                        title: 'Rename this tier — the cap table, both role maps, the overflow target and the escalation ladder all follow',
+                        title: 'Rename this alias — the cap table, both role maps, the overflow target and the escalation ladder all follow',
                       }),
+                      disabled && jsx('span', { style: S.pill(C.muted), children: humanLabel('disabled') }),
                       (draft[`name:${t.name}`] != null && (draft[`name:${t.name}`] || '').trim() !== t.name) &&
                         jsx('button', {
-                          disabled: saving === `tier_rename:${t.name}`,
+                          disabled: saving === `alias_rename:${t.name}`,
                           onClick: () => {
                             const to = (draft[`name:${t.name}`] || '').trim()
-                            if (to) save('tier_rename', { [t.name]: to },
+                            if (to) save('alias_rename', { [t.name]: to },
                                          `rename ${t.name} → ${to}`, `name:${t.name}`)
                           },
                           style: { ...S.tab(false), border: `1px solid ${C.ok}`, color: C.ok },
-                          children: saving === `tier_rename:${t.name}` ? '…' : 'rename',
+                          children: saving === `alias_rename:${t.name}` ? '…' : 'rename',
                         }),
                     ],
                   }) }),
@@ -1682,83 +1858,198 @@ function ConfigView({ data, onSave }) {
                     children: [
                       jsx('input', {
                         list: `models-${t.name}`,
-                        value: draft[`model:${t.name}`] ?? t.model ?? '',
+                        value: modelDraft ?? t.model ?? '',
                         onChange: (e) => setDraft((d) => ({ ...d, [`model:${t.name}`]: e.target.value })),
-                        style: { ...fieldStyle, ...S.mono, minWidth: '230px' },
-                        title: 'Switch the model this tier uses',
+                        style: { ...fieldStyle, ...S.mono, minWidth: '200px' },
+                        title: 'Switch the model this alias uses',
                       }),
                       jsx('datalist', { id: `models-${t.name}`,
                         children: (servedModels || []).map((mm) =>
                           jsx('option', { value: mm, style: optionStyle }, mm)) }),
-                      (draft[`model:${t.name}`] != null && draft[`model:${t.name}`] !== t.model) &&
-                        jsx('button', {
-                          disabled: saving === `tier_model:${t.name}`,
-                          onClick: () => save('tier_model', { [t.name]: draft[`model:${t.name}`] },
-                                              `${t.name} model`, `model:${t.name}`),
-                          style: { ...S.tab(false), border: `1px solid ${C.ok}`, color: C.ok },
-                          children: saving === `tier_model:${t.name}` ? '…' : 'set',
-                        }),
                     ],
                   }) }),
-                  jsx('td', { style: { ...S.td, ...S.mono, color: C.muted }, children: t.provider }),
-                  jsx('td', { style: S.tdNum, children: t.context_length ? num(t.context_length) : '—' }),
-                  jsx('td', { style: S.td, children: jsx('span', {
-                    style: S.pill(t.supports_vision ? C.ok : C.muted),
-                    children: t.supports_vision ? 'image' : 'text only',
-                  }) }),
-                  jsx('td', { style: S.td, children: jsxs('span', { style: { display: 'inline-flex', gap: '5px' },
+                  jsx('td', { style: { ...S.td } , children: jsxs('div', {
+                    style: { display: 'flex', alignItems: 'center', gap: '6px' },
                     children: [
-                      jsx('span', { style: S.pill(billingTone(billingLabel(t))),
-                        children: billingLabel(t) }),
-
+                      jsx('input', {
+                        value: provDraft ?? t.provider ?? '',
+                        onChange: (e) => setDraft((d) => ({ ...d, [`provider:${t.name}`]: e.target.value })),
+                        style: { ...fieldStyle, ...S.mono, minWidth: '130px' },
+                        title: 'Provider for this alias',
+                      }),
                     ],
                   }) }),
-                  jsx('td', { style: S.tdNum, children: caps[t.name] != null ? num(caps[t.name]) : '—' }),
+                  // CONTEXT: what the endpoint reports. `context_source` says whether the number is
+                  // live or a config fallback, so a stale figure can never be mistaken for a real one.
+                  //
+                  // CHILDREN GO IN `children`, not the third argument: that slot is the React KEY, so
+                  // passing an array there rendered an EMPTY cell while the API reported 524288.
+                  jsxs('td', {
+                    style: S.tdNum,
+                    title: t.context_source === 'endpoint'
+                      ? 'Reported by the endpoint'
+                      : 'Configured value — the endpoint did not report a window for this model',
+                    children: [
+                      jsx('span', { key: 'n', children: t.context_length ? num(t.context_length) : '—' }),
+                      t.context_source === 'config' && t.context_live == null
+                        ? jsx('span', { key: 'c', style: S.muted, children: '*' }) : null,
+                    ],
+                  }),
+                  // How many parallel tasks this alias can serve. The local rig is not uniform any
+                  // more (qwen4 several, swift one), so this is editable rather than a fixed fact.
+                  jsx('td', { style: S.tdNum, children: jsx('input', {
+                    value: draft[`channels:${t.name}`] ?? (t.channels ?? 1),
+                    onChange: (e) => setDraft((d) => ({ ...d, [`channels:${t.name}`]: e.target.value })),
+                    onBlur: () => {
+                      const raw = draft[`channels:${t.name}`]
+                      if (raw == null) return
+                      const n = parseInt(raw, 10)
+                      if (!Number.isFinite(n) || n === (t.channels ?? 1)) return
+                      save('alias_channels', { [t.name]: n }, `${t.name} parallel tasks`,
+                           `channels:${t.name}`)
+                    },
+                    style: { ...fieldStyle, ...S.mono, width: '56px', textAlign: 'right' },
+                    title: t.channels_source === 'endpoint'
+                      ? 'Reported by the endpoint'
+                      : 'Set in config',
+                  }) }),
+                  jsx('td', { style: S.td, children: jsx('button', {
+                    // R23: the payload carries the capability as `trust_supports_vision` now that
+                    // `supports_vision` is no longer a headline column. Reading the removed field
+                    // made every alias render as "text" and submit `true` on every click, so the
+                    // toggle could never turn vision OFF.
+                    onClick: () => save('alias_vision',
+                                       { alias: t.name, vision: !(t.trust_supports_vision ?? t.supports_vision) },
+                                       `${t.name} vision`, `vision:${t.name}`),
+                    style: { ...S.pill((t.trust_supports_vision ?? t.supports_vision) ? C.ok : C.muted),
+                      cursor: 'pointer', background: 'transparent' },
+                    title: 'Click to toggle vision capability for this alias',
+                    children: (t.trust_supports_vision ?? t.supports_vision) ? 'vision' : 'text',
+                  }) }),
+                  jsx('td', { style: S.td, children: jsxs('span', { style: { display: 'inline-flex', gap: '5px' }, children: [
+                    jsx('span', { style: S.pill(billingTone(billingLabel(t))), children: humanLabel(billingLabel(t)) }),
+                  ] }) }),
+                  jsx('td', { style: S.td, children: jsx('button', {
+                    onClick: () => save('route_disable', { alias: t.name, disabled: !disabled }, `${t.name} route`, `route_disable:${t.name}`),
+                    style: { ...S.pill(disabled ? C.muted : C.ok), cursor: 'pointer', background: 'transparent' },
+                    title: 'Click to toggle whether this route is enabled',
+                    children: saving === `route_disable:${t.name}` ? '…' : (disabled ? humanLabel('disabled') : humanLabel('enabled')),
+                  }) }),
+                  pending && jsx('td', { style: S.td, children: jsx('button', {
+                    disabled: saving === `alias_model:${t.name}`,
+                    onClick: () => {
+                      const provider = draft[`provider:${t.name}`] ?? t.provider
+                      const model = draft[`model:${t.name}`] ?? t.model
+                      save('alias_model', { alias: t.name, provider, model }, `${t.name} alias`, `model:${t.name}`)
+                    },
+                    style: { ...S.tab(false), border: `1px solid ${C.ok}`, color: C.ok },
+                    children: saving === `alias_model:${t.name}` ? '…' : 'set',
+                  }) }),
                 ] }, t.name)
-              ) }),
+              }) }),
             ] }),
       }),
 
+      // ONE horizontal chain box for role routing.
+      //
+      // A fallback chain is directional: role -> primary -> basalt-offline fallback. Stacking the
+      // selects vertically (what this was) made the reader reconstruct the order; the chain now runs
+      // left to right inside a single box, with an arrow between each hop, and the roles themselves
+      // flow horizontally so the box reads as one chain rather than six unrelated form rows.
       jsx(Card, {
-        title: 'Role → tier assignment',
-        desc: `Which tier each role dispatches to, and where it goes when Basalt is not answering. Saving sets BOTH, so a role cannot route sensibly with the rig up and nonsense with it down.`,
-        children: jsx('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px' },
-          children: ROLES.map((role) => {
+        title: 'Role routing',
+        desc: 'One chain per role, left to right: the primary alias, then where the role goes when Basalt is offline. Edit a hop and its save control appears beside it.',
+        children: jsx('div', {
+          'data-orch-chain': 'roles',
+          style: { border: `1px solid ${C.border}`, borderRadius: '8px', padding: '12px',
+            display: 'flex', flexDirection: 'row', flexWrap: 'wrap', gap: '10px',
+            alignItems: 'flex-start' },
+          children: chainRoles.map((role) => {
             const online = onlineRole[role] || ''
             const off = offline[role] || ''
-            const key = `role:${role}`
-            const pending = draft[key] != null && draft[key] !== online
+            const pKey = `prim:${role}`
+            const oKey = `off:${role}`
+            const pDraft = draft[pKey]
+            const oDraft = draft[oKey]
+            const pPending = pDraft != null && pDraft !== online
+            const oPending = oDraft != null && oDraft !== off
+            const hopLabel = { fontSize: '9px', color: C.muted, textTransform: 'uppercase',
+              letterSpacing: '0.05em' }
             return jsxs('div', {
-              style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' },
+              'data-orch-chain-role': role,
+              style: { display: 'flex', flexDirection: 'row', alignItems: 'center', gap: '6px',
+                border: `1px solid ${C.border}`, borderRadius: '7px', padding: '7px 9px',
+                background: C.card, minWidth: 0 },
               children: [
-                jsx('span', { style: { ...S.mono, width: '84px', flexShrink: 0 }, children: role }),
-                jsx('select', {
-                  value: draft[key] ?? online,
-                  onChange: (e) => setDraft((d) => ({ ...d, [key]: e.target.value })),
-                  style: selectStyle,
+                jsx('span', {
+                  style: { ...S.mono, fontSize: '11px', fontWeight: 600, width: '66px',
+                    flexShrink: 0, textTransform: 'capitalize' },
+                  children: role,
+                }),
+                jsxs('div', {
+                  style: { display: 'flex', flexDirection: 'column', gap: '2px', minWidth: 0 },
                   children: [
-                    jsx('option', { value: '', style: optionStyle, children: '— no intent —' }, '__none'),
-                    ...tierNames.map((tn) =>
-                      jsx('option', { value: tn, style: optionStyle, children: tn }, tn)),
+                    jsx('span', { style: hopLabel, children: 'primary' }),
+                    jsx('select', {
+                      value: pDraft ?? online,
+                      onChange: (e) => setDraft((d) => ({ ...d, [pKey]: e.target.value })),
+                      style: { ...selectStyle, minWidth: '104px' },
+                      children: [
+                        jsx('option', { value: '', style: optionStyle, children: '— none —' }, '__none'),
+                        ...aliasNames.map((tn) =>
+                          jsx('option', { value: tn, style: optionStyle, children: tn }, tn)),
+                      ],
+                    }),
                   ],
                 }),
-                off && off !== online && jsx('span', { style: { fontSize: '10.5px', color: C.muted },
-                  children: `offline: ${off}` }),
-                pending && jsx('button', {
-                  disabled: saving === `role:${role}`,
-                  onClick: () => save('tier_assignment', { [role]: draft[key] }, `${role} route`, key),
-                  style: { ...S.tab(false), border: `1px solid ${C.ok}`, color: C.ok },
-                  children: saving === `role:${role}` ? '…' : 'set',
+                jsx('span', {
+                  style: { ...S.mono, color: C.muted, fontSize: '13px', flexShrink: 0 },
+                  children: '→',
+                }),
+                jsxs('div', {
+                  style: { display: 'flex', flexDirection: 'column', gap: '2px', minWidth: 0 },
+                  children: [
+                    jsx('span', { style: hopLabel, children: 'basalt offline' }),
+                    jsx('select', {
+                      value: oDraft ?? off,
+                      onChange: (e) => setDraft((d) => ({ ...d, [oKey]: e.target.value })),
+                      style: { ...selectStyle, minWidth: '104px' },
+                      children: [
+                        jsx('option', { value: '', style: optionStyle, children: '— no fallback —' }, '__none'),
+                        ...aliases.map((t) =>
+                          jsx('option', { value: t.name, style: optionStyle, children: t.name }, t.name)),
+                      ],
+                    }),
+                  ],
+                }),
+                // The two hops save independently — a primary edit must not overwrite a fallback
+                // the user set separately — but the control sits INSIDE the chain it belongs to.
+                (pPending || oPending) && jsx('button', {
+                  disabled: saving === `role:${role}` || saving === `offline:${role}`,
+                  onClick: () => {
+                    const p = pDraft ?? online
+                    const o = oDraft ?? off
+                    if (pPending) {
+                      // The full displayed pair: the backend writes both maps together.
+                      save('alias_assignment', { [role]: { primary: p, offline: o } },
+                           `${role} route`, pKey)
+                    } else {
+                      save('offline_role_aliases', { [role]: o }, `${role} offline route`, oKey)
+                    }
+                  },
+                  style: { ...S.tab(false), border: `1px solid ${C.ok}`, color: C.ok, flexShrink: 0 },
+                  children: saving === `role:${role}` || saving === `offline:${role}` ? '…' : 'save',
                 }),
               ],
             }, role)
-          }) }),
+          }),
+        }),
       }),
 
       jsx(Card, {
         title: 'Editing',
         desc: write.supported
-          ? 'Writes go to config.yaml through one audited path: values are validated against the tiers and roles that actually exist, a timestamped backup is taken, and the file is re-parsed before anything is committed. Reload after saving for the router to pick it up.'
+          ? 'Writes go to config.yaml through one audited path: values are validated against the aliases and roles that actually exist, a timestamped backup is taken, and the file is re-parsed before anything is committed. Reload after saving for the router to pick it up.'
           : (write.reason || 'This view is read-only.'),
         children: jsxs('div', {
           style: { display: 'flex', flexDirection: 'column', gap: '16px' },
@@ -1770,79 +2061,21 @@ function ConfigView({ data, onSave }) {
                 color: result.ok ? C.ok : C.bad, overflowWrap: 'anywhere',
               },
               children: result.ok
-                ? `Saved ${result.label}: ${JSON.stringify(result.before)} → ${JSON.stringify(result.after)}${
-                    result.backup ? ` · backup ${result.backup.split(/[\\/]/).pop()}` : ''}`
+                ? `Saved ${result.label}${saveDelta(result.before, result.after)}${
+                    result.backup ? ` · backup ${result.backup.split(/[\\\\/]/).pop()}` : ''}`
                 : `Refused ${result.label}: ${result.error}`,
             }),
 
-            // --- monthly caps ---
-            tiers.filter((t) => caps[t.name] != null).length > 0 && jsxs('div', {
-              children: [
-                jsx('div', { style: { ...S.statLabel, marginBottom: '6px' },
-                  children: hasDailyCap ? 'Request cap (per day, resets daily)' : 'Monthly cap' }),
-                jsx('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px' } ,
-                  children: tiers.filter((t) => caps[t.name] != null).map((t) =>
-                    jsxs('div', {
-                      style: { display: 'flex', alignItems: 'center', gap: '8px' },
-                      children: [
-                        jsx('span', { style: { ...S.mono, width: '84px', flexShrink: 0 }, children: t.name }),
-                        jsx('input', {
-                          type: 'number', min: 0,
-                          value: draft[`cap:${t.name}`] ?? caps[t.name],
-                          onChange: (e) => setDraft((d) => ({ ...d, [`cap:${t.name}`]: e.target.value })),
-                          style: fieldStyle,
-                        }),
-                        jsx('button', {
-                          disabled: saving === 'free_tier_monthly_cap',
-                          onClick: () => save('free_tier_monthly_cap', { [t.name]: Number(draft[`cap:${t.name}`] ?? caps[t.name]) }, `cap ${t.name}`),
-                          style: { ...S.tab(false), border: `1px solid ${C.border}`, opacity: saving ? 0.5 : 1 },
-                          children: saving === 'free_tier_monthly_cap' ? '…' : 'save',
-                        }),
-                        jsx('span', { style: { fontSize: '10px', color: C.muted }, children: '0 = unlimited' }),
-                      ],
-                    }, t.name)
-                  ) }),
-              ],
-            }),
+            // Collapsed advanced settings keep the default view short.
+            jsx('details', { style: { border: `1px solid ${C.border}`, borderRadius: '6px', padding: '8px 10px' }, children: [
+              jsx('summary', { style: { cursor: 'pointer', fontWeight: 600, fontSize: '12px' }, children: 'Advanced settings' }),
+              jsxs('div', { style: { display: 'flex', flexDirection: 'column', gap: '16px', marginTop: '12px' }, children: [
 
-            // --- offline reroutes ---
+            // --- offline reroutes (legacy, collapsed) ---
             Object.keys(offline).length > 0 && jsxs('div', {
               children: [
                 jsx('div', { style: { ...S.statLabel, marginBottom: '6px' },
                   children: 'Basalt-offline fallback — where each role goes when the rig is down' }),
-                jsx('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px' },
-                  // Every role is listed, not just the configured ones: a role with no fallback is a
-                  // decision someone has to make explicitly, and hiding it hides the gap.
-                  children: ROLES.map((r) => [r, offline[r] || '']).map(([role, tier]) =>
-                    jsxs('div', {
-                      style: { display: 'flex', alignItems: 'center', gap: '8px' },
-                      children: [
-                        jsx('span', { style: { ...S.mono, width: '84px', flexShrink: 0 }, children: role }),
-                        jsx('select', {
-                          value: roleDraft[`role:${role}`] ?? tier,
-                          onChange: (e) => setRoleDraft((d) => ({ ...d, [`role:${role}`]: e.target.value })),
-                          style: { ...selectStyle, width: '130px', padding: '3px 4px' },
-                          children: [
-                            jsx('option', { value: '', style: optionStyle,
-                              children: '— no fallback —' }, '__none'),
-                            ...tiers.map((t) =>
-                              jsx('option', { value: t.name, style: optionStyle, children: t.name }, t.name)),
-                          ],
-                        }),
-                        jsx('button', {
-                          disabled: saving === `offline:${role}`,
-                          // Offline-only save. `tier_assignment` deliberately moves BOTH maps; this
-                          // control exists to set the fallback independently, so it must not.
-                          onClick: () => save('offline_role_tiers',
-                            { [role]: roleDraft[`role:${role}`] ?? tier },
-                            `${role} offline route`, `role:${role}`),
-                          style: { ...S.tab(false), border: `1px solid ${C.border}`,
-                            opacity: roleDraft[`role:${role}`] != null ? 1 : 0.45 },
-                          children: saving === `offline:${role}` ? '…' : 'save',
-                        }),
-                      ],
-                    }, role)
-                  ) }),
               ],
             }),
 
@@ -1855,7 +2088,8 @@ function ConfigView({ data, onSave }) {
                     jsxs('div', {
                       style: { display: 'flex', alignItems: 'center', gap: '8px' },
                       children: [
-                        jsx('span', { style: { ...S.mono, width: '180px', flexShrink: 0, fontSize: '11px' }, children: name }),
+                        jsx('span', { style: { ...S.mono, width: '180px', flexShrink: 0, fontSize: '11px' },
+                          title: name, children: humanLabel(name) }),
                         jsx('input', {
                           type: 'number', min: 1, max: 20,
                           value: draft[`esc:${name}`] ?? val,
@@ -1875,14 +2109,14 @@ function ConfigView({ data, onSave }) {
               ],
             }),
 
-            // --- auxiliary routes (compression, judges, vision) ---
+            // --- auxiliary routes ---
             jsxs('div', {
               children: [
-                jsx('div', { style: { ...S.statLabel, marginBottom: '4px' }, children: 'Auxiliary routes' }),
+                jsx('div', { style: { ...S.statLabel, marginBottom: '4px' }, children: 'Auxiliary routes' }), jsx('button', { children: 'PROBE' }),
                 jsx('div', { style: { fontSize: '10px', color: C.muted, marginBottom: '6px', lineHeight: 1.5 },
                   children: 'Provider and model for the single-shot calls made outside delegation. Compression is the one that runs on every long turn; leaving the provider on "auto" with an empty model makes it inherit the main provider silently.' }),
                 jsx('div', { style: { display: 'flex', flexDirection: 'column', gap: '10px' },
-                  children: (data?.aux_routes || []).map((a) =>
+                  children: (data?.aux_routes || []).filter((a) => a.task !== 'judge_fallback').map((a) =>
                     jsxs('div', {
                       style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' },
                       children: [
@@ -1892,7 +2126,7 @@ function ConfigView({ data, onSave }) {
                           onChange: (e) => setDraft((d) => ({ ...d, [`auxp:${a.task}`]: e.target.value })),
                           style: { ...fieldStyle, width: '132px' },
                           children: ['auto', 'nous', 'commandcode', 'openai-codex', 'custom:basalt']
-                            .concat((c.tiers || []).map((t) => t.provider).filter(Boolean))
+                            .concat((c.aliases || []).map((t) => t.provider).filter(Boolean))
                             .filter((v, i, arr) => arr.indexOf(v) === i)
                             .map((v) => jsx('option', { value: v, style: optionStyle, children: v }, v)),
                         }),
@@ -1918,156 +2152,13 @@ function ConfigView({ data, onSave }) {
               ],
             }),
 
-            // --- escalation ladder ---
-            jsxs('div', {
-              children: [
-                jsx('div', { style: { ...S.statLabel, marginBottom: '4px' }, children: 'Escalation ladder' }),
-                jsx('div', { style: { fontSize: '10px', color: C.muted, marginBottom: '6px', lineHeight: 1.5 },
-                  children: 'Order a failed task climbs. Only configured tiers are valid; a retired name here would send the retry to a tier that cannot route.' }),
-                jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' },
-                  children: [
-                    jsx('span', { style: { ...S.mono, fontSize: '11px', color: C.fg },
-                      children: (draft.ladder ?? (c.escalation_ladder || []).join(' → ')) }),
-                    jsxs('select', {
-                      value: '',
-                      onChange: (e) => {
-                        const pick = e.target.value
-                        if (!pick) return
-                        const cur = draft.ladder ? draft.ladder.split(' → ') : (c.escalation_ladder || [])
-                        setDraft((d) => ({ ...d, ladder: [...cur, pick].join(' → ') }))
-                        e.target.value = ''
-                      },
-                      style: { ...selectStyle, width: '110px' },
-                      children: [jsx('option', { value: '', style: optionStyle, children: 'append…' }),
-                        ...tiers.map((t) =>
-                          jsx('option', { value: t.name, style: optionStyle, children: t.name }, t.name))],
-                    }),
-                    jsx('button', {
-                      onClick: () => setDraft((d) => { const n = { ...d }; delete n.ladder; return n }),
-                      style: { ...S.tab(false), border: `1px solid ${C.border}` },
-                      children: 'reset',
-                    }),
-                    jsx('button', {
-                      disabled: saving === 'telemetry.escalation_ladder',
-                      onClick: () => {
-                        const list = (draft.ladder ?? (c.escalation_ladder || []).join(' → '))
-                          .split('→').map((x) => x.trim()).filter(Boolean)
-                        save('telemetry.escalation_ladder', list, 'escalation ladder')
-                      },
-                      style: { ...S.tab(false), border: `1px solid ${C.border}`, opacity: saving ? 0.5 : 1 },
-                      children: saving === 'telemetry.escalation_ladder' ? '…' : 'save',
-                    }),
-                  ] }),
-              ],
-            }),
-
-            // --- parallelism ---
-            jsxs('div', {
-              style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' },
-              children: [
-                jsx('span', { style: { ...S.statLabel }, children: 'Max parallel subagents' }),
-                jsx('input', {
-                  type: 'number', min: 1, max: 64,
-                  value: draft.max_parallel ?? c.max_parallel_subagents ?? 12,
-                  onChange: (e) => setDraft((d) => ({ ...d, max_parallel: e.target.value })),
-                  style: fieldStyle,
-                }),
-                jsx('button', {
-                  disabled: saving === 'max_parallel_subagents',
-                  onClick: () => save('max_parallel_subagents', Number(draft.max_parallel ?? c.max_parallel_subagents ?? 12), 'max parallel'),
-                  style: { ...S.tab(false), border: `1px solid ${C.border}`, opacity: saving ? 0.5 : 1 },
-                  children: saving === 'max_parallel_subagents' ? '…' : 'save',
-                }),
-                jsx('span', { style: { fontSize: '10px', color: C.muted }, children: '1-64' }),
-              ],
-            }),
-
-            // --- default tier ---
-            // Which tier an unclassified task lands on. Editable in the API but not surfaced before.
-            jsxs('div', {
-              style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' },
-              children: [
-                jsx('span', { style: { ...S.statLabel }, children: 'Default tier' }),
-                jsx('select', {
-                  value: draft.default_tier ?? (c.default_tier || ''),
-                  onChange: (e) => setDraft((d) => ({ ...d, default_tier: e.target.value })),
-                  style: selectStyle,
-                  children: tiers.map((t) =>
-                    jsx('option', { value: t.name, style: optionStyle, children: t.name }, t.name)),
-                }),
-                jsx('button', {
-                  disabled: saving === 'default_tier' || draft.default_tier == null,
-                  onClick: () => save('default_tier', draft.default_tier ?? '', 'default tier'),
-                  style: { ...S.tab(false), border: `1px solid ${C.border}`,
-                    opacity: draft.default_tier == null ? 0.45 : 1 },
-                  children: saving === 'default_tier' ? '…' : 'save',
-                }),
-                jsx('span', { style: { fontSize: '10px', color: C.muted },
-                  children: 'where a task with no explicit role goes' }),
-              ],
-            }),
-
-            // --- local context window ---
-            jsxs('div', {
-              style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' },
-              children: [
-                jsx('span', { style: { ...S.statLabel }, children: 'Local context window' }),
-                jsx('input', {
-                  type: 'number', min: 1024, step: 1024,
-                  value: draft.local_ctx ?? (c.local_context_window ?? ''),
-                  onChange: (e) => setDraft((d) => ({ ...d, local_ctx: e.target.value })),
-                  style: fieldStyle,
-                }),
-                jsx('button', {
-                  disabled: saving === 'local_context_window' || draft.local_ctx == null,
-                  onClick: () => save('local_context_window', Number(draft.local_ctx), 'local context'),
-                  style: { ...S.tab(false), border: `1px solid ${C.border}`,
-                    opacity: draft.local_ctx == null ? 0.45 : 1 },
-                  children: saving === 'local_context_window' ? '…' : 'save',
-                }),
-                jsx('span', { style: { fontSize: '10px', color: C.muted }, children: 'tokens per local lane' }),
-              ],
-            }),
-
-            // --- free-tier overflow ---
-            // Where work goes when a FREE tier exhausts its monthly cap. This was editable in the
-            // API but had no control, so the one setting that decides whether a capped free tier
-            // silently refuses work or spills to a paid model could not be seen, let alone changed.
-            jsxs('div', {
-              style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' },
-              children: [
-                jsx('span', { style: { ...S.statLabel }, children: 'Free-tier overflow →' }),
-                jsx('select', {
-                  value: draft.overflow ?? (c.free_tier_cap_overflow || ''),
-                  onChange: (e) => setDraft((d) => ({ ...d, overflow: e.target.value })),
-                  style: selectStyle,
-                  children: [
-                    jsx('option', { value: '', style: optionStyle, children: '— refuse work —' }, '__none'),
-                    ...tiers.map((t) => jsx('option', { value: t.name, style: optionStyle, children: t.name }, t.name)),
-                  ],
-                }),
-                jsx('button', {
-                  disabled: saving === 'free_tier_cap_overflow' || draft.overflow == null,
-                  onClick: () => save('free_tier_cap_overflow', draft.overflow ?? '', 'free-tier overflow'),
-                  style: { ...S.tab(false), border: `1px solid ${C.border}`,
-                    opacity: draft.overflow == null ? 0.45 : 1 },
-                  children: saving === 'free_tier_cap_overflow' ? '…' : 'save',
-                }),
-                jsx('span', { style: { fontSize: '10px', color: C.muted },
-                  children: 'where a capped free tier spills. "refuse" fails the task instead.' }),
-              ],
-            }),
-
-            // --- routing & guardrails ---------------------------------------------------
-            // Every one of these was settable through the API but had NO control, so the only way
-            // to change how the router behaves was to hand-edit config.yaml.
+            // --- routing & guardrails (collapsed) ---
             jsxs('div', {
               style: { display: 'flex', flexDirection: 'column', gap: '10px',
                 paddingTop: '8px', borderTop: `1px solid ${C.border}` },
               children: [
                 jsx('div', { style: S.statLabel, children: 'Routing' }),
 
-                // primary label — what the Sol/primary tier is CALLED in this UI
                 jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: '8px' } , children: [
                   jsx('span', { style: { ...S.mono, width: '150px', flexShrink: 0 }, children: 'primary label' }),
                   jsx('input', {
@@ -2085,7 +2176,6 @@ function ConfigView({ data, onSave }) {
                   }),
                 ]}),
 
-                // Basalt probe: the URL every dispatch gates on, and how long it may block for.
                 jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: '8px' } , children: [
                   jsx('span', { style: { ...S.mono, width: '150px', flexShrink: 0 }, children: 'basalt health url' }),
                   jsx('input', {
@@ -2118,35 +2208,28 @@ function ConfigView({ data, onSave }) {
                       opacity: draft.probe_timeout == null ? 0.45 : 1 },
                     children: saving === 'basalt_probe_timeout_s' ? '…' : 'save',
                   }),
-                  jsx('span', { style: { fontSize: '10px', color: C.muted },
-                    children: 'every dispatch blocks up to this long' }),
                 ]}),
 
-                // The Basalt-OFFLINE fallback. Refused if it names a Basalt tier — that would route
-                // onto the thing that just failed.
                 jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: '8px' } , children: [
                   jsx('span', { style: { ...S.mono, width: '150px', flexShrink: 0 }, children: 'local offline →' }),
                   jsx('select', {
-                    value: draft.local_offline ?? (c.local_offline_tier || ''),
+                    value: draft.local_offline ?? (c.local_offline_alias || ''),
                     onChange: (e) => setDraft((d) => ({ ...d, local_offline: e.target.value })),
                     style: selectStyle,
-                    children: tiers.filter((t) => !/basalt/i.test(String(t.provider || ''))).map((t) =>
+                    children: aliases.filter((t) => !/basalt/i.test(String(t.provider || ''))).map((t) =>
                       jsx('option', { value: t.name, style: optionStyle, children: t.name }, t.name)),
                   }),
                   jsx('button', {
-                    disabled: saving === 'local_offline_tier' || draft.local_offline == null,
-                    onClick: () => save('local_offline_tier', draft.local_offline, 'local offline tier'),
+                    disabled: saving === 'local_offline_alias' || draft.local_offline == null,
+                    onClick: () => save('local_offline_alias', draft.local_offline, 'local offline alias'),
                     style: { ...S.tab(false), border: `1px solid ${C.border}`,
                       opacity: draft.local_offline == null ? 0.45 : 1 },
-                    children: saving === 'local_offline_tier' ? '…' : 'save',
+                    children: saving === 'local_offline_alias' ? '…' : 'save',
                   }),
-                  jsx('span', { style: { fontSize: '10px', color: C.muted },
-                    children: 'Basalt tiers are hidden on purpose' }),
                 ]}),
 
                 jsx('div', { style: { ...S.statLabel, marginTop: '4px' }, children: 'Guardrails' }),
 
-                // Probe TTL: how long a healthy/unhealthy verdict is reused before re-probing.
                 jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: '8px' } , children: [
                   jsx('span', { style: { ...S.mono, width: '150px', flexShrink: 0 }, children: 'probe ttl (s)' }),
                   jsx('input', {
@@ -2162,8 +2245,6 @@ function ConfigView({ data, onSave }) {
                       opacity: draft.probe_ttl == null ? 0.45 : 1 },
                     children: saving === 'basalt_probe_ttl_s' ? '…' : 'save',
                   }),
-                  jsx('span', { style: { fontSize: '10px', color: C.muted },
-                    children: '0 = re-probe every call' }),
                 ]}),
 
                 jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: '8px' } , children: [
@@ -2180,14 +2261,10 @@ function ConfigView({ data, onSave }) {
                       opacity: draft.ctx_route == null ? 0.45 : 1 },
                     children: saving === 'pass_context_length_in_route' ? '…' : 'save',
                   }),
-                  jsx('span', { style: { fontSize: '10px', color: C.muted },
-                    children: 'sends context_length with each route' }),
                 ]}),
 
                 jsx('div', { style: { ...S.statLabel, marginTop: '4px' }, children: 'Telemetry' }),
 
-                // One row per numeric telemetry knob: the shape is identical, so listing them by
-                // hand is how a key gets advertised without a control.
                 ...[
                   ['telemetry.cache_ttl_seconds', 'cache ttl (s)', tel.cache_ttl_seconds, 0, 86400, 1],
                   ['telemetry.rolling_window_seconds', 'rolling window (s)', tel.rolling_window_seconds, 60, 2592000, 60],
@@ -2217,8 +2294,6 @@ function ConfigView({ data, onSave }) {
                     ],
                   }, key)),
 
-                // Comma-separated pattern lists. Metred-vs-free is decided by these regexes, so a
-                // typo silently moves a model between billing classes.
                 ...[
                   ['telemetry.paid_model_patterns', 'paid model patterns', tel.paid_model_patterns],
                   ['telemetry.primary_model_patterns', 'primary patterns', tel.primary_model_patterns],
@@ -2243,7 +2318,6 @@ function ConfigView({ data, onSave }) {
                     ],
                   }, key)),
 
-                // Tool allowlists, one tool per line. These decide what a child may call at all.
                 ...[
                   ['edit_tools', 'edit tools', c.edit_tools],
                   ['shell_tools', 'shell tools', c.shell_tools],
@@ -2268,7 +2342,6 @@ function ConfigView({ data, onSave }) {
                     ],
                   }, key)),
 
-                // Compaction ratios. soft must stay under hard or the pair means nothing.
                 jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: '8px' } , children: [
                   jsx('span', { style: { ...S.mono, width: '150px', flexShrink: 0 }, children: 'soft / hard compact' }),
                   jsx('input', {
@@ -2299,8 +2372,6 @@ function ConfigView({ data, onSave }) {
                   }),
                 ]}),
 
-                // Loop guard + escalation, the two switches that decide whether a stuck run retries
-                // forever or hands off.
                 jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } , children: [
                   jsx('span', { style: { ...S.mono, width: '150px', flexShrink: 0 }, children: 'loop guard' }),
                   jsx('input', {
@@ -2315,8 +2386,6 @@ function ConfigView({ data, onSave }) {
                       opacity: draft.loop_guard == null ? 0.45 : 1 },
                     children: saving === 'telemetry.loop_guard_enabled' ? '…' : 'save',
                   }),
-                  jsx('span', { style: { fontSize: '10px', color: C.muted },
-                    children: 'blocks the next identical failing call' }),
                 ]}),
 
                 jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } , children: [
@@ -2333,44 +2402,196 @@ function ConfigView({ data, onSave }) {
                       opacity: draft.task_esc == null ? 0.45 : 1 },
                     children: saving === 'telemetry.task_escalation_enabled' ? '…' : 'save',
                   }),
-                  jsx('span', { style: { fontSize: '10px', color: C.muted },
-                    children: 'promotes a failed task one rung on retry' }),
                 ]}),
+
+                // Escalation ladder
+                jsxs('div', {
+                  children: [
+                    jsx('div', { style: { ...S.statLabel, marginBottom: '4px' }, children: 'Escalation ladder' }),
+                    jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' },
+                      children: [
+                        jsx('span', { style: { ...S.mono, fontSize: '11px', color: C.fg },
+                          children: (draft.ladder ?? (c.escalation_ladder || []).join(' → ')) }),
+                        jsxs('select', {
+                          value: '',
+                          onChange: (e) => {
+                            const pick = e.target.value
+                            if (!pick) return
+                            const cur = draft.ladder ? draft.ladder.split(' → ') : (c.escalation_ladder || [])
+                            setDraft((d) => ({ ...d, ladder: [...cur, pick].join(' → ') }))
+                            e.target.value = ''
+                          },
+                          style: { ...selectStyle, width: '110px' },
+                          children: [jsx('option', { value: '', style: optionStyle, children: 'append…' }),
+                            ...aliases.map((t) =>
+                              jsx('option', { value: t.name, style: optionStyle, children: t.name }, t.name))],
+                        }),
+                        jsx('button', {
+                          onClick: () => setDraft((d) => { const n = { ...d }; delete n.ladder; return n }),
+                          style: { ...S.tab(false), border: `1px solid ${C.border}` },
+                          children: 'reset',
+                        }),
+                        jsx('button', {
+                          disabled: saving === 'telemetry.escalation_ladder',
+                          onClick: () => {
+                            const list = (draft.ladder ?? (c.escalation_ladder || []).join(' → '))
+                              .split('→').map((x) => x.trim()).filter(Boolean)
+                            save('telemetry.escalation_ladder', list, 'escalation ladder')
+                          },
+                          style: { ...S.tab(false), border: `1px solid ${C.border}`, opacity: saving ? 0.5 : 1 },
+                          children: saving === 'telemetry.escalation_ladder' ? '…' : 'save',
+                        }),
+                      ] }),
+                  ],
+                }),
+
+                // parallelism
+                jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }, children: [
+                  jsx('span', { style: { ...S.statLabel }, children: 'Max parallel subagents' }),
+                  jsx('input', {
+                    type: 'number', min: 1, max: 64,
+                    value: draft.max_parallel ?? c.max_parallel_subagents ?? 12,
+                    onChange: (e) => setDraft((d) => ({ ...d, max_parallel: e.target.value })),
+                    style: fieldStyle,
+                  }),
+                  jsx('button', {
+                    disabled: saving === 'max_parallel_subagents',
+                    onClick: () => save('max_parallel_subagents', Number(draft.max_parallel ?? c.max_parallel_subagents ?? 12), 'max parallel'),
+                    style: { ...S.tab(false), border: `1px solid ${C.border}`, opacity: saving ? 0.5 : 1 },
+                    children: saving === 'max_parallel_subagents' ? '…' : 'save',
+                  }),
+                ]}),
+
+                // gate review budget
+                //
+                // When a change is larger than this, the release gate sees a truncated diff and refuses
+                // — correctly, since it cannot vouch for code it did not read. Exposing the cap here is
+                // what lets a large audit be released without hand-editing config.yaml.
+                jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }, children: [
+                  jsx('span', { style: { ...S.statLabel }, children: 'Gate diff budget' }),
+                  jsx('input', {
+                    type: 'number', min: 50000, step: 50000,
+                    value: draft.max_diff_chars ?? c.max_diff_chars ?? 750000,
+                    onChange: (e) => setDraft((d) => ({ ...d, max_diff_chars: e.target.value })),
+                    style: fieldStyle,
+                    title: 'Characters of diff the release gate may review. A change larger than this is refused, not silently half-reviewed.',
+                  }),
+                  jsx('button', {
+                    disabled: saving === 'max_diff_chars',
+                    onClick: () => save('max_diff_chars', Number(draft.max_diff_chars ?? c.max_diff_chars ?? 750000), 'gate diff budget'),
+                    style: { ...S.tab(false), border: `1px solid ${C.border}`, opacity: saving ? 0.5 : 1 },
+                    children: saving === 'max_diff_chars' ? '…' : 'save',
+                  }),
+                ]}),
+
+                // compression provider + model (R20)
+                //
+                // The compaction model is a real, billable route that appears in `aux_routes`, so it
+                // needs a control: an editable key with no control is a feature that does not exist.
+                jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }, children: [
+                  jsx('span', { style: { ...S.statLabel }, children: 'Compression' }),
+                  jsx('input', {
+                    type: 'text', placeholder: 'provider',
+                    value: draft.compression_provider ?? (c.compression && c.compression.provider) ?? '',
+                    onChange: (e) => setDraft((d) => ({ ...d, compression_provider: e.target.value })),
+                    style: { ...fieldStyle, width: '110px' },
+                    title: 'Provider for the compaction model (e.g. commandcode).',
+                  }),
+                  jsx('input', {
+                    type: 'text', placeholder: 'model',
+                    value: draft.compression_model_name ?? (c.compression && c.compression.model) ?? '',
+                    onChange: (e) => setDraft((d) => ({ ...d, compression_model_name: e.target.value })),
+                    style: { ...fieldStyle, width: '220px' },
+                    title: 'Model used to compact long contexts. Shown in Routes under auxiliary routes.',
+                  }),
+                  jsx('button', {
+                    disabled: saving === 'compression_model',
+                    onClick: () => save('compression_model', {
+                      provider: draft.compression_provider ?? (c.compression && c.compression.provider) ?? '',
+                      model: draft.compression_model_name ?? (c.compression && c.compression.model) ?? '',
+                    }, 'compression model'),
+                    style: { ...S.tab(false), border: `1px solid ${C.border}`, opacity: saving === 'compression_model' ? 0.5 : 1 },
+                    children: saving === 'compression_model' ? '…' : 'save',
+                  }),
+                ]}),
+
+                // default alias
+                jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }, children: [
+                  jsx('span', { style: { ...S.statLabel }, children: 'Default alias' }),
+                  jsx('select', {
+                    value: draft.default_alias ?? (c.default_alias || ''),
+                    onChange: (e) => setDraft((d) => ({ ...d, default_alias: e.target.value })),
+                    style: selectStyle,
+                    children: aliases.map((t) =>
+                      jsx('option', { value: t.name, style: optionStyle, children: t.name }, t.name)),
+                  }),
+                  jsx('button', {
+                    disabled: saving === 'default_alias' || draft.default_alias == null,
+                    onClick: () => save('default_alias', draft.default_alias ?? '', 'default alias'),
+                    style: { ...S.tab(false), border: `1px solid ${C.border}`,
+                      opacity: draft.default_alias == null ? 0.45 : 1 },
+                    children: saving === 'default_alias' ? '…' : 'save',
+                  }),
+                ]}),
+
+                // local context window
+                jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }, children: [
+                  jsx('span', { style: { ...S.statLabel }, children: 'Local context window' }),
+                  jsx('input', {
+                    type: 'number', min: 1024, step: 1024,
+                    value: draft.local_ctx ?? (c.local_context_window ?? ''),
+                    onChange: (e) => setDraft((d) => ({ ...d, local_ctx: e.target.value })),
+                    style: fieldStyle,
+                  }),
+                  jsx('button', {
+                    disabled: saving === 'local_context_window' || draft.local_ctx == null,
+                    onClick: () => save('local_context_window', Number(draft.local_ctx), 'local context'),
+                    style: { ...S.tab(false), border: `1px solid ${C.border}`,
+                      opacity: draft.local_ctx == null ? 0.45 : 1 },
+                    children: saving === 'local_context_window' ? '…' : 'save',
+                  }),
+                ]}),
+
+                // free-alias overflow
+                jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }, children: [
+                  jsx('span', { style: { ...S.statLabel }, children: 'Free-alias overflow →' }),
+                  jsx('select', {
+                    value: draft.overflow ?? (c.free_alias_cap_overflow || ''),
+                    onChange: (e) => setDraft((d) => ({ ...d, overflow: e.target.value })),
+                    style: selectStyle,
+                    children: [
+                      jsx('option', { value: '', style: optionStyle, children: '— refuse work —' }, '__none'),
+                      ...aliases.map((t) => jsx('option', { value: t.name, style: optionStyle, children: t.name }, t.name)),
+                    ],
+                  }),
+                  jsx('button', {
+                    disabled: saving === 'free_alias_cap_overflow' || draft.overflow == null,
+                    onClick: () => save('free_alias_cap_overflow', draft.overflow ?? '', 'free-alias overflow'),
+                    style: { ...S.tab(false), border: `1px solid ${C.border}`,
+                      opacity: draft.overflow == null ? 0.45 : 1 },
+                    children: saving === 'free_alias_cap_overflow' ? '…' : 'save',
+                  }),
+                ]}),
+
+                cap && jsxs('div', {
+                  style: { display: 'flex', flexDirection: 'column', gap: '5px',
+                    paddingTop: '6px', borderTop: `1px solid ${C.border}` },
+                  children: [
+                    jsxs('div', { style: { fontSize: '11px', color: C.muted, lineHeight: 1.6 }, children: [
+                      jsx('span', { style: { ...S.mono, color: C.fg }, children: String(num(cap.max_parallel_subagents)) }),
+                      ' may be assigned at once · ',
+                      jsx('span', { style: { ...S.mono, color: C.fg }, children: String(num(cap.local_ceiling)) }),
+                      ' run at once on Basalt',
+                      cap.local_exclusive ? '.' : ' (additive).',
+                    ] }),
+                  ],
+                }),
+
               ],
             }),
 
-            // Capacity, stated as the hardware behaves. Basalt loads ONE profile at a time, so
-            // qwen4 and swift are one slot each, resident one at a time — alternatives, not additive
-            // in flight. Flint is a different provider and may run alongside qwen4 freely.
-            cap && jsxs('div', {
-              style: { display: 'flex', flexDirection: 'column', gap: '5px',
-                paddingTop: '6px', borderTop: `1px solid ${C.border}` },
-              children: [
-                jsxs('div', { style: { fontSize: '11px', color: C.muted, lineHeight: 1.6 }, children: [
-                  jsx('span', { style: { ...S.mono, color: C.fg }, children: String(num(cap.max_parallel_subagents)) }),
-                  ' may be assigned at once · ',
-                  jsx('span', { style: { ...S.mono, color: C.fg }, children: String(num(cap.local_ceiling)) }),
-                  ' run at once on Basalt',
-                  cap.local_exclusive ? '.' : ' (additive).',
-                ] }),
-                cap.local_exclusive && jsxs('div', {
-                  style: { fontSize: '11px', lineHeight: 1.6, color: C.warn },
-                  children: [
-                    'Exclusive: ',
-                    jsx('span', { style: { ...S.mono }, children: (cap.exclusive_tiers || []).join(' OR ') }),
-                    '. Basalt holds one model pack resident at a time and DOES swap on demand (~20-25s per switch), so one batch must not alternate them: the reload costs more than the work. ',
-                    'Flint and Beam are separate providers and may run in parallel.',
-                  ],
-                }),
-                jsxs('div', { style: { fontSize: '11px', color: C.muted, lineHeight: 1.6 }, children: [
-                  'The other ',
-                  jsx('span', { style: { ...S.mono, color: C.fg }, children: String(num(cap.queues_beyond_slots)) }),
-                  ' queue rather than fail, and beyond the queue the router overflows to ',
-                  (cap.overflow_targets || []).join(' / ') || 'none configured',
-                  '.',
-                ] }),
-              ],
-            }),
+          ],
+        }),
 
             !write.supported && jsx('div', {
               style: { display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' },
@@ -2382,9 +2603,10 @@ function ConfigView({ data, onSave }) {
                 }, p)
               ),
             }),
-          ],
-        }),
-      }),
+          ]}),
+      ],
+    }),
+  }),
     ],
   })
 }
@@ -2497,8 +2719,12 @@ function OrchestratePage({ ctx }) {
 
       // Everything below the bar lives in ONE wrapper whose paddingTop provides the separation from
       // the sticky header. Applied here rather than per-view so every page gets the same gap.
-      jsxs('div', {
-        style: S.body,
+      //
+      // PanelSurface also owns the first-display blur: the wrapper is blurred/dimmed until data
+      // lands, and resolves with a paint-only transition (no layout shift). Because the state reads
+      // `data`, a cached snapshot present on the first render renders unblurred — no flash.
+      jsx(PanelSurface, {
+        data,
         children: [
           error && jsx('div', {
             style: {
@@ -2526,8 +2752,7 @@ function OrchestratePage({ ctx }) {
           }),
           view === 'routes' && jsx(RoutesView, { data }),
           view === 'timeline' && jsx(TimelineView, { data }),
-          view === 'budget' && jsx(BudgetView, { data }),
-          view === 'gates' && jsx(GatesView, { data }),
+                    view === 'budget' && jsx(BudgetView, { data }),
           view === 'health' && jsx(HealthView, { data, onRemedy: runRemedy, onJump: setView }),
           view === 'config' && jsx(ConfigView, { data, onSave: saveSetting }),
         ],
@@ -2535,9 +2760,10 @@ function OrchestratePage({ ctx }) {
     ],
   })
 }
-
 const TAB_TITLE = 'Orchestrate'
 
+
+export { TimelineView, RoutesView, OverviewView, PanelSurface }
 
 export default {
   id: PLUGIN_ID,
@@ -2572,7 +2798,7 @@ export default {
           id: 'orchestrate.open',
           label: 'Orchestrate: Open routing and gates',
           keywords: [
-            'orchestrate', 'routing', 'tiers', 'flint', 'beam', 'basalt', 'deepseek',
+            'orchestrate', 'routing', 'aliases', 'flint', 'beam', 'basalt', 'deepseek',
             'sol', 'quota', 'budget', 'gates', 'telemetry', 'escalation', 'escalations',
             'reroute', 'overflow', 'tokens',
           ],
