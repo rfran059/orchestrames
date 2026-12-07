@@ -375,7 +375,28 @@ def collect_snapshot(
                     content = full.read_text(encoding="utf-8", errors="replace")
                     ut_lines.append(f"--- new file: {rel}\n{content}")
                 else:
-                    ut_lines.append(f"--- new file: {rel} (binary or >8KB)")
+                    # A LARGE FILE IS SUMMARISED, BUT ITS CONTENT MUST STILL BE FINGERPRINTED.
+                    #
+                    # The placeholder used to be the bare string "(binary or >8KB)". `combined` is
+                    # both the review text AND the hash input for `GitSnapshot.fingerprint`, so an
+                    # untracked file above 8 KB had its content excluded from BOTH: editing it after
+                    # a release left the release fingerprint bit-identical, and the judge never saw
+                    # the bytes. Measured: a 30 KB untracked file edited from PAYLOAD 'A' to 'B'
+                    # produced the same fingerprint, so the commit gate waved it through.
+                    #
+                    # The digest keeps the text bounded (no 8 MB dump into a finite judge window)
+                    # while making the content part of the fingerprint, so any edit still voids the
+                    # release and the judge is told a digest exists rather than nothing at all.
+                    digest = ""
+                    try:
+                        h = hashlib.sha256()
+                        with full.open("rb") as fh:
+                            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                                h.update(chunk)
+                        digest = f" sha256={h.hexdigest()}"
+                    except OSError:
+                        digest = " sha256=<unreadable>"
+                    ut_lines.append(f"--- new file: {rel} (binary or >8KB){digest}")
             except OSError:
                 ut_lines.append(f"--- new file: {rel} (unreadable)")
         parts.append("\n".join(ut_lines))
