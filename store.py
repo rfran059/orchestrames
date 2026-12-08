@@ -1474,6 +1474,7 @@ class OrchestrateStore:
                     continue
                 out = {}
                 touched = 0
+                peak = 0
                 for bucket, inner in windowed.items():
                     if not isinstance(inner, Mapping):
                         out[bucket] = inner
@@ -1484,10 +1485,22 @@ class OrchestrateStore:
                         per[new] = _as_int(per.get(new, 0)) + n
                         per.pop(old, None)
                         touched += n
+                        peak = max(peak, n)
                     out[bucket] = per
                 if touched:
                     data[key] = out
-                    moved[key] = touched
+                    # REPORT THE PEAK, NOT THE SUM ACROSS BUCKETS.
+                    #
+                    # The daily map legitimately holds the SAME reservation under two keys while the
+                    # UTC->local migration is outstanding: `_write_budget` publishes the rollback
+                    # mirror under the UTC day AND keeps the bucket the modern counters used, and
+                    # `_load_budget` merges that mirror back with max. Summing the buckets therefore
+                    # counted one reservation once per spelling. Measured: a single
+                    # reserve_alias_slot("flint", 3, period="day") made rename_alias_usage report
+                    # alias_requests_day=2 (the local 2026-12-07 bucket plus its UTC 2026-12-08 twin).
+                    # Max is the conflict rule every other reader of this map already applies
+                    # (`_merge_counters._pick`, the mirror's own per_alias_total, quota_status).
+                    moved[key] = peak
             if moved:
                 self._write_budget(data)
         return moved

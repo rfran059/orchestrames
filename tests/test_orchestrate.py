@@ -16,6 +16,7 @@ import tempfile
 import threading
 import time
 import unittest
+import datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -103,7 +104,15 @@ class TestDashboardAggregate(unittest.TestCase):
             "alias_requests": {"flint": 5, "beam": 1},
             # flint is capped PER DAY, so its reservation lives in the daily bucket. A monthly entry
             # here would be a different alias's basis and must not count toward today.
-            "alias_requests_day": {time.strftime("%Y-%m-%d", time.gmtime()): {"flint": 2}},
+            #
+            # THE KEY MUST BE THE LOCAL CALENDAR DAY. This seeded `time.gmtime()` (UTC) while
+            # `_aggregate._budget_day_key` computes the LOCAL day — the exact disagreement its
+            # docstring says was fixed. It only failed during the hours when UTC and local are on
+            # different dates (measured: UTC 2026-12-08 vs local 2026-12-07), so the suite went green
+            # in the afternoon and red in the evening: a time-of-day-dependent failure.
+            "alias_requests_day": {
+                datetime.datetime.now().astimezone().strftime("%Y-%m-%d"): {"flint": 2}
+            },
             "alias_requests_month": {"2026-12": {"beam": 2}},
         }), encoding="utf-8")
         (self.data / "state.json").write_text(json.dumps({
