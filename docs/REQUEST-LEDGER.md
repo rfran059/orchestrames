@@ -33,7 +33,7 @@ the tests are.
 ### R1 — Config page: route disable toggle
 **Asked:** "incorporate a toggle disable button for routes in the config page (like qwen4 or swift or
 flint) that prevents delegation to that route and instead sends it to the next available."
-**Status:** `BUILD` (model layer + API + UI all landed; 473 tests green; needs UI verification)
+**Status:** `BUILD` (model layer + API + UI landed; 638 tests green, including the "refuses to disable the last enabled route" guard. Needs operator confirmation in the UI — the desktop copy must be synced and the app restarted.)
 **Spec:** `delegation.backends.orchestrate.disabled_aliases` list. Disabled alias removed from the
 candidate map in `route_task` before any guard runs, so approval / Basalt reroute / cap overflow /
 cooldown / vision promotion all skip it. Approval guard must never fall to a non-approved alias.
@@ -53,7 +53,7 @@ Refuses to disable the last enabled route.
 
 ### R4 — Vision toggle shows broken text
 **Asked:** "when you toggle vision you get broken text."
-**Status:** `BUILD` (diagnosed)
+**Status:** `BUILD` (fixed in source: the server now reports the alias transition and the UI suppresses an absent side. 638 tests green. Needs operator confirmation after the app restart.)
 **Cause:** the screenshot shows `Saved qwen4 vision: null -> null`. The `alias_vision` save response
 carries no previous/new value, so the status line prints nulls.
 **Spec:** the save response must report the actual before/after (`vision: true -> false`), and the UI

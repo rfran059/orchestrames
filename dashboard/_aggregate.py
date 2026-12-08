@@ -1112,6 +1112,10 @@ def apply_setting(key: str, value: Any,
         }
 
         before = block.get(key)
+        # Per-operation transition values, for keys that do not name a config key of their own
+        # (`alias_vision`, `route_disable`). Without this the response's generic before/after are
+        # both None and the UI can only say that something was saved, not what changed.
+        _alias_ops: dict[str, dict[str, Any]] = {}
 
         if key in ("free_alias_monthly_cap",):
             if not isinstance(value, Mapping):
@@ -1555,12 +1559,27 @@ def apply_setting(key: str, value: Any,
                 return {"ok": False, "error": f"unknown alias {name!r}",
                         "configured": sorted(by_name)}
             idx = by_name[name]
+            # Capture the PREVIOUS state before overwriting it: the response below reports the
+            # transition, and reading it afterwards would only ever say `new -> new`.
+            _prev_vision = bool(aliases[idx].get("trust_supports_vision",
+                                                aliases[idx].get("supports_vision", False)))
             # Update BOTH supports_vision and trust_supports_vision together, in ONE dict
             # update: the codebase learned that writing only one of the pair left the
             # two drifting (a claim that says vision while trust says text-only, or the
             # reverse).
             aliases[idx] = {**aliases[idx], "supports_vision": vision, "trust_supports_vision": vision}
             block[block_alias_key] = aliases
+            # Report the change as the ALIAS state, not as the raw config block. The generic
+            # `before`/`after` below carry `block.get(key)` — for `alias_vision` that key is not a
+            # config key at all, so the response omitted the fields entirely and the UI printed a
+            # bare "Saved qwen4 vision" with no indication of what changed.
+            if _prev_vision == vision:
+                transition = {"before": _prev_vision, "after": vision,
+                              "unchanged": True}
+            else:
+                transition = {"before": _prev_vision, "after": vision}
+            _alias_ops.setdefault("alias_vision", {}).update(
+                {"alias": name, **transition})
 
         elif key == "alias_rename":
             # Renaming a alias is a MULTI-KEY change, not a text edit. The old name is referenced by
@@ -1747,6 +1766,17 @@ def apply_setting(key: str, value: Any,
                     new_list.append(a)
             # Also preserve any toggled alias order not in alias_names (already validated, so none).
             block["disabled_aliases"] = new_list
+            # Report the transition per alias, same reason as alias_vision: `disabled_aliases` is a
+            # list, so the generic before/after block diff is unreadable in a status line.
+            _alias_ops.setdefault("route_disable", {})
+            for alias_name, db in toggles:
+                was = alias_name in seen_cur
+                _alias_ops["route_disable"].setdefault("toggles", []).append(
+                    {"alias": alias_name, "before": was, "after": db, "changed": was != db})
+            if len(toggles) == 1:
+                _one = _alias_ops["route_disable"]["toggles"][0]
+                _alias_ops["route_disable"].update(
+                    {"alias": _one["alias"], "before": _one["before"], "after": _one["after"]})
 
         elif key == "alias_assignment":
             # Which alias each ROLE dispatches to. Two payload shapes are accepted:
@@ -1918,6 +1948,13 @@ def apply_setting(key: str, value: Any,
         # save from one accepted unverified, instead of inferring it from the absence of an error.
         if key == "alias_model" and alias_model_meta:
             out.update(alias_model_meta)
+        # A transition for a key that is an OPERATION rather than a config key. `before`/`after`
+        # above come from `block.get(key)`, which is None for these, so without this the UI can
+        # report only that a save happened — the operator's complaint was exactly that.
+        if key in _alias_ops:
+            out.update(_alias_ops[key])
+            out["before"] = _alias_ops[key].get("before")
+            out["after"] = _alias_ops[key].get("after")
         return out
     except Exception as exc:
         return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
