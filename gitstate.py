@@ -293,13 +293,60 @@ def commit_problem(repo_path: str | None, command: str) -> str | None:
     if not root:
         return "no released git repository is recorded for this conversation"
     cmd = command or ""
-    if re.search(r"(?i)(?:^|\s)--amend\b", cmd):
-        return "`--amend` rewrites an existing commit and is not covered by a release verdict"
-    if re.search(r"(?i)(?:^|\s)--no-verify\b", cmd):
-        return "`--no-verify` skips the hooks that guard this repository"
+    unsafe_flag, unsafe_why = _unsafe_commit_flag(cmd)
+    if unsafe_flag:
+        return unsafe_why
     if _unmerged_paths(root):
         return "the index has unresolved merge conflicts"
     return None
+
+
+#: Long options git refuses on a released commit, in any unambiguous abbreviation.
+#:
+#: A deny-list matched with a literal `re.search(r"--amend\b")` is defeated by typing fewer letters.
+#: Git accepts ANY unambiguous prefix of a long option, so `--amen`, `--am`, `--no-veri` and the
+#: documented short form `-n` (for `--no-verify`) all select the refused behaviour while the literal
+#: regexp sees nothing. Measured before this fix: of eight spellings, only the two fully-spelled ones
+#: were blocked and all six evasions passed.
+_UNSAFE_COMMIT_LONG = ("--amend", "--no-verify")
+
+#: Short options that select a refused behaviour. `-n` is git's documented spelling of
+#: `--no-verify` for `git commit`; it may also arrive bundled (`-nm x`, `-an`).
+_UNSAFE_COMMIT_SHORT = "n"
+
+
+def _unsafe_commit_flag(command: str) -> tuple[str, str]:
+    """(offending token, refusal message) for a refused commit option, else ("", "").
+
+    Mirrors `rules.canonical_push_flag`: an AMBIGUOUS prefix is resolved toward refusal, because
+    "cannot tell" must never read as "safe". Unknown options are left alone so nothing becomes safe
+    by accident.
+    """
+    token_re = re.compile(r"""[^\s'"]+|"[^"]*"|'[^']*'""")
+    for raw in token_re.findall(command):
+        token = raw.strip("\"'")
+        if token.startswith("--"):
+            name = token.partition("=")[0]
+            if name in _UNSAFE_COMMIT_LONG:
+                hit = name
+            else:
+                # Resolve AMBIGUOUS prefixes toward refusal, exactly like `canonical_push_flag`:
+                # "cannot tell" must never read as "safe". Measured: `git commit --am` really does
+                # resolve to `--amend` (commit count stayed 2 and the prior commit was replaced), so
+                # a length cut-off that spared short prefixes spared a working evasion. A prefix git
+                # itself would reject as ambiguous is refused rather than guessed at.
+                matches = [f for f in _UNSAFE_COMMIT_LONG if f.startswith(name)]
+                hit = matches[0] if matches else ""
+            if hit == "--amend":
+                return raw, "`--amend` rewrites an existing commit and is not covered by a release verdict"
+            if hit == "--no-verify":
+                return raw, "`--no-verify` skips the hooks that guard this repository"
+        elif token.startswith("-") and len(token) > 1:
+            # A cluster of short flags (`-nm`, `-an`). `-` alone and `--` are not options.
+            cluster = token[1:]
+            if _UNSAFE_COMMIT_SHORT in cluster:
+                return raw, "`--no-verify` skips the hooks that guard this repository"
+    return "", ""
 
 
 def collect_snapshot(
