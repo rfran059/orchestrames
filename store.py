@@ -1334,6 +1334,31 @@ class OrchestrateStore:
                     _inner = months.get(_other)
                     if isinstance(_inner, Mapping):
                         used = max(used, _cap_as_int(_inner.get(alias), cap))
+            # TELEMETRY FLOOR: the request cap is defined in API CALLS, and this counter numbers
+            # DISPATCHES. One delegated child that greps and reads for a hundred turns spends ~100
+            # provider requests and 1 unit here, so the local counter reads "11/1000" while the
+            # provider has already billed ~242 — the guard fires roughly an order of magnitude too
+            # late, which is exactly the overrun it exists to prevent (measured upstream: a real
+            # "used all 1000 free requests" 429).
+            if cap > 0:
+                # REUSE THE ONE AUTHORITATIVE NUMBER. `alias_window_totals` already computes
+                # max(reservations, telemetry API requests) per alias and per own window, and its
+                # docstring records why: the provider bills REQUESTS while this counter numbers
+                # DISPATCHES, so a child that greps and reads for a hundred turns spends ~100
+                # requests and 1 unit here. Counting dispatches only made the local guard fire about
+                # an order of magnitude too late — the overrun it exists to prevent.
+                #
+                # Two implementations of "how much have we used" is itself the bug this function was
+                # written to remove, so this asks it rather than recomputing.
+                try:
+                    _usage = self.alias_window_totals(
+                        {alias: cap},
+                        {alias: "day" if daily else "month"},
+                    )
+                    used = max(used, int((_usage.get(alias) or {}).get("used") or 0))
+                except Exception:
+                    # A bookkeeping read must never fail a dispatch; keep the counter-only figure.
+                    pass
             capped = cap > 0
             granted = (not capped) or used < cap
             if granted:
