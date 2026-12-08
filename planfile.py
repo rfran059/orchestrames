@@ -23,6 +23,7 @@ import hashlib
 import os
 import re
 import threading
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -62,7 +63,12 @@ def _atomic_replace(target: Path, text: str) -> None:
     sibling temp file in the same directory and renaming means the original is either untouched or
     wholly superseded.
     """
-    tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+    # A UNIQUE temp name, matching store._write_json_atomic. `.{name}.{pid}.tmp` collides for two
+    # writes in the same process: one writer's os.replace moves the file out from under the other, and
+    # the loser either fails or interleaves its payload through the same path. The lock masks this
+    # today, but a temp name that is only safe *because* of a caller's lock is a trap for the next
+    # call site. The uuid makes the collision impossible regardless of who calls this.
+    tmp = target.with_name(f".{target.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
     with tmp.open("w", encoding="utf-8", newline="\n") as fh:
         fh.write(text)
         fh.flush()
@@ -622,13 +628,35 @@ def plan_gate(
     judged_fp = str(conv.get("plan_judged_fingerprint") or "")
     verdict = str(conv.get("plan_approval_verdict") or "")
     live_fp = str(parsed.get("fingerprint") or "")
+
+    # AN APPROVAL IS BOUND TO A PATH, NOT JUST TO CONTENT.
+    #
+    # `PLAN_HEADER` is canonical, so two freshly created ledgers are BYTE-IDENTICAL and hash equal.
+    # With a content-only comparison, project A's approval for its own empty ledger also certified
+    # project B's empty ledger — and B's plan was never submitted to the judge at all. Measured: A
+    # approved at 4602c0ec..., a brand-new B ledger also hashed 4602c0ec..., and
+    # plan_gate_problem(conv, cwd=B) returned None, so B could release on A's verdict.
+    #
+    # Same rule as the diff fingerprint: approving one artifact must not approve a different one that
+    # happens to look the same. A conversation that recorded no path predates this binding, so the
+    # content comparison stands for it rather than retroactively invalidating every open approval.
+    same_plan = True
+    if approved_fp and recorded_path:
+        try:
+            same_plan = Path(recorded_path).resolve() == Path(path).resolve()
+        except OSError:
+            same_plan = False
+
     # Order matters. An approval that still matches is `approved`; anything the judge READ and
     # refused is `rejected` (re-submitting is not what is missing — the plan needs work); anything
     # whose judged content no longer matches is `stale`; nothing judged at all is `never_submitted`.
-    if approved_fp and approved_fp == live_fp and verdict == "approved":
+    if approved_fp and approved_fp == live_fp and verdict == "approved" and same_plan:
         state = "approved"
-    elif approved_fp and approved_fp != live_fp:
-        state = "stale"
+    elif approved_fp and (approved_fp != live_fp or not same_plan):
+        # A DIFFERENT PLAN, not a stale one: the judged artifact is not this file, so this file has
+        # never been judged. Reporting `stale` would imply the operator only needs to re-run, but no
+        # verdict was ever issued for this path.
+        state = "never_submitted" if not same_plan else "stale"
     elif judged_fp and judged_fp != live_fp:
         state = "stale"
     elif judged_fp and verdict and verdict != "approved":
