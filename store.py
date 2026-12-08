@@ -1408,6 +1408,54 @@ class OrchestrateStore:
                 "summary": summary,
             }
 
+    def release_alias_slot(self, alias: str, cap: int, month: str | None = None,
+                           period: str | None = None) -> dict[str, Any]:
+        """Give back ONE slot taken by :meth:`reserve_alias_slot` for the same window.
+
+        A reservation is taken for the alias a route *expects* to dispatch, but the vision re-home
+        path can then move the route to a different alias. Without this, the abandoned alias stayed
+        charged (burning a request it never received) and the real destination was never counted —
+        a double-spend on one side and an unmetered dispatch on the other.
+
+        Decrements, never below zero: a double release must not manufacture allowance. Same bucket
+        arithmetic as the reserve, including the UTC->local day-key fallback, so the release lands on
+        the bucket the reserve actually incremented.
+        """
+        if month:
+            daily = _is_daily_key(month)
+        else:
+            daily = _is_daily(period if period is not None else _default_period_for(alias))
+        bucket_key = (month or (_day_key() if daily else _month_key()))
+        store_field = "alias_requests_day" if daily else "alias_requests_month"
+        with self._cross_process_lock(), self._lock:
+            data = self._load_budget()
+            months = data.get(store_field)
+            released = 0
+            # ONLY THE ACTIVE BUCKET. The daily map can also hold a UTC twin published for the
+            # rollback mirror; decrementing that one changes nothing the reader counts (quota_status
+            # consults the active local bucket once the cutover is recorded) but still reported
+            # `released: True`, so a double release looked successful while the real counter sat at
+            # zero. The reserve always writes `bucket_key`, so that is where a reservation lives.
+            if isinstance(months, Mapping):
+                raw_inner = months.get(bucket_key)
+                inner: dict[str, Any] = dict(raw_inner) if isinstance(raw_inner, Mapping) else {}
+                current = _as_int(inner.get(alias, 0))
+                if current > 0:
+                    inner[alias] = current - 1
+                    if inner[alias] <= 0:
+                        inner.pop(alias, None)
+                    months2: dict[str, Any] = dict(months)
+                    months2[bucket_key] = inner
+                    data[store_field] = months2
+                    released = 1
+                    self._write_budget(data)
+            return {
+                "released": bool(released),
+                "alias": alias,
+                "period": "day" if daily else "month",
+                "bucket": bucket_key,
+            }
+
     def record_sol_spend(self, count: int = 1) -> dict[str, Any]:
         with self._cross_process_lock(), self._lock:
             data = self._load_budget()
