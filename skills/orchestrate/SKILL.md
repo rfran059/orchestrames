@@ -115,6 +115,17 @@ or the test asserts the wrong thing (a fake SHA can make a test pass for the wro
   It passes in the afternoon and fails in the evening, only during the hours when UTC and local are on
   different dates — so a bug can sit in the suite for days. Seed the same clock the reader uses.
 
+- **A process-local lock is not a lock.** `threading.RLock` serialises threads in ONE process; the
+  gateway and a CLI are different processes with different RLocks. The plan ledger had this and lost
+  requests (measured: 4 processes x 6 appends -> 18 of 24 entries, 6 unique ids). Any read-modify-write
+  of a file two processes can reach needs an OS-level lock: copy `store._cross_process_lock` /
+  `planfile._ledger_file_lock` (flock / msvcrt). Lock a SIBLING file, never the file you are about to
+  `os.replace`. A threaded test cannot see this defect, so test it with real subprocesses.
+- **A fixture that passes the wrong path hides a real contract.** `append_request` takes the LEDGER
+  FILE; passing the project directory "worked" in no test and raised `PermissionError` on read only
+  when exercised for real. Before blaming code, check the caller matches the documented parameter —
+  and conversely, exercise the tool path (`runtime.tool_orchestrate_plan`) rather than only the API.
+
 ## v3 Automatic Guardrails & Telemetry
 
 - **Loop Guard:** If you or a subagent repeats the exact same failing tool call 3 times (or oscillates `A -> B -> A -> B` with failures), the plugin blocks the next identical call so you stop burning tokens and change strategy. It never downgrades your model.
