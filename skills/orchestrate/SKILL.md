@@ -90,6 +90,14 @@ or the test asserts the wrong thing (a fake SHA can make a test pass for the wro
 - **`git diff HEAD` compares HEAD to the working tree**, so the worktree fingerprint alone cannot see a staged version differing from the reviewed copy. `gitstate.staged_index_problem()` closes that case; keep both checks.
 - **Flint and Beam are text-only.** Any delegated task carrying images must set `vision_required: true`.
 
+- **Strip `PYTHONPATH` when shelling out to a mutation check.** The Hermes `execute_code` kernel
+  injects `<hermes-home>/hermes-agent` into `PYTHONPATH`, and that tree has its own `tests/` package.
+  A copied `orchestrate` directory therefore resolves `import tests.x` to *Hermes's* tests, so
+  `unittest` reports `ModuleNotFoundError` and a non-vacuity probe reads as "NOT CAUGHT" for a reason
+  unrelated to the mutation. Pass
+  `env={k: v for k, v in os.environ.items() if k != "PYTHONPATH"}` to every `subprocess.run` that runs
+  the suite, and confirm a BASELINE green before mutating — a red baseline means the harness changed,
+  not the guard.
 - **A deny-list matched with a literal token loses to fewer letters.** Git expands any UNAMBIGUOUS
   prefix of a long option, so `re.search(r"--amend\b")` (and `flag in (...)`, and `.startswith`)
   sees nothing when the caller types `--amen` or `--am` — measured, `git commit --am` really does

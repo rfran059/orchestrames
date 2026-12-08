@@ -1263,6 +1263,20 @@ def load_settings(raw_config: Any = None) -> OrchestrateSettings:
         s.basalt_probe_timeout_s = max(0.1, float(block["basalt_probe_timeout_s"]))
     if "basalt_probe_ttl_s" in block:
         s.basalt_probe_ttl_s = max(0.0, float(block["basalt_probe_ttl_s"]))
+        # This ONE knob controls TWO things: how long a `/slots` probe is cached, and whether the
+        # local-seat lease exists at all (`delegation._claim_local_slot` returns early at `ttl <= 0`).
+        # An operator setting it to 0 to mean "always probe fresh" therefore also turns the one-slot
+        # guarantee ADVISORY — qwen4/swift exclusivity then rests entirely on what a live probe happens
+        # to report. The behaviour is a legitimate opt-out (tests rely on it), so warn rather than
+        # override: a silent capacity downgrade is the failure mode worth preventing.
+        if s.basalt_probe_ttl_s <= 0:
+            warnings.warn(
+                "basalt_probe_ttl_s is 0: local-seat leases are DISABLED, so qwen4/swift exclusivity "
+                "is advisory only (a concurrent burst may over-admit the single local pack). Set a "
+                "positive value (default 15.0) to keep admission enforced.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
     if block.get("local_offline_alias"):
         s.local_offline_alias = str(block["local_offline_alias"])
     if isinstance(block.get("offline_role_aliases"), dict):
