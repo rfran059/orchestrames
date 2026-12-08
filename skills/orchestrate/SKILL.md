@@ -134,6 +134,21 @@ or the test asserts the wrong thing (a fake SHA can make a test pass for the wro
   when exercised for real. Before blaming code, check the caller matches the documented parameter —
   and conversely, exercise the tool path (`runtime.tool_orchestrate_plan`) rather than only the API.
 
+- **Restoring a monkeypatched `staticmethod` by assignment poisons the whole suite.** `getattr`
+  returns the plain function for a staticmethod, so `C.x = C.x` on teardown re-binds it as an
+  INSTANCE method. The module still passes alone; five unrelated tests then fail with "takes 1
+  positional argument but 2 were given". Read the descriptor from `C.__dict__["x"]` and put it back
+  with `staticmethod(...)`. Symptom to recognise: a full-suite failure set that is disjoint from the
+  module you just added, and that disappears when the new file is excluded.
+
+- **A cap counts what the PROVIDER counts, not what you counted.** `free_alias_monthly_cap` is a
+  request allowance, but the local counter incremented once per DISPATCH — one child that greps and
+  reads for a hundred turns spends ~100 requests and 1 unit. The dashboard already computed the honest
+  number and the enforcement did not, so the guard fired about an order of magnitude late (measured
+  upstream: a real "used all 1000 free requests" 429). Before enforcing a provider limit, find out
+  what unit the provider meters; take `max(reservations, telemetry requests)`, never reservations
+  alone.
+
 ## v3 Automatic Guardrails & Telemetry
 
 - **Loop Guard:** If you or a subagent repeats the exact same failing tool call 3 times (or oscillates `A -> B -> A -> B` with failures), the plugin blocks the next identical call so you stop burning tokens and change strategy. It never downgrades your model.
