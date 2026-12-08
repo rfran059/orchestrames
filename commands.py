@@ -472,7 +472,10 @@ class OrchestrateCommand:
             )
             lines = [
                 f"Orchestrate: {'ON' if self.store.is_enabled() else 'OFF'} | "
-                f"Gates: {'UNLOCKED' if self.store.is_unlocked() else 'ENFORCED'}",
+                # The unlock is PER CONVERSATION. `is_unlocked()` is a deprecated shim hard-wired to
+                # False, so reading it here printed "ENFORCED" even for a conversation the operator
+                # had explicitly unlocked — the status line contradicted the gate.
+                f"Gates: {'UNLOCKED' if self.store.is_conv_unlocked(conv_id) else 'ENFORCED'}",
                 f"Basalt ({p.url}): {basalt_str} | Max parallel subagents: {settings.max_parallel_subagents}",
                 f"Session ({conv_id}): lane={conv['lane']} ({conv['lane_reason']})",
                 f"  release_verdict={conv['release_verdict']} (fp={fp}) | "

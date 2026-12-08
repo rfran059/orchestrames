@@ -987,7 +987,9 @@ class OrchestrateRuntime:
         payload: dict[str, Any] = {
             "ok": True,
             "enabled": self.store.is_enabled(),
-            "unlocked": self.store.is_unlocked(),
+            # Report THIS conversation's unlock, not the deprecated process-wide shim (always False):
+            # `orchestrate_status` told a caller its gates were locked even after it had unlocked.
+            "unlocked": self.store.is_conv_unlocked(conv_id),
             "conversation_id": conv_id,
             "lane": conv["lane"],
             "lane_reason": conv["lane_reason"],
