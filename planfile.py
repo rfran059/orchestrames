@@ -20,6 +20,7 @@ Nothing in this module calls a model. The judge is invoked through ``gates.sol_c
 from __future__ import annotations
 
 import hashlib
+import contextlib
 import os
 import re
 import threading
@@ -42,7 +43,7 @@ _LEDGER_LOCKS_GUARD = threading.Lock()
 
 
 def _ledger_lock(path: Path) -> threading.RLock:
-    """The re-entrant lock for one ledger file (process-local, like the store's own locking)."""
+    """The re-entrant lock for one ledger file (process-local)."""
     try:
         key = str(path.resolve()).lower()
     except OSError:
@@ -53,6 +54,75 @@ def _ledger_lock(path: Path) -> threading.RLock:
             lock = threading.RLock()
             _LEDGER_LOCKS[key] = lock
         return lock
+
+
+#: Depth is THREAD-local and module-level, exactly like `store._LOCK_DEPTH`. flock/msvcrt lock
+#: against a file DESCRIPTOR, so a nested acquisition on the same thread would open a second
+#: descriptor and block forever on itself. Tracking depth per thread makes the lock re-entrant for the
+#: nesting this module actually does (`ensure_plan` -> `append_request` -> `_write_ledger`).
+_LEDGER_LOCK_DEPTH = threading.local()
+
+
+@contextlib.contextmanager
+def _ledger_file_lock(path: Path):
+    """Exclusive lock on one ledger file, held ACROSS PROCESSES.
+
+    `_ledger_lock` is a `threading.RLock`, so it serialises threads inside ONE process. The gateway and
+    a CLI are separate processes with their own RLocks: both can read the ledger, both can grant the
+    next `R<n>`, and the second write overwrites the first — a request the operator filed silently
+    disappears. The same lost-update applies to `set_status`, whose read-modify-write can drop a
+    status change made by the other process.
+
+    This mirrors `OrchestrateStore._cross_process_lock`, which already closes the identical hole for
+    `budget.json`/`state.json` (measured there: 4 processes x 25 updates landed 25 of 100). A no-op
+    where the platform has neither fcntl nor msvcrt: degrading to in-process serialisation is never
+    worse than before.
+    """
+    depth = getattr(_LEDGER_LOCK_DEPTH, "depth", 0)
+    if depth:
+        _LEDGER_LOCK_DEPTH.depth = depth + 1
+        try:
+            yield
+        finally:
+            _LEDGER_LOCK_DEPTH.depth = depth
+        return
+
+    fh = None
+    _LEDGER_LOCK_DEPTH.depth = 1
+    try:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            # A sibling of the ledger, not the ledger itself: locking the file we are about to replace
+            # would drop the lock at the moment `os.replace` swaps the inode.
+            lock_path = path.with_name(f".{path.name}.lock")
+            fh = open(lock_path, "a+", encoding="utf-8")
+            try:
+                import fcntl  # POSIX
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            except ImportError:
+                try:
+                    import msvcrt  # Windows
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+                except (ImportError, OSError):
+                    pass  # in-process lock only
+        except OSError:
+            fh = None
+        yield
+    finally:
+        _LEDGER_LOCK_DEPTH.depth = 0
+        if fh is not None:
+            try:
+                try:
+                    import fcntl
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                except ImportError:
+                    import msvcrt
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+            except Exception:
+                pass
+            fh.close()
 
 
 def _atomic_replace(target: Path, text: str) -> None:
@@ -390,7 +460,10 @@ def ensure_plan(
     # lock, so an unserialised creator could pass its own `exists()` check, be overtaken by a writer
     # that populates the ledger, and then TRUNCATE it back to the header. Creating under the same
     # lock and using exclusive creation ('x') makes the create-once guarantee real.
-    with _ledger_lock(target):
+    # BOTH locks: the RLock serialises threads here, the file lock serialises PROCESSES (gateway
+    # + CLI). Without the second, two processes both read the ledger, both grant the next id, and
+    # the later write erases the earlier request.
+    with _ledger_lock(target), _ledger_file_lock(target):
         try:
             with target.open("x", encoding="utf-8", newline="\n") as fh:
                 fh.write(PLAN_HEADER)
@@ -423,7 +496,10 @@ def append_request(
     target = Path(path)
     # Serialised: this reads the WHOLE ledger and writes it back, so an interleaved writer
     # could be erased mid-flight and two appends could take the same id.
-    with _ledger_lock(target):
+    # BOTH locks: the RLock serialises threads here, the file lock serialises PROCESSES (gateway
+    # + CLI). Without the second, two processes both read the ledger, both grant the next id, and
+    # the later write erases the earlier request.
+    with _ledger_lock(target), _ledger_file_lock(target):
         if not target.exists():
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(PLAN_HEADER, encoding="utf-8", newline="\n")
@@ -489,7 +565,10 @@ def set_status(
     target = Path(path)
     # Serialised: this reads the WHOLE ledger and writes it back, so an interleaved writer
     # could be erased mid-flight and two appends could take the same id.
-    with _ledger_lock(target):
+    # BOTH locks: the RLock serialises threads here, the file lock serialises PROCESSES (gateway
+    # + CLI). Without the second, two processes both read the ledger, both grant the next id, and
+    # the later write erases the earlier request.
+    with _ledger_lock(target), _ledger_file_lock(target):
         if not target.exists():
             return False
         plan = _load(target)
