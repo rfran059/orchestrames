@@ -1,0 +1,396 @@
+{
+  "config": {
+    "aliases": [
+      {
+        "name": "qwen4",
+        "provider": "custom:basalt",
+        "billing": "unmetered",
+        "context_length": 524288,
+        "context_source": "endpoint"
+      },
+      {
+        "name": "swift",
+        "provider": "custom:basalt",
+        "billing": "unmetered",
+        "context_length": 262144,
+        "context_source": "endpoint"
+      },
+      {
+        "name": "flint",
+        "provider": "commandcode",
+        "billing": "request_cap",
+        "context_length": 262144,
+        "context_source": "endpoint"
+      },
+      {
+        "name": "beam",
+        "provider": "commandcode",
+        "billing": "request_cap",
+        "disabled": true,
+        "context_length": 1048576,
+        "context_source": "endpoint"
+      },
+      {
+        "name": "solar",
+        "provider": "nous",
+        "billing": "usage_cap",
+        "context_length": 524288,
+        "context_source": "endpoint"
+      },
+      {
+        "name": "deepseek",
+        "provider": "commandcode",
+        "billing": "metered",
+        "context_length": 1048576,
+        "context_source": "endpoint"
+      },
+      {
+        "name": "sol",
+        "provider": "openai-codex",
+        "billing": "plan",
+        "context_length": 1050000,
+        "context_source": "endpoint"
+      }
+    ],
+    "disabled_aliases": [
+      "beam"
+    ],
+    "free_alias_monthly_cap": {
+      "flint": 1000,
+      "beam": 1000
+    },
+    "free_alias_cap_period": {
+      "flint": "day",
+      "beam": "day",
+      "solar": "month"
+    },
+    "offline_role_aliases": {
+      "scout": "flint",
+      "worker": "flint",
+      "coder": "beam",
+      "thinker": "beam",
+      "specialist": "beam",
+      "reviewer": "beam"
+    },
+    "role_default_aliases": {
+      "scout": "qwen4",
+      "worker": "qwen4",
+      "coder": "qwen4",
+      "thinker": "beam",
+      "specialist": "deepseek",
+      "reviewer": "deepseek"
+    },
+    "escalation": {
+      "local_fail_threshold": 2,
+      "deepseek_fail_threshold": 2
+    },
+    "escalation_ladder": [
+      "qwen4",
+      "beam",
+      "deepseek"
+    ],
+    "max_parallel_subagents": 8,
+    "default_alias": "qwen4",
+    "local_context_window": 262144,
+    "free_alias_cap_overflow": "deepseek",
+    "basalt_health_url": "http://127.0.0.1:8081/v1/models",
+    "basalt_probe_timeout_s": 0.75,
+    "basalt_probe_ttl_s": 15,
+    "local_offline_alias": "flint",
+    "pass_context_length_in_route": false,
+    "edit_tools": [
+      "write_file"
+    ],
+    "shell_tools": [
+      "terminal"
+    ],
+    "sol_budget_per_day": 0,
+    "sol_budget_per_week": 0,
+    "served_models": [
+      "qwen4-35b-a3b-256k"
+    ],
+    "telemetry": {
+      "cache_ttl_seconds": 300,
+      "soft_compact_ratio": 0.72,
+      "hard_compact_ratio": 0.88,
+      "loop_guard_enabled": true,
+      "task_escalation_enabled": true,
+      "loop_repeat_threshold": 3,
+      "loop_oscillation_window": 6,
+      "rolling_window_seconds": 86400,
+      "warn_cache_hit_rate": 0.4,
+      "primary_label": "Sol",
+      "paid_model_patterns": [
+        "sol",
+        "deepseek"
+      ],
+      "primary_model_patterns": [
+        "sol"
+      ]
+    },
+    "judge": {
+      "alias": "sol",
+      "model": "gpt-6.2-sol"
+    }
+  },
+  "capacity": {
+    "max_parallel_subagents": 8,
+    "local_ceiling": 1,
+    "local_exclusive": true,
+    "exclusive_aliases": [
+      "qwen4",
+      "swift"
+    ],
+    "queues_beyond_slots": 7,
+    "overflow_targets": [
+      "beam",
+      "deepseek",
+      "flint"
+    ]
+  },
+  "health": {
+    "checks": [],
+    "passed": 0,
+    "failed": 0,
+    "status": "ok"
+  },
+  "routes": [
+    {
+      "alias": "qwen4",
+      "model": "qwen4-35b-a3b",
+      "route_key": "qwen4",
+      "calls": 19,
+      "tasks": 6,
+      "has_traffic": true,
+      "roles": [
+        "scout",
+        "worker"
+      ],
+      "billing": "unmetered",
+      "context_length": 262144,
+      "context_source": "endpoint"
+    },
+    {
+      "alias": "flint",
+      "model": "recursive/flint-v1.1:free",
+      "route_key": "flint",
+      "calls": 0,
+      "tasks": 0,
+      "has_traffic": false,
+      "roles": [],
+      "billing": "request_cap",
+      "context_length": 262144,
+      "context_source": "config"
+    },
+    {
+      "alias": "deepseek",
+      "model": "deepseek/deepseek-v4.1-flash",
+      "route_key": "deepseek",
+      "calls": 24,
+      "tasks": 9,
+      "has_traffic": true,
+      "roles": [
+        "specialist",
+        "reviewer"
+      ],
+      "billing": "metered",
+      "context_length": 1000000,
+      "context_source": "config"
+    },
+    {
+      "alias": "sol",
+      "model": "gpt-6.2-sol",
+      "route_key": "sol",
+      "calls": 20,
+      "tasks": 20,
+      "has_traffic": true,
+      "roles": [
+        "judge"
+      ],
+      "billing": "plan",
+      "context_length": 1050000,
+      "context_source": "config"
+    }
+  ],
+  "roles": [
+    {
+      "role": "scout",
+      "alias": "qwen4",
+      "tasks": 2,
+      "intended_alias": "qwen4",
+      "matches_intended": true,
+      "alias_counts": {
+        "qwen4": 2
+      },
+      "reroutes": 0,
+      "escalations": 0
+    }
+  ],
+  "dispatches": {
+    "routed": 43,
+    "stopped": 41,
+    "completed": 33,
+    "failed": 6,
+    "interrupted": 2,
+    "unknown_status": 0,
+    "silent": 2,
+    "success_pct": 78.0,
+    "avg_duration_ms": 184000,
+    "slowest_ms": 1200000,
+    "by_role": {
+      "worker": 12,
+      "scout": 8
+    },
+    "fail_roles": {
+      "worker": 4
+    },
+    "recent": [
+      {
+        "ts": "2026-12-08T03:12:00Z",
+        "role": "worker",
+        "status": "failed",
+        "duration_ms": 90000
+      },
+      {
+        "ts": "2026-12-08T03:20:00Z",
+        "role": "scout",
+        "status": "completed",
+        "duration_ms": 45000
+      }
+    ]
+  },
+  "budget": {
+    "day": "2026-12-08",
+    "week": "2026-W50",
+    "sol_day": 0,
+    "sol_week": 20,
+    "sol_total": 37,
+    "aliases": [
+      {
+        "alias": "flint",
+        "used": 273,
+        "cap": 0,
+        "period": "day",
+        "capped": false
+      },
+      {
+        "alias": "beam",
+        "used": 12,
+        "cap": 1000,
+        "period": "day",
+        "capped": true
+      }
+    ],
+    "dispatches": {
+      "flint": 22,
+      "beam": 23,
+      "qwen4": 19
+    }
+  },
+  "gates": {
+    "releases": [
+      {
+        "ts": "2026-12-07T02:00:00Z",
+        "gate": "release",
+        "verdict": "run",
+        "judge": "sol",
+        "fingerprint": "abc123"
+      }
+    ],
+    "commits": []
+  },
+  "overview": {},
+  "timeline": [
+    {
+      "kind": "route",
+      "ts": 1,
+      "alias": "qwen4",
+      "detail": "dispatched"
+    },
+    {
+      "kind": "gate",
+      "ts": 2,
+      "verdict": "release",
+      "detail": "plan approved"
+    },
+    {
+      "kind": "commit",
+      "ts": 3,
+      "sha": "a471cfb",
+      "detail": "pushed"
+    }
+  ],
+  "aux_routes": [
+    {
+      "task": "compression",
+      "label": "Compaction",
+      "purpose": "Summarises the conversation when the window fills.",
+      "provider": "commandcode",
+      "model": "stealth/glyph-cluster:free",
+      "inherits": false,
+      "calls": 4,
+      "last_model": "stealth/glyph-cluster:free",
+      "configured": true
+    },
+    {
+      "task": "judge_sol",
+      "label": "Judge (Sol)",
+      "purpose": "Release gate.",
+      "provider": "openai-codex",
+      "model": "gpt-6.2-sol",
+      "inherits": false,
+      "calls": 1,
+      "last_model": "gpt-6.2-sol",
+      "configured": true
+    },
+    {
+      "task": "judge_fallback",
+      "label": "Judge (fallback)",
+      "purpose": "Release gate when Sol is unavailable.",
+      "provider": "commandcode",
+      "model": "deepseek/deepseek-v4.1-flash",
+      "inherits": false,
+      "calls": 0,
+      "last_model": "",
+      "configured": true
+    },
+    {
+      "task": "approval",
+      "label": "Approval",
+      "purpose": "Auto-approves or escalates a tool call.",
+      "provider": "commandcode",
+      "model": "deepseek/deepseek-v4.1-flash",
+      "inherits": false,
+      "calls": 1340,
+      "last_model": "deepseek/deepseek-v4.1-flash",
+      "configured": true
+    },
+    {
+      "task": "vision",
+      "label": "Vision",
+      "purpose": "Image understanding.",
+      "provider": "auto",
+      "model": "<inherits main provider>",
+      "inherits": true,
+      "calls": 192,
+      "last_model": "deepseek/deepseek-v4.1-flash",
+      "configured": true
+    },
+    {
+      "task": "title_generation",
+      "label": "Title generation",
+      "purpose": "Names a conversation.",
+      "provider": "auto",
+      "model": "<inherits main provider>",
+      "inherits": true,
+      "calls": 7,
+      "last_model": "",
+      "configured": false
+    }
+  ],
+  "judge": {
+    "alias": "sol",
+    "model": "gpt-6.2-sol",
+    "verdict": "release"
+  }
+}

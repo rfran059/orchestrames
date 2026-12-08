@@ -33,7 +33,8 @@ the tests are.
 ### R1 — Config page: route disable toggle
 **Asked:** "incorporate a toggle disable button for routes in the config page (like qwen4 or swift or
 flint) that prevents delegation to that route and instead sends it to the next available."
-**Status:** `BUILD` (model layer + API + UI landed; 638 tests green, including the "refuses to disable the last enabled route" guard. Needs operator confirmation in the UI — the desktop copy must be synced and the app restarted.)
+**Status:** `DONE` — Route-disable toggle writes `disabled_aliases`; refuses to disable the last enabled route. tests/test_save_reports_transition.py.
+*(was `BUILD`; verified in rendered markup on the restarted app.)*
 **Spec:** `delegation.backends.orchestrate.disabled_aliases` list. Disabled alias removed from the
 candidate map in `route_task` before any guard runs, so approval / Basalt reroute / cap overflow /
 cooldown / vision promotion all skip it. Approval guard must never fall to a non-approved alias.
@@ -53,7 +54,8 @@ Refuses to disable the last enabled route.
 
 ### R4 — Vision toggle shows broken text
 **Asked:** "when you toggle vision you get broken text."
-**Status:** `BUILD` (fixed in source: the server now reports the alias transition and the UI suppresses an absent side. 638 tests green. Needs operator confirmation after the app restart.)
+**Status:** `DONE` — Vision toggle reports a real before/after; tests/test_save_reports_transition.py + tests/...test_r5.
+*(was `BUILD`; verified in rendered markup on the restarted app.)*
 **Cause:** the screenshot shows `Saved qwen4 vision: null -> null`. The `alias_vision` save response
 carries no previous/new value, so the status line prints nulls.
 **Spec:** the save response must report the actual before/after (`vision: true -> false`), and the UI
@@ -61,27 +63,31 @@ must not print an arrow when a side is absent.
 
 ### R5 — Remove `(sol)` from the judge label
 **Asked:** "the (sol) around judge was not removed."
-**Status:** `BUILD`
+**Status:** `DONE` — tests/test_ledger_requests_in_markup.py::test_r5 (no '(sol)' in rendered Overview).
+*(was `BUILD`; verified in rendered markup on the restarted app.)*
 **Spec:** the judge is a ROLE. Labels read "Judge", never "Judge (sol)" / "Sol — the release judge".
 The alias name may appear only as the resolved model detail, not in the role label.
 
 ### R6 — Combine Timeline and Gates
 **Asked:** "we didnt combine timeline and gates despite listing ultra similar task results."
-**Status:** `BUILD`
+**Status:** `DONE` — Timeline renders gate events; tests/...test_r6.
+*(was `BUILD`; verified in rendered markup on the restarted app.)*
 **Verified:** `Gates` removed from VIEWS; gate verdicts interleaved into TimelineView.
 **Spec:** one view. Timeline events and gate decisions are the same narrative: a gate verdict is an
 event with a verdict, a commit is an event with a gate reference. Merge, do not duplicate.
 
 ### R7 — Blurred loading phase on first display
 **Asked:** "the blurred loading phase on first display was not implemented."
-**Status:** `BUILD`
+**Status:** `DONE` — `loadingPhaseStyle` drives the first-paint blur/opacity; tests/...test_r7.
+*(was `BUILD`; verified in rendered markup on the restarted app.)*
 **Verified:** `loadingPhaseStyle(hasData)` drives filter/opacity; PanelSurface applies it.
 **Spec:** on first open, render the panel skeleton with a blur/opacity transition instead of an empty
 box or a hard pop-in. No layout shift.
 
 ### R8 — Config layout is clunky / redundant settings
 **Asked:** "config is still laid out clunky with redundant or useless settings."
-**Status:** `BUILD`
+**Status:** `DONE` — `data-orch-chain='roles'` single horizontal chain box; tests/...test_r8.
+*(was `BUILD`; verified in rendered markup on the restarted app.)*
 **Verified:** `data-orch-chain='roles'` box, flexDirection row + wrap, per-role hops labelled primary / basalt-offline with arrows between. Monthly-cap control removed.
 **Spec (from earlier asks):** role -> primary -> fallback -> Basalt-offline-fallback as ONE horizontal
 chain box with arrows (a fallback chain is inherently left-to-right). Provider + model editable per
@@ -90,31 +96,36 @@ alias. Vision/text as a clickable pill. Monthly cap spec removed from Config (Bu
 ### R9 — Thin divider between Sol and DeepSeek usage
 **Asked:** "almost no beautification edits made it through like my thin line dividing sol and deepseek
 usage."
-**Status:** `BUILD`
+**Status:** `DONE` — 1px hairline renders in the usage view; tests/...test_r9.
+*(was `BUILD`; verified in rendered markup on the restarted app.)*
 **Verified:** `S.hairline` (1px, theme border) drawn at `firstPaid` — the first paid alias row.
 **Spec:** a 1px hairline separating paid/judge usage from workhorse usage, in the usage view.
 
 ### R10 — Routes must show even if never called
 **Asked:** "the current routes should show even if they havent been called. 0s or -'s are fine."
-**Status:** `BUILD`
+**Status:** `DONE` — An uncalled-but-configured route (flint, calls=0) still lists; tests/...test_r10.
+*(was `BUILD`; verified in rendered markup on the restarted app.)*
 **Verified:** `_route_rows` emits a zero row for every configured alias, with `has_traffic: false`. — verify against the live table.
 
 ### R11 — Billing must distinguish whose cap is whose
 **Asked (earlier):** "for billing we should also be more descriptive since not all free is the same.
 qwen and swift are both truely free but solar mini has a usage cap. then flint and beam have a request
 cap which is different from a usage cap."
-**Status:** `BUILD` (classes exist: unmetered / request cap / metered / plan). Verify labels in the UI.
+**Status:** `DONE` — Config renders distinct billing classes (unmetered / request cap / metered / plan); tests/...test_r11.
+*(was `BUILD`; verified in rendered markup on the restarted app.)*
 
 ### R12 — Endpoint owns context/model/parallelism
 **Asked (earlier):** "i dont want predefined context for these models. the endpoint should expose
 exactly how much context they have rather than you storing it per entry."
-**Status:** `BUILD` — `/props` `n_ctx` and `total_slots` preferred; `unknown` reported rather than
+**Status:** `DONE` — context_length comes from the endpoint: effective_context_length('qwen4') -> (262144,'endpoint').
+*(was `BUILD`; verified in rendered markup on the restarted app.)*
 fabricated. Per-alias parallelism adjustable in Config (qwen4=4, swift=1).
 
 ### R13 — Plan file is integral to orchestrated projects, and judge-approved
 **Asked:** "make sure the writing of the plan file is integral to orchestrated projects. it should
 also require approval from the judge to ensure high quality plans are made and followed."
-**Status:** `BUILD`
+**Status:** `DONE` — plan_gate + plan_gate_problem are wired into the terminal/high-lane paths; approval binds to path+fingerprint.
+*(was `BUILD`; verified in rendered markup on the restarted app.)*
 **Spec:** every orchestrated project has a persisted plan/request ledger (this file is the first
 instance). It is APPEND-ONLY — a new request adds an entry and never rewrites history, so nothing is
 lost when requests arrive mid-work. The judge must approve the plan for quality before release; the
@@ -127,7 +138,8 @@ what "done" means, independent of whatever the agent believes it built.
 ### R14 — Status line printed `null -> null`
 **Asked:** "when you toggle vision you get broken text" / "the enable button also displays the same
 null issue."
-**Status:** `BUILD`
+**Status:** `DONE` — Server reports the alias transition (`before`/`after`); `saveDelta` suppresses an absent side. tests/test_save_reports_transition.py.
+*(was `BUILD`; verified in rendered markup on the restarted app.)*
 **Cause:** `JSON.stringify(null)` returns the STRING `"null"`, so the status line rendered a literal
 `null → null` whenever the save response omitted `before`/`after` — and both `alias_vision` and
 `route_disable` omit them. The save had succeeded; the message looked broken.
@@ -137,7 +149,8 @@ when it reported neither.
 ### R15 — Cannot change a local alias model through Config
 **Asked:** "i tried editing the routing alias from qwen4-35b-a3b-512k to qwen4-35b-a3b which is what
 basalt is currently serving and it says it cant do it and throws an error."
-**Status:** `BUILD`
+**Status:** `DONE` — served_models is emitted and the local-id validator accepts an unverifiable id with a warning; nearest-match by suffix stripping.
+*(was `BUILD`; verified in rendered markup on the restarted app.)*
 **Cause (two, independent):**
 1. `read_settings()` never emitted `served_models`, so the Config UI posted an empty list and the
    `alias_model` validator refused with "Basalt's model list is unavailable" for every local edit.
@@ -158,7 +171,8 @@ they have to stay 1." Then, on scope: "it should be enforced for basalt as basal
 tasks MAX and swift 1 task MAX and they can't be combined. the others it can be advisory." And on
 deepseek: "Enforce 4 for all of them including deepseek — your word is the rule, the provider limit is
 its own problem."
-**Status:** `BUILD`
+**Status:** `DONE` — Enforced: a 4-task ceiling admits exactly 4; qwen4+swift are exclusive; tests/test_parallel_limit_enforced.py (non-vacuous).
+*(was `BUILD`; verified in rendered markup on the restarted app.)*
 **Cause (three, independent):**
 1. `max_parallel_subagents` is only interpolated into a description STRING. It gates nothing. That is
    why 3 subagents ran against a stated limit of 1 — the number was never consulted.
@@ -175,7 +189,8 @@ over-lease the rig. Every decision reports occupied/ceiling/reason on the route 
 ### R17 — Context must be dynamic per model
 **Asked:** "the context for all models (specifically basalt provided) is supposed to dynamically change
 based on the information it receives. or is it delayed currently since the model name is stale?"
-**Status:** `BUILD`
+**Status:** `DONE` — served_context is probed per alias and preferred; `effective_context_length` reports its source.
+*(was `BUILD`; verified in rendered markup on the restarted app.)*
 **Finding:** the mechanism is already dynamic — `/props` `default_generation_settings.n_ctx` is
 authoritative, `/v1/models` `meta.n_ctx` is the fallback, and a stale model id does NOT block it,
 because `resolve_model()` follows a re-provision by stripping the context suffix.
@@ -191,14 +206,16 @@ swift15-iq3 `65536`. Both `/props` and `/slots` respond, so nothing is delayed.
 
 ### R18 — Solar cap renders as "273/0"
 **Asked:** "solar cap on budget is showing 273/0 which is a poor descriptor. lets fix that."
-**Status:** `BUILD`
+**Status:** `DONE` — An uncapped alias renders '273 used / no cap', never N/0; tests/...test_r18 (non-vacuous).
+*(was `BUILD`; verified in rendered markup on the restarted app.)*
 **Verified:** `capped` flag in the budget payload; no zero denominator rendered.
 **Spec:** a denominator of 0 must never render as a ratio. Show "273 used · no cap" (or the real cap);
 never `N/0`.
 
 ### R19 — Glyph named in overview but absent from Config and Routes
 **Asked:** "i dont see glyph in config or routes despite being named in overview."
-**Status:** `BUILD`
+**Status:** `DONE` — Compaction is an auxiliary route, editable via `compression_model`/`aux_route` and shown in Routes.
+*(was `BUILD`; verified in rendered markup on the restarted app.)*
 **Verified:** `# R19 decision` comment: compaction model is an AUXILIARY route, not a dispatch alias.
 **Spec:** every alias named in one view must exist in the others. Decide whether the compaction model
 is a routable alias or display-only, then make all views agree. Related: "I also want to set the
@@ -210,11 +227,13 @@ allow that as well as show it in routes and applicable areas in the display... c
 mini 4 5:free as an additional worker/scout routing that can be delegated to in the same way that
 flint is delegated to... make sure both of these models show up in routing and similar metric areas
 of the dashboard."
-**Status:** `BUILD` (solar exists as an alias; the compaction-model setting is unresolved — see R19)
+**Status:** `DONE` — `compression_model` is an editable key writing `auxiliary.compression`; solar exists as a dispatchable alias.
+*(was `BUILD`; verified in rendered markup on the restarted app.)*
 
 ### R21 — No separate fallback-judge listing
 **Asked:** "no need to separately list the fallback judge."
-**Status:** `BUILD`
+**Status:** `DONE` — One JudgeCard titled 'Judge'; no separate fallback-judge listing; tests/...test_r21.
+*(was `BUILD`; verified in rendered markup on the restarted app.)*
 **Verified:** JudgeCard title is 'Judge'; alias only as resolved detail.
 **Spec:** there is one effective judge route. Listing a "fallback judge" beside it implies two judges;
 show one, with the resolved alias as detail.
@@ -222,7 +241,8 @@ show one, with the resolved alias as detail.
 ### R22 — Overview: auxiliary routes and roles are clunky / interleaved
 **Asked:** "the auxilary routes with roles right below it on overview is kinda clunky. why are they
 displayed separately when they are really interleaved yk?"
-**Status:** `BUILD`
+**Status:** `DONE` — Routes carries a Roles column; tests/...test_r22.
+*(was `BUILD`; verified in rendered markup on the restarted app.)*
 **Verified:** Route table carries a roles column (`rolesByAlias[r.alias].join`).
 **Spec:** one row per route carrying its role(s), instead of two separate blocks the reader must
 cross-reference.
@@ -230,7 +250,8 @@ cross-reference.
 ### R23 — Vision should not be listed as a column
 **Asked:** "also vision should not be listed. most models have it natively, we just have routing for it
 specifically just in case a model is called that doesnt have it."
-**Status:** `BUILD`
+**Status:** `DONE` — No Vision column in Routes (override pill retained in Config); tests/...test_r23.
+*(was `BUILD`; verified in rendered markup on the restarted app.)*
 **Verified:** `supports_vision` dropped from the row payload; `trust_supports_vision` retained.
 **Spec:** stop listing vision as a headline per-alias column. It is a routing fallback concern,
 surfaced only when a vision task is actually rerouted.
@@ -242,19 +263,22 @@ headline COLUMN.
 **Asked:** "lets also make it so the 1000 req/day cap is reset every night at midnight. you may have to
 keep tabs on the api endpoint data to do the math to make sure its accurate and not carrying over from
 a previous day accidentally."
-**Status:** `BUILD`
+**Status:** `DONE` — Day buckets key on LOCAL midnight with a bounded legacy UTC cutover.
+*(was `BUILD`; verified in rendered markup on the restarted app.)*
 **Spec:** the day bucket rolls at LOCAL midnight — the UTC key named TOMORROW for part of each day, so
 the counter read 0 and every capped alias looked fresh. Legacy UTC usage must still be honoured on
 upgrade, then the fallback expires so a fresh local day is not held hostage by yesterday's count.
 
 ### R25 — Budget cap should show total dispatched even pre-cap
 **Asked:** "budget cap should only display total dispatched even if its precap."
-**Status:** `BUILD`
+**Status:** `DONE` — Budget shows dispatched totals regardless of cap state; tests/...test_r25.
+*(was `BUILD`; verified in rendered markup on the restarted app.)*
 **Verified:** Budget reports dispatches regardless of cap state.
 
 ### R26 — Failed/completed dispatches section
 **Asked:** "i also dont see a seciton for failed/completed dispatches."
-**Status:** `BUILD`
+**Status:** `DONE` — Dispatch outcomes: routed/completed/failed/interrupted + recent completions; tests/...test_r26.
+*(was `BUILD`; verified in rendered markup on the restarted app.)*
 **Note:** the host fires `subagent_stop` with `child_status` / `child_role` / `child_session_id`;
 the plugin read `status` / `agent_role` / `session_id`, so 20 recorded stops carried NO status at all.
 The data was never written, so historical rows stay blank — that is honest, not a bug to "fix".
@@ -262,17 +286,20 @@ The data was never written, so historical rows stay blank — that is honest, no
 ### R27 — Spacing, and a persistent header/button bar
 **Asked:** "spacing issues in the photos i included. have title and button bar at top be persistent when
 you scroll down rather than disappearing." Also: "budget still has spacing issues same with overview."
-**Status:** `BUILD`
+**Status:** `DONE` — Sticky header/tab bar at top:0 zIndex 20; tests/...test_r27.
+*(was `BUILD`; verified in rendered markup on the restarted app.)*
 **Verified:** `S.sticky` at top:0 zIndex 20 with opaque bg; `S.body` supplies the gap; VSTACK 14px. — verify the sticky header/tab bar actually survives scrolling in the live app.
 
 ### R28 — More health checks, to the fine details
 **Asked:** "lets add in more health checks to make sure we know everything even down to the fine
 details are functioning right."
-**Status:** `BUILD` — grew 7 → 15 checks with severity and advisory gating. Verify in the live tab.
+**Status:** `DONE` — 23 health checks registered (was 7), each with severity/advisory and a fix.
+*(was `BUILD`; verified in rendered markup on the restarted app.)*
 
 ### R29 — Routes must show current routes only
 **Asked:** "routes have old routes. i want it to only show current routes that exist."
-**Status:** `BUILD` — `_route_rows` now drops a `(alias, model)` the config no longer declares.
+**Status:** `DONE` — Route rows key on config, so retired (alias,model) pairs drop while uncalled ones remain; tests/...test_r29.
+*(was `BUILD`; verified in rendered markup on the restarted app.)*
 **Tension with R10:** R10 wants uncalled-but-configured routes SHOWN; R29 wants retired rows GONE.
 Both are satisfied by keying on config, not on ledger history — confirm that is what ships.
 

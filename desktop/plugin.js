@@ -1424,8 +1424,12 @@ function BudgetView({ data }) {
                           },
                           children: [
                             jsx('span', { style: { fontWeight: 600, fontSize: '13px' },
-                              children: `${t.used}/${t.cap}` }),
-                            jsx('span', { style: { color: C.muted }, children: `${pct(t.pct)} of cap` }),
+                              // A denominator of 0 is not a ratio. `solar` has no plugin-side cap
+                              // (the provider quota is the only ceiling), and rendering "273/0"
+                              // reads as a broken value rather than "273 used, nothing to hit".
+                              children: t.cap > 0 ? `${t.used}/${t.cap}` : `${t.used} used` }),
+                            jsx('span', { style: { color: C.muted },
+                              children: t.cap > 0 ? `${pct(t.pct)} of cap` : 'no cap' }),
                           ],
                         }),
                       ],
