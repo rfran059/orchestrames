@@ -297,6 +297,15 @@ def is_git_push(command: str, wrapper_pattern: str = "") -> bool:
 _UNSAFE_PUSH_FLAGS = (
     "--all", "--mirror", "--tags", "--force", "-f", "--force-with-lease", "--delete", "-d",
     "--prune", "--set-upstream", "-u", "--follow-tags", "+",
+    # NOT `--no-verify`, and deliberately NOT `-n`.
+    #
+    # On the push path `-n` is `--dry-run`, not `--no-verify` (verified: `git push -h` lists
+    # "-n, --[no-]dry-run" and "--no-verify  bypass pre-push hook" as separate options), so refusing
+    # `-n` would block a harmless dry run. And `--no-verify` only skips a repository pre-push hook,
+    # which is not what enforces the release here: this gate runs as a Hermes pre_tool_call hook, so a
+    # git hook is not a control it relies on. The commit path refuses `--no-verify` for its own
+    # pre-existing reason; extending that to push protects nothing and breaks `--atomic`/`--verb`
+    # style ordinary pushes tested in test_orchestrate.
 )
 
 

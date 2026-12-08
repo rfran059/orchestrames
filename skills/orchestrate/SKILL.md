@@ -90,6 +90,31 @@ or the test asserts the wrong thing (a fake SHA can make a test pass for the wro
 - **`git diff HEAD` compares HEAD to the working tree**, so the worktree fingerprint alone cannot see a staged version differing from the reviewed copy. `gitstate.staged_index_problem()` closes that case; keep both checks.
 - **Flint and Beam are text-only.** Any delegated task carrying images must set `vision_required: true`.
 
+- **A deny-list matched with a literal token loses to fewer letters.** Git expands any UNAMBIGUOUS
+  prefix of a long option, so `re.search(r"--amend\b")` (and `flag in (...)`, and `.startswith`)
+  sees nothing when the caller types `--amen` or `--am` — measured, `git commit --am` really does
+  resolve to `--amend` (commit count stayed 2 and the prior commit was replaced). Match the RESOLVED
+  option, and resolve ambiguity toward refusal: "cannot tell" must never read as "safe". The commit
+  path's `_unsafe_commit_flag` and the push path's `canonical_push_flag` both do this now.
+- **Do not "harden" a flag list by porting a short option across subcommands.** `-n` is
+  `--no-verify` for `git commit` but `--dry-run` for `git push` (verified: `git push -h` lists them
+  as separate options). Adding `-n`/`--no-verify` to `_UNSAFE_PUSH_FLAGS` breaks harmless dry runs
+  and protects nothing, because this gate is a Hermes `pre_tool_call` hook — a repository pre-push
+  hook is not the control it relies on. Check `git <sub> -h` before copying a flag between paths.
+- **A count can be double-booked across two bucket keys.** `budget.json` publishes a rollback mirror
+  keyed by the UTC day (`tier_requests_day`) while the live counters use the LOCAL day, and
+  `_load_budget` merges the mirror back with max. Any reader that walks buckets and SUMS counts one
+  reservation once per spelling — measured, one `reserve_alias_slot("flint", 3, period="day")` made
+  `rename_alias_usage` report 2. The conflict rule in this codebase is always max, never sum.
+- **An approval bound to content is not bound to an artifact.** `PLAN_HEADER` is canonical, so two
+  freshly created ledgers are byte-identical and hash equal; with a content-only check, project A's
+  approval certified project B's never-judged plan. Bind approvals to the PATH as well as the
+  fingerprint — the same rule the diff fingerprint already enforces. Pathless (older) conversations
+  keep the content-only binding rather than retroactively losing their approval.
+- **A test that seeds a day key from `time.gmtime()` disagrees with code that uses the local day.**
+  It passes in the afternoon and fails in the evening, only during the hours when UTC and local are on
+  different dates — so a bug can sit in the suite for days. Seed the same clock the reader uses.
+
 ## v3 Automatic Guardrails & Telemetry
 
 - **Loop Guard:** If you or a subagent repeats the exact same failing tool call 3 times (or oscillates `A -> B -> A -> B` with failures), the plugin blocks the next identical call so you stop burning tokens and change strategy. It never downgrades your model.
