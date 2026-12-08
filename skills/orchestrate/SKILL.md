@@ -141,6 +141,22 @@ or the test asserts the wrong thing (a fake SHA can make a test pass for the wro
   with `staticmethod(...)`. Symptom to recognise: a full-suite failure set that is disjoint from the
   module you just added, and that disappears when the new file is excluded.
 
+- **The desktop UI runs a COPY, and a gateway restart does not refresh it.** `desktop-plugins/
+  orchestrate/plugin.js` is copied from `plugins/orchestrate/desktop/plugin.js` when the APP starts,
+  not when the gateway restarts. Measured here: the copy was 12 hours stale while the source was
+  correct, so every UI fix was invisible and the operator kept re-reporting bugs that were already
+  fixed. Before claiming a UI change shipped, compare the two files (``cmp``) and compare the copy's
+  mtime against the running `Hermes.exe` start time. Fix with `cp`, then either restart the app or run
+  the command-palette action **"Reload desktop plugins"** (`plugins.reload`) — the palette path does
+  not drop the session.
+
+- **A `BUILD` status in the ledger is not a claim, and neither is a green suite.** 27 entries sat at
+  `BUILD` (implemented-in-source, unverified-in-UI) while the operator waited. Rendering every view
+  with the real `jsx` runtime and grepping the markup (`tests/render_all_views.cjs`) resolved them in
+  one pass: 26 were already correct and one was not (`273/0` for an uncapped alias, which no unit test
+  had ever looked at). That pass is now `tests/test_ledger_requests_in_markup.py`, so the next
+  regression fails a test instead of waiting for the operator to notice.
+
 - **A cap counts what the PROVIDER counts, not what you counted.** `free_alias_monthly_cap` is a
   request allowance, but the local counter incremented once per DISPATCH — one child that greps and
   reads for a hundred turns spends ~100 requests and 1 unit. The dashboard already computed the honest
