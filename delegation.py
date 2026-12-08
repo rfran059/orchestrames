@@ -1147,7 +1147,15 @@ class OrchestrateDelegationProvider(DelegationProvider):
         # Set when the routing table for approval roles refused a disallowed alias.
         approval_table_refused: str | None = None
         if explicit_alias:
-            requested_alias = str(explicit_alias)
+            # CANONICALISE A CALLER-SUPPLIED NAME. `canonical_alias` maps the pre-rename spellings
+            # (`qwen4x4`, `swiftx1`, `local`, `deep`) to their current identities, and every other
+            # consumer on the routing path already applies it: the lease keys, the disabled set, and
+            # the escalation tracker. Without it here, a caller, a persisted plan, or a ledger entry
+            # that still says `local` was refused as an unknown alias — while the escalation tracker
+            # meanwhile mapped the same name to qwen4 and declined to escalate, so the task was
+            # neither dispatched nor retried. Measured: route_task({'alias':'qwen4x4'}) raised
+            # "Unknown alias 'qwen4x4'" against a config that had qwen4.
+            requested_alias = canonical_alias(str(explicit_alias))
         elif agent_role:
             role_key = str(agent_role)
             if role_key not in settings.role_default_aliases and not _is_approval_task(role_key):
@@ -1637,6 +1645,7 @@ class OrchestrateDelegationProvider(DelegationProvider):
         # candidate (replaced above) is never reserved.
         cap_overflow = False
         cap_detail: dict[str, Any] = {}
+        cap_reserved_alias = chosen_alias
         chosen_alias, cap_overflow, cap_detail = self._apply_monthly_cap(
             chosen_alias, aliases, settings, str(agent_role) if agent_role else None
         )
@@ -1645,8 +1654,21 @@ class OrchestrateDelegationProvider(DelegationProvider):
         ):
             fallback = _vision_home(chosen_alias)
             if fallback:
+                # RETURN THE RESERVATION WE JUST SPENT ON THE ALIAS WE ARE ABANDONING, then charge
+                # the alias that will actually run. Without this the cap was paid twice: `beam` was
+                # charged a request it never received (the overflow alias, abandoned because it
+                # cannot take an image) while the vision alias that really ran was never counted.
+                self._release_cap_reservation(cap_reserved_alias, cap_detail, aliases, settings)
                 chosen_alias = fallback
                 vision_reroute = True
+                # Re-reserve against the destination so the dispatch is metered. A destination
+                # outside the capped set returns unchanged, which is correct — only aliases with a
+                # configured allowance are counted here.
+                cap_detail = {}
+                cap_overflow = False
+                chosen_alias, cap_overflow, cap_detail = self._apply_monthly_cap(
+                    chosen_alias, aliases, settings, str(agent_role) if agent_role else None
+                )
             else:
                 # The pre-cap path RAISES here. Silently continuing sent a vision task to a text-only
                 # alias with no image, so the child answered blind and its output looked authoritative.
@@ -1878,6 +1900,62 @@ class OrchestrateDelegationProvider(DelegationProvider):
                 pass
 
         return route
+
+    def _release_cap_reservation(
+        self,
+        alias: str,
+        cap_detail: dict[str, Any],
+        aliases: dict[str, dict[str, Any]],
+        settings: OrchestrateSettings,
+    ) -> None:
+        """Undo the reservation `_apply_monthly_cap` took, whichever alias it charged.
+
+        `_apply_monthly_cap` has two ways to take a reservation: the original alias when it still has
+        allowance, or the overflow alias when it does not. Its return dict describes the ORIGINAL
+        alias, with the overflow's own result nested under `overflow_quota` — so reading only
+        `cap_detail["granted"]` is wrong whenever the overflow is what got charged (it is False for
+        the exhausted original). Measured on the reachable path: qwen4 exhausted, overflow beam, and
+        both stayed charged while the dispatch went to deepseek.
+
+        Best effort: a bookkeeping failure must not turn a routing decision into an exception, and an
+        older store without the release path simply keeps the previous behaviour.
+        """
+        if not cap_detail:
+            return
+        store = self._quota_store
+        release = getattr(store, "release_alias_slot", None) if store is not None else None
+        if release is None:
+            return
+
+        overflow_quota = cap_detail.get("overflow_quota")
+        if isinstance(overflow_quota, dict) and overflow_quota.get("granted"):
+            charged = str(overflow_quota.get("alias") or cap_detail.get("overflow_to") or "")
+            # TWO reservations exist when the route overflowed: the exhausted original was charged
+            # on its failed attempt only if it still had room (checked below), and the overflow alias
+            # was charged for the retry. The original is reserved too whenever the store granted it
+            # before deciding it was over, so returning only the overflow would leave the original
+            # billed for a dispatch that never happened.
+            if alias and alias != charged:
+                original_granted = bool(cap_detail.get("granted"))
+                if original_granted:
+                    self._release_one(alias, settings, release)
+        elif cap_detail.get("granted"):
+            charged = alias
+        else:
+            return
+        if not charged:
+            return
+        self._release_one(charged, settings, release)
+
+    @staticmethod
+    def _release_one(charged: str, settings: OrchestrateSettings, release: Any) -> None:
+        """Return ONE reservation for `charged`. Best effort; never raises."""
+        period = str((settings.free_alias_cap_period or {}).get(charged, "month")).lower()
+        try:
+            release(charged, int((settings.free_alias_monthly_cap or {}).get(charged) or 0),
+                    period=period)
+        except (OSError, AttributeError, TypeError, ValueError):
+            pass
 
     def _apply_monthly_cap(
         self,
