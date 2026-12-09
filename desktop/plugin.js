@@ -1395,9 +1395,9 @@ function BudgetView({ data }) {
       jsxs('div', {
         style: S.grid(220),
         children: [
-          jsx(Stat, { label: 'Sol today', value: num(b.sol_today), note: b.sol_budget_per_day ? `cap ${b.sol_budget_per_day}` : 'no plugin cap' }),
-          jsx(Stat, { label: 'Sol this week', value: num(b.sol_week), note: b.sol_budget_per_week ? `cap ${b.sol_budget_per_week}` : 'no plugin cap' }),
-          jsx(Stat, { label: 'Sol lifetime', value: num(b.sol_total), note: 'single-shot calls' }),
+          jsx(Stat, { label: 'Judge today', value: num(b.sol_today), note: b.sol_budget_per_day ? `cap ${b.sol_budget_per_day}` : 'no plugin cap' }),
+          jsx(Stat, { label: 'Judge this week', value: num(b.sol_week), note: b.sol_budget_per_week ? `cap ${b.sol_budget_per_week}` : 'no plugin cap' }),
+          jsx(Stat, { label: 'Judge lifetime', value: num(b.sol_total), note: 'single-shot calls' }),
           jsx(Stat, {
             label: 'Overflow events', value: num(b.overflow_events),
             note: b.overflow_alias ? `→ ${b.overflow_alias}` : 'refuse',
@@ -1763,6 +1763,11 @@ function ConfigView({ data, onSave }) {
   const [result, setResult] = useState(null)
   const [draft, setDraft] = useState({})
   const [roleDraft, setRoleDraft] = useState({})
+  // The judge is one alias, chosen from the SAME table every other dropdown reads. Its draft key
+  // and busy token are both `judge_alias`, so the control's compare matches what save() publishes.
+  const judgeCurrent = String(c.judge_alias || '')
+  const judgeSelected = draft.judge_alias ?? judgeCurrent
+  const judgeDirty = judgeSelected !== judgeCurrent
 
   const save = async (key, value, label, draftKey) => {
     if (!onSave) return
@@ -2125,8 +2130,36 @@ function ConfigView({ data, onSave }) {
       // as one chain rather than six unrelated form rows.
       jsx(Card, {
         title: 'Routing',
-        desc: 'One chain per role, left to right: primary, then two fallbacks. Auxiliary routes sit below the divider and are chosen by alias name.',
+        desc: 'The judge alias sits above the role chains. One chain per role, left to right: primary, then two fallbacks. Auxiliary routes sit below the divider and are chosen by alias name.',
         children: jsxs('div', { style: { display: 'flex', flexDirection: 'column', gap: '14px' }, children: [
+          // THE JUDGE. One alias, one control: the release/plan judge is a model call in the judge
+          // role, resolved from the alias table at call time, and it is never dispatched as a
+          // subagent. Reusing the same `aliases` list keeps it in step with every other dropdown.
+          jsxs('div', {
+            'data-orch-judge': 'judge',
+            style: { border: `1px solid ${C.border}`, borderRadius: '8px', padding: '12px',
+              display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap' },
+            children: [
+              jsxs('div', { style: { minWidth: 0, flex: '1 1 240px' }, children: [
+                jsx('div', { style: S.statLabel, children: 'Judge' }),
+                jsx('div', { style: { fontSize: '10px', color: C.muted, lineHeight: 1.5 },
+                  children: 'The release-gate and plan judge. It runs in the judge role as a single-shot call — never spawned as a subagent.' }),
+              ] }),
+              jsx('select', {
+                value: judgeSelected,
+                onChange: (e) => setDraft((d) => ({ ...d, judge_alias: e.target.value })),
+                style: { ...selectStyle, minWidth: '130px' },
+                children: aliasNames.map((tn) =>
+                  jsx('option', { value: tn, style: optionStyle, children: tn }, tn)),
+              }),
+              judgeDirty && jsx('button', {
+                disabled: saving === 'judge_alias',
+                onClick: () => save('judge_alias', judgeSelected, 'judge alias', 'judge_alias'),
+                style: { ...S.tab(false), border: `1px solid ${C.ok}`, color: C.ok, flexShrink: 0 },
+                children: saving === 'judge_alias' ? '…' : 'save',
+              }),
+            ],
+          }),
           jsx('div', {
             'data-orch-chain': 'roles',
             style: { border: `1px solid ${C.border}`, borderRadius: '8px', padding: '12px',
@@ -2204,11 +2237,14 @@ function ConfigView({ data, onSave }) {
             children: [
               jsx('div', { style: S.statLabel, children: 'Auxiliary routes' }),
               jsx('div', { style: { fontSize: '10px', color: C.muted, lineHeight: 1.5 },
-                children: 'Single-shot calls made outside delegation, chosen by alias: first choice, then two fallbacks. Approval and judging only run on an approved alias — the router refuses any other alias for those tasks, whatever is set here.' }),
+                children: 'Single-shot calls made outside delegation, chosen by alias: first choice, then two fallbacks. Approval only runs on an approved alias — the router refuses any other alias for that task, whatever is set here. The judge is chosen above, not here: its alias is called directly, with a fixed fallback task only if the host refuses the provider override.' }),
               ...(data?.aux_routes || [])
-                // ONE judge entry. A separate "Judge (fallback)" row read as a second judge, so the
-                // fallback judge keeps its own chain upstream but is not listed again here.
-                .filter((a) => a.task !== 'judge_fallback')
+                // NO judge rows here. The judge is ONE setting, `judge_alias`, controlled above;
+                // the call path resolves that alias and passes it explicitly, so a second chain
+                // would be overridden and would read as a duplicate of the same decision. The
+                // fallback judge is a distinct fixed auxiliary task, not the next hop of this
+                // chain, so it must not be shown as one either.
+                .filter((a) => a.task !== 'judge_sol' && a.task !== 'judge_fallback')
                 .map((a) => {
                   const raw = Array.isArray(auxChain[a.task]) ? auxChain[a.task] : null
                   const current = [0, 1, 2].map((i) => (raw && raw[i] != null ? String(raw[i]) : ''))
@@ -2449,8 +2485,8 @@ function ConfigView({ data, onSave }) {
                   ['telemetry.loop_repeat_threshold', 'loop repeat', tel.loop_repeat_threshold, 1, 100, 1],
                   ['telemetry.loop_oscillation_window', 'loop osc window', tel.loop_oscillation_window, 1, 100, 1],
                   ['telemetry.warn_cache_hit_rate', 'warn cache hit', tel.warn_cache_hit_rate, 0, 1, 0.01],
-                  ['sol_budget.per_day', 'sol budget / day', c.sol_budget_per_day, 0, 10000, 1],
-                  ['sol_budget.per_week', 'sol budget / week', c.sol_budget_per_week, 0, 100000, 1],
+                  ['sol_budget.per_day', 'judge budget / day', c.sol_budget_per_day, 0, 10000, 1],
+                  ['sol_budget.per_week', 'judge budget / week', c.sol_budget_per_week, 0, 100000, 1],
                 ].map(([key, label, current, min, max, step]) =>
                   jsxs('div', {
                     style: { display: 'flex', alignItems: 'center', gap: '8px' },

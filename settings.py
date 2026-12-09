@@ -113,6 +113,10 @@ DEFAULT_ALIASES: list[dict[str, Any]] = [
         "billing": "metered",
         "allowance_unit": "usd",
         "monthly_allowance": 100,
+        # Declared CAPABILITY, not a name: an approval may run here because this alias declares
+        # itself qualified, so renaming or repointing the alias does not silently disarm approvals.
+        "approval_capable": True,
+        "approval_rank": 0,
     },
 ]
 
@@ -134,6 +138,10 @@ SOL_JUDGE_ALIAS: dict[str, Any] = {
     "billing": "plan",
     "supports_vision": False,
     "single_shot": True,
+    # The judge is approved-by-policy for approvals but, being single-shot, it is never a
+    # dispatchable approver. Both facts are declared here so the role rule reads the capability.
+    "approval_capable": True,
+    "approval_rank": 1,
     "description": (
         "GPT 6.2 Sol via Codex OAuth, 1.05M ctx. Single-shot judge behind judge_plan / judge_check. "
         "Never a delegated subagent."
@@ -142,6 +150,16 @@ SOL_JUDGE_ALIAS: dict[str, Any] = {
 
 #: Default judge alias. `delegation.backends.orchestrate.judge_alias` overrides it.
 DEFAULT_JUDGE_ALIAS = "sol"
+
+#: THE shipped alias table: every dispatchable default plus the single-shot judge entry.
+#:
+#: One source of truth for capability defaults (billing class, approval eligibility). A name is
+#: never special-cased in two places, and a config that omits an entry — including `sol` — can be
+#: seeded from here and then edited like any other alias.
+DEFAULT_ALIAS_ENTRIES: dict[str, dict[str, Any]] = {
+    **{str(t["name"]): dict(t) for t in DEFAULT_ALIASES if t.get("name")},
+    DEFAULT_JUDGE_ALIAS: dict(SOL_JUDGE_ALIAS),
+}
 
 
 class JudgeAliasError(ValueError):
@@ -307,10 +325,9 @@ def thinking_options(provider: Any, model: Any) -> list[str]:
 
 
 DEFAULT_BILLING: dict[str, str] = {
-    str(t["name"]): normalize_billing(t.get("billing") or "unmetered") for t in DEFAULT_ALIASES
+    name: normalize_billing(entry.get("billing") or "unmetered")
+    for name, entry in DEFAULT_ALIAS_ENTRIES.items()
 }
-# Sol is the single-shot judge on the Codex Plus plan, and is not a dispatchable alias.
-DEFAULT_BILLING["sol"] = "plan"
 
 METERED_ALIASES: frozenset[str] = frozenset(
     name for name, cls in DEFAULT_BILLING.items() if cls == "metered"
@@ -516,17 +533,25 @@ DEFAULT_FREE_ALIAS_CAP_PERIOD: dict[str, str] = {"flint": "day", "beam": "day", 
 #: Roles whose work is a model APPROVAL / verdict. These are quality gates, not labour.
 APPROVAL_ROLES: frozenset[str] = frozenset({"approver", "approval", "judge", "verifier"})
 
-#: The ONLY model aliases allowed to perform an approval.
+#: The aliases allowed to perform an approval, read from their DECLARED capability.
 #:
 #: The user's rule, verbatim: "I dont want flint doing approvals ever. its not smart enough and its a
-#: waste of a request. have approvals done by deepseek or sol." Kept as code and not just as a config
-#: value, because an escalation, an offline reroute, a cap overflow or a cooldown fallback can all move
-#: the alias after the role map is read — a config default is a preference, not a guarantee.
-APPROVAL_ALLOWED_ALIASES: frozenset[str] = frozenset({"deepseek", "sol"})
+#: waste of a request. have approvals done by deepseek or sol." The rule is expressed as
+#: `approval_capable` on the alias entry, so renaming or repointing an alias keeps the capability with
+#: it instead of depending on a literal name list. Enforced at the final alias as well, because an
+#: escalation, an offline reroute, a cap overflow or a cooldown fallback can all move the alias after
+#: the role map is read.
+APPROVAL_ALLOWED_ALIASES: frozenset[str] = frozenset(
+    name for name, entry in DEFAULT_ALIAS_ENTRIES.items() if entry.get("approval_capable")
+)
 
-#: Preference order used to CORRECT a misrouted approval. DeepSeek first: it is the workhorse reviewer,
-#: while Sol is metered and single-shot, so spending Sol on a routine verdict is the more expensive fix.
-APPROVAL_FALLBACK_ORDER: tuple[str, ...] = ("deepseek", "sol")
+#: Preference order used to CORRECT a misrouted approval, declared as a rank on the entry rather
+#: than a second name list. DeepSeek first: it is the workhorse reviewer, while Sol is metered and
+#: single-shot, so spending Sol on a routine verdict is the more expensive fix.
+APPROVAL_FALLBACK_ORDER: tuple[str, ...] = tuple(sorted(
+    APPROVAL_ALLOWED_ALIASES,
+    key=lambda n: (DEFAULT_ALIAS_ENTRIES[n].get("approval_rank", 99), n),
+))
 
 #: Aliases from APPROVAL_ALLOWED_ALIASES that can actually EXECUTE an approval as a delegated subagent.
 #:
@@ -534,10 +559,12 @@ APPROVAL_FALLBACK_ORDER: tuple[str, ...] = ("deepseek", "sol")
 #: dispatched through `route_task` — that path raises unconditionally. Picking candidates from the full
 #: fallback order therefore offered sol as the fix for a misrouted approval and then died with
 #: "GPT 6.2 Sol cannot run as a delegated subagent", a message that never mentions the operator's
-#: toggle. On the operator machine that is reachable in one click: disable `deepseek` and every
-#: approval becomes that error. Selection must come from THIS set; the policy set above still governs
-#: whether an alias is allowed at all.
-APPROVAL_DISPATCHABLE_ALIASES: frozenset[str] = frozenset({"deepseek"})
+#: toggle. Selection must come from THIS set; the policy set above still governs whether an alias is
+#: allowed at all. Derived from the entry's `single_shot` capability, not from its name.
+APPROVAL_DISPATCHABLE_ALIASES: frozenset[str] = frozenset(
+    name for name in APPROVAL_ALLOWED_ALIASES
+    if not DEFAULT_ALIAS_ENTRIES[name].get("single_shot")
+)
 
 #: Aliases that are free but CAPPED, i.e. not an equal alternative to the local rig. Work landing here
 #: while Basalt is healthy and idle is spent capacity, not free capacity.
@@ -794,6 +821,15 @@ class OrchestrateSettings:
         table.setdefault(canonical_alias(DEFAULT_JUDGE_ALIAS), dict(SOL_JUDGE_ALIAS))
         return table
 
+    def judge_alias_names(self) -> list[str]:
+        """Every alias name that may legally serve as the judge.
+
+        The configured alias table plus the built-in single-shot judge entry (which is not a
+        dispatchable alias and so does not live in `self.aliases`). The writer in
+        `dashboard/_aggregate.py` validates against this same set through the alias table.
+        """
+        return sorted(self.judge_alias_map())
+
     def judge_route(self) -> dict[str, Any]:
         """Resolve the configured judge alias to its provider/model AT CALL TIME.
 
@@ -809,7 +845,7 @@ class OrchestrateSettings:
         if cfg is None:
             raise JudgeAliasError(
                 f"judge_alias={wanted!r} is not configured. Available aliases: "
-                + ", ".join(sorted(table))
+                + ", ".join(self.judge_alias_names())
                 + ". Set delegation.backends.orchestrate.judge_alias to one of them."
             )
         row = dict(cfg)
@@ -1509,6 +1545,16 @@ def load_settings(raw_config: Any = None) -> OrchestrateSettings:
     raw_aliases = block.get("aliases")
     if isinstance(raw_aliases, list) and raw_aliases:
         s.aliases = [dict(t) for t in raw_aliases if isinstance(t, dict) and t.get("name")]
+        # CAPABILITY DEFAULTS TRAVEL WITH THE ALIAS, NOT ITS NAME. A config written before
+        # `approval_capable` existed still gets it for the shipped aliases, and an entry that already
+        # declares the field (including a renamed or repointed one) keeps its own value.
+        for _entry in s.aliases:
+            _shipped = DEFAULT_ALIAS_ENTRIES.get(canonical_alias(str(_entry.get("name"))))
+            if not _shipped:
+                continue
+            for _cap in ("approval_capable", "approval_rank", "single_shot"):
+                if _cap not in _entry and _cap in _shipped:
+                    _entry[_cap] = _shipped[_cap]
         # Derive the Basalt probe URL and window from whichever aliases are Basalt-served, not from a
         # alias literally named "local". The old name check meant a renamed alias lost both.
         basalt = [t for t in s.aliases if str(t.get("provider") or "") == BASALT_PROVIDER]

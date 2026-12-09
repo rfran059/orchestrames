@@ -225,6 +225,10 @@ SETTINGS_WRITE_INTENT = {
         # released at all: the gate sees a truncated diff and refuses, naming this as the remedy.
         "max_diff_chars",
         "default_alias",
+        # Which alias the single-shot release/plan judge runs on. The judge is resolved through the
+        # alias table at call time, so swapping it is a config change; without this intent the
+        # control would exist in the UI and the write would be refused as "not editable".
+        "judge_alias",
         "escalation",
         "telemetry.escalation_ladder",
         # --- routing / probe -------------------------------------------------
@@ -472,29 +476,78 @@ def _fmt_iso(ts: Any) -> str | None:
 
 DEFAULT_LADDER = ["qwen4", "flint", "beam", "deepseek"]
 
-# Sol is NOT a subagent alias: it is the single-shot judge reached through judge_plan / judge_check. It
-# never receives a dispatch, so it produces no `route` event — which is why it was invisible in
-# Routes, absent from the Config ladder, and unranked in the role strip despite judging every gate
-# call. Declared once here and appended to the places that should show it.
-SOL_ALIAS = {
-    "name": "sol",
-    "model": "gpt-6.2-sol",
-    "provider": "openai-codex",
-    "context_length": 1050000,
-    "supports_vision": False,
-    # R23: vision is no longer a headline column, but the capability claim is retained as
-    # underlying data (`trust_supports_vision`) so the override + health checks keep working.
-    "trust_supports_vision": False,
-    # Codex Plus plan: consumes plan allowance (weekly + 5-hour caps), no monetary value.
-    "billing": "plan",
-    "allowance_unit": "plan",
-    "paid": True,  # retained for display back-compat; `billing` is authoritative
-    "single_shot": True,
-    "description": (
-        "GPT 6.2 Sol via Codex OAuth (1.05M ctx). Single-shot judge only — judge_plan and judge_check. "
-        "Never a delegated subagent. Paid: provider quota applies."
-    ),
-}
+# Sol is NOT a subagent alias: it is the single-shot judge reached through judge_plan / judge_check.
+# It never receives a dispatch, so it produces no `route` event. Its entry is sourced from the ONE
+# default table in `settings` — never a second hardcoded constant — so the shipped judge, a seed for
+# a missing entry, and the judge route all describe the same alias.
+def _alias_table(block: Mapping[str, Any]) -> tuple[str, list[dict[str, Any]]]:
+    """THE definition of which aliases exist, shared by the payload and every validator.
+
+    The configured entries, plus any missing SHIPPED default entry (currently the judge). A default
+    is a SEED: it is offered here, materialised into the file by the first write that targets it, and
+    from then on the file entry is the only truth. Because both `read_settings` and `apply_setting`
+    call this, an alias the page shows can never be refused as unknown by a validator branch.
+
+    Returns the config key to write back (`aliases`, or legacy `tiers`) and the entries.
+    """
+    key = ("aliases" if isinstance(block.get("aliases"), list) and block.get("aliases")
+           else ("tiers" if isinstance(block.get("tiers"), list) and block.get("tiers")
+                 else "aliases"))
+    entries = [dict(t) for t in (block.get(key) or []) if isinstance(t, Mapping)]
+    names = {str(t.get("name")) for t in entries if t.get("name")}
+    # Only seed alongside a real table: with no config at all, inventing one alias made every role
+    # look dangling. That property predates the judge and is preserved here.
+    #
+    # Seed ONLY while the config has no judge of its own: once the operator points `judge_alias` at
+    # another entry (or declares a single-shot alias), `sol` is genuinely absent and must STAY
+    # absent — otherwise deleting it would be impossible.
+    if entries:
+        seed = _default_judge_entry()
+        seed_name = str(seed.get("name") or "")
+        judge_set = str(block.get("judge_alias") or "").strip()
+        has_single_shot = any(bool(t.get("single_shot")) for t in entries)
+        if (seed_name and seed_name not in names
+                and (not judge_set or judge_set == seed_name)
+                and not has_single_shot):
+            entries.append(seed)
+    return key, entries
+
+
+def _write_alias_targets(key: str, value: Any) -> set[str]:
+    """Alias names a write payload names, for materialising a seeded default on first edit."""
+    if not isinstance(value, Mapping):
+        return {str(value).strip()} if key in ("default_alias", "local_offline_alias") and value else set()
+    names: set[str] = set()
+    if key == "alias_rename":
+        names.update(str(k).strip() for k in value)
+    elif key in ("free_alias_monthly_cap", "free_alias_uses"):
+        names.update(str(k).strip() for k in value)
+    elif key in ("alias_channels", "alias_vision", "route_disable") and "alias" not in value:
+        names.update(str(k).strip() for k in value)
+    elif key == "alias_model" and "model" not in value and "alias" not in value:
+        # Legacy {aliasName: modelId} map.
+        names.update(str(k).strip() for k in value)
+    else:
+        name = str(value.get("alias") or value.get("name") or "").strip()
+        if name:
+            names.add(name)
+    names.discard("")
+    names.discard("served_models")  # request context, not an alias
+    return names
+
+
+def _default_judge_entry() -> dict[str, Any]:
+    """The shipped judge alias entry, plus the display fields older payloads read."""
+    try:
+        from ..settings import SOL_JUDGE_ALIAS
+    except ImportError:  # the test suite / dashboard can load this module standalone
+        from orchestrate.settings import SOL_JUDGE_ALIAS  # type: ignore
+
+    row = dict(SOL_JUDGE_ALIAS)
+    row.setdefault("trust_supports_vision", bool(row.get("supports_vision")))
+    row.setdefault("allowance_unit", "plan")
+    row.setdefault("paid", normalize_billing(row.get("billing")) not in UNMETERED_CLASSES)
+    return row
 
 # Alias names that no longer exist, mapped to what they mean now. The ladder once had a single
 # `local` alias plus a separate `deep` alias. Historical ledger rows still carry those names, and
@@ -784,14 +837,10 @@ def read_settings() -> dict[str, Any]:
     if isinstance(backends, Mapping) and isinstance(backends.get("orchestrate"), Mapping):
         backend = dict(backends["orchestrate"])
 
-    # BACK-COMPAT READ: `aliases` is the current key; `tiers` is what every config.yaml written
-    # before the tier->alias rename uses. Reading only the new name silently produced ZERO aliases
-    # on a perfectly good config, which made the Config tab blank and every role look dangling.
-    # Accept both, prefer the new one, and migrate the file on the next write.
-    raw_aliases = backend.get("aliases")
-    if not isinstance(raw_aliases, list):
-        raw_aliases = backend.get("tiers")
-    aliases = raw_aliases if isinstance(raw_aliases, list) else []
+    # THE alias table: configured entries plus any missing shipped default (the judge). One
+    # definition shared with `apply_setting`, so an alias shown here is never refused as unknown.
+    # `aliases` is the current key; `tiers` is the pre-rename spelling, read through the same helper.
+    _alias_key, aliases = _alias_table(backend)
     # Per-route enable/disable. A legacy config without the key reads as "every alias
     # enabled": an empty list, never a phantom disable. De-duplicated, stable-ordered.
     raw_disabled = backend.get("disabled_aliases")
@@ -839,6 +888,9 @@ def read_settings() -> dict[str, Any]:
             "weekly_allowance": t.get("weekly_allowance"),
             "window_5h_allowance": t.get("window_5h_allowance"),
             "description": str(t.get("description") or ""),
+            # The ROLE capability the entry carries. The judge is not special by name; any entry
+            # with this flag is single-shot and is kept out of the route ladder.
+            "single_shot": bool(t.get("single_shot")),
             # The host's own key for the route's thinking effort. Carried raw and also surfaced as
             # `thinking` (normalized) + `thinking_options` by `_thinking_row` below.
             "reasoning_effort": str(t.get("reasoning_effort") or ""),
@@ -956,6 +1008,9 @@ def read_settings() -> dict[str, Any]:
         "compression": {"provider": compression_provider, "model": compression_model},
         "backend": str(deleg.get("backend") or "") if isinstance(deleg, Mapping) else "",
         "default_alias": str(backend.get("default_alias") or ""),
+        # The judicial alias. Empty means the shipped default; report the effective name so the
+        # Config dropdown has a real current value instead of a blank select.
+        "judge_alias": str(backend.get("judge_alias") or _default_judge_entry()["name"]),
         "max_parallel_subagents": backend.get("max_parallel_subagents"),
         "local_context_window": backend.get("local_context_window"),
         # Probe and fallback knobs. Without these in the payload the Config tab can write them but
@@ -992,13 +1047,9 @@ def read_settings() -> dict[str, Any]:
         or DEFAULT_LADDER,
         "escalation": backend.get("escalation") or {},
         "max_parallel_subagents": backend.get("max_parallel_subagents"),
-        # Sol is appended as a NON-SUBAGENT alias: it judges, it never receives a dispatch. Shown in
-        # the ladder so the paid side of the stack is visible, with `single_shot` explaining why it
-        # has no monthly cap or role of its own.
-        # Sol is appended only alongside a real ladder: with no config, alias_rows is empty and
-        # appending it produced aliases == ['sol'], making every role look dangling.
-        "aliases": (alias_rows + [dict(SOL_ALIAS, disabled=("sol" in disabled_set),
-                                      **_thinking_row(SOL_ALIAS))]) if alias_rows else [],
+        # The alias list already carries the judge: a real file entry when one exists, otherwise the
+        # shipped default seeded above for display.
+        "aliases": alias_rows,
         "disabled_aliases": list(disabled_aliases),
         "basalt_health_url": _basalt_url(backend, aliases) or "http://127.0.0.1:8081/v1/models",
         # What the rig ACTUALLY serves. The Config view posts this list with every write, and
@@ -1282,15 +1333,21 @@ def apply_setting(key: str, value: Any,
         if not isinstance(block, dict):
             return {"ok": False, "error": "orchestrate config block is not a mapping"}
         block = dict(block)
-        # Same back-compat read as settings.load_settings: a config written before the rename has
-        # `tiers`, and the health checks must inspect the aliases that are ACTUALLY configured
-        # rather than reporting an empty ladder as healthy.
-        file_aliases = block.get("aliases")
-        if not isinstance(file_aliases, list) or not file_aliases:
-            legacy_aliases = block.get("tiers")
-            if isinstance(legacy_aliases, list) and legacy_aliases:
-                file_aliases = legacy_aliases
-        file_aliases = file_aliases if isinstance(file_aliases, list) else []
+        # THE alias table (the SAME helper `read_settings` uses). A write that TARGETS a seeded
+        # default first materialises it into the file, so every branch below edits a real entry and
+        # the next payload reads config alone. Validation and payload therefore cannot disagree
+        # about which aliases exist — the bug that made the page offer `sol` and the writer refuse it.
+        block_alias_key, table_entries = _alias_table(block)
+        _file_entries = [dict(t) for t in (block.get(block_alias_key) or [])
+                         if isinstance(t, Mapping)]
+        _file_names = {str(t.get("name")) for t in _file_entries if t.get("name")}
+        _seed_names = {str(t.get("name")) for t in table_entries if t.get("name")} - _file_names
+        _targets = _write_alias_targets(key, value)
+        if _targets & _seed_names:
+            block[block_alias_key] = _file_entries + [
+                dict(t) for t in table_entries if str(t.get("name")) in _seed_names
+            ]
+        file_aliases = table_entries
         alias_names = {str(t.get("name")) for t in file_aliases if t.get("name")}
         block_alias_providers = {
             str(t.get("name")): str(t.get("provider") or "")
@@ -1406,6 +1463,25 @@ def apply_setting(key: str, value: Any,
             if text not in alias_names:
                 return {"ok": False, "error": f"unknown alias {text!r}",
                         "configured": sorted(alias_names)}
+            block[key] = text
+
+        elif key == "judge_alias":
+            # ONE control for the judge. Validate against the SAME table `judge_route()` resolves at
+            # call time: the configured aliases plus the built-in single-shot judge entry, which is
+            # not a dispatchable alias and so is not in the file's `aliases` list. Storing a name
+            # that table cannot resolve would turn a typo into a gate that fails at review time.
+            try:
+                from ..settings import canonical_alias
+            except ImportError:  # standalone load (tests)
+                from orchestrate.settings import canonical_alias  # type: ignore
+
+            text = str(value or "").strip()
+            available = {str(n) for n in alias_names} | {str(_default_judge_entry()["name"])}
+            if not text or canonical_alias(text) not in available:
+                return {"ok": False,
+                        "error": (f"unknown judge alias {text!r}; choose one of the configured "
+                                  "aliases: " + ", ".join(sorted(available))),
+                        "configured": sorted(available)}
             block[key] = text
 
         elif key == "basalt_health_url":
@@ -1830,6 +1906,13 @@ def apply_setting(key: str, value: Any,
             # Cascade through every reference.
             if str(block.get("default_alias")) in renamed:
                 block["default_alias"] = renamed[str(block["default_alias"])]
+            # The judge points at an alias by name too. Renaming that alias without moving
+            # `judge_alias` leaves the gate resolving a name that no longer exists. An UNSET
+            # judge_alias resolves to the shipped default, so renaming that entry must pin the new
+            # name explicitly rather than leaving the default pointing at the old one.
+            _judge_ref = str(block.get("judge_alias") or _default_judge_entry()["name"])
+            if _judge_ref in renamed:
+                block["judge_alias"] = renamed[_judge_ref]
             if str(block.get("free_alias_cap_overflow")) in renamed:
                 block["free_alias_cap_overflow"] = renamed[str(block["free_alias_cap_overflow"])]
             for map_key in ("role_default_aliases", "offline_role_aliases"):
@@ -1979,11 +2062,17 @@ def apply_setting(key: str, value: Any,
                     toggles.append((str(a).strip(), bool(db)))
             if not toggles:
                 return {"ok": False, "error": "route_disable needs at least one alias"}
+            # The judge is a real alias in the table, but it is SINGLE-SHOT: it never appears in the
+            # route ladder, so it can neither be a disabled route nor keep the last route alive.
+            # Validate names against the full table the page shows; count only dispatchable routes.
+            _route_names = alias_names - {
+                str(t.get("name")) for t in file_aliases if t.get("single_shot")
+            }
             # Validate aliases first (all-or-nothing), like alias_rename.
             for alias_name, _ in toggles:
                 if alias_name not in alias_names:
                     return {"ok": False, "error": f"unknown alias {alias_name!r}",
-                            "configured": sorted(alias_names)}
+                            "configured": sorted(_route_names)}
             # Read current disabled list (stable-ordered, de-duplicated).
             current_raw = block.get("disabled_aliases")
             current: list[str] = []
@@ -2002,17 +2091,17 @@ def apply_setting(key: str, value: Any,
                 else:
                     disabled_set_new.discard(alias_name)
             # Safety rail: never leave the ladder with zero enabled candidates.
-            enabled_after = [a for a in alias_names if a not in disabled_set_new]
+            enabled_after = [a for a in _route_names if a not in disabled_set_new]
             if not enabled_after:
                 return {"ok": False,
                         "error": ("refusing to disable: that would leave zero enabled routes. "
                                   "At least one alias must stay enabled."),
-                        "configured": sorted(alias_names),
+                        "configured": sorted(_route_names),
                         "disabled_aliases": sorted(disabled_set_new)}
             # Rebuild stable-ordered list: keep existing order for survivors, then append
             # newly-disabled in configured-alias order.
             new_list: list[str] = [a for a in current if a in disabled_set_new]
-            for a in alias_names:
+            for a in _route_names:
                 if a in disabled_set_new and a not in new_list:
                     new_list.append(a)
             # Also preserve any toggled alias order not in alias_names (already validated, so none).
@@ -2151,6 +2240,12 @@ def apply_setting(key: str, value: Any,
                     refs.append(f"auxiliary.{task}")
             if str(block.get("default_alias") or "") == name:
                 refs.append("default_alias")
+            # The judge is a real alias now, so removing it must be refused while it serves that
+            # role — otherwise the gate resolves a name that no longer exists. An UNSET judge_alias
+            # still resolves to the shipped default, so that counts as a reference too.
+            _judge_ref = str(block.get("judge_alias") or _default_judge_entry()["name"])
+            if _judge_ref == name:
+                refs.append("judge_alias")
             if str(block.get("free_alias_cap_overflow") or "") == name:
                 refs.append("free_alias_cap_overflow")
             ladder = ((block.get("telemetry") or {}).get("escalation_ladder") or [])
@@ -2733,9 +2828,10 @@ def _route_rows(ledger: Iterable[Mapping[str, Any]],
         model = str(t.get("model") or "").strip()
         if not name:
             continue
-        # Sol is the judge: its row is built from gate calls, not route events, and is
-        # appended by the caller. Do not duplicate it here.
-        if name == "sol":
+        # A SINGLE-SHOT alias (the judge) has no `route` events: its row is built from gate calls by
+        # the caller. Keyed to the declared capability, not the name, so renaming the judge keeps
+        # the rule.
+        if bool(t.get("single_shot")):
             continue
         pair = (name, model)
         if pair in seen_cfg:
@@ -2791,17 +2887,20 @@ def _route_rows(ledger: Iterable[Mapping[str, Any]],
     return out
 
 
-def _sol_route_row(ledger: Iterable[Mapping[str, Any]]) -> dict[str, Any] | None:
-    """A Routes row for Sol, built from GATE events rather than `route` events.
+def _sol_route_row(ledger: Iterable[Mapping[str, Any]], judge_alias: str = "sol",
+                   settings: Mapping[str, Any] | None = None) -> dict[str, Any] | None:
+    """A Routes row for the judge, built from GATE events rather than `route` events.
 
-    Sol is reached through judge_plan/judge_check, not a dispatch, so it never emits a `route` event and
-    was entirely absent from the Routes table despite judging every gate call. Counting gate events
-    is the correct denominator: one gate call is one Sol request.
+    The judge is reached through judge_plan/judge_check, not a dispatch, so it never emits a `route`
+    event and was absent from the Routes table despite judging every gate call. Counting gate events
+    is the correct denominator: one gate call is one judge request. The alias is whatever
+    `judge_alias` resolves to, never a fixed name.
     """
+    judge_alias = str(judge_alias or "sol").strip()
     gates = [
         ev for ev in ledger
         if ev.get("event") == "gate"
-        and _event_judge(ev).lower() == "sol"
+        and _event_judge(ev).lower() == judge_alias.lower()
     ]
     if not gates:
         return None
@@ -2826,8 +2925,9 @@ def _sol_route_row(ledger: Iterable[Mapping[str, Any]]) -> dict[str, Any] | None
         )
         reason = str(latest_stop.get("blocking_reason") or "")             or str(latest_stop.get("summary") or "")             or issues
     return {
-        "alias": "sol",
-        "model": SOL_ALIAS["model"],
+        "alias": judge_alias,
+        "model": (_alias_model(settings, judge_alias) if settings else None)
+                 or _default_judge_entry()["model"],
         "dispatches": len(gates),
         "reroutes": 0,
         "vision_reroutes": 0,
@@ -3444,7 +3544,7 @@ def _health(settings: Mapping[str, Any], budget: Mapping[str, Any],
     #    ledger rows and are a vocabulary change, not an invariant failure.
     known = {str(t.get("name")).lower() for t in (settings.get("aliases") or []) if t.get("name")}
     known |= set(ladder)
-    known |= {"", "sol"}
+    known |= {""}
 
     def _canonical_alias(raw: Any) -> str:
         name = str(raw or "").lower()
@@ -3800,7 +3900,7 @@ def _health(settings: Mapping[str, Any], budget: Mapping[str, Any],
     # 14a. Every alias named in the escalation ladder must still exist. The ladder is walked when a
     #      task fails, so a retired name there means the retry targets a alias that cannot route.
     ladder_names = [str(t).lower() for t in (settings.get("escalation_ladder") or [])]
-    ladder_known = {c.lower() for c in configured} | set(LEGACY_ALIAS_NAMES) | {"sol"}
+    ladder_known = {c.lower() for c in configured} | set(LEGACY_ALIAS_NAMES)
     ladder_stale = [t for t in ladder_names if t and t not in ladder_known]
     add("ladder_aliases_exist", "Escalation ladder names only configured aliases",
         (not ladder_stale) or not configured,
@@ -3876,8 +3976,8 @@ AUX_ROUTES: tuple[tuple[str, str, str], ...] = (
     # one route that dominates aux cost the one route the panel did not show.
     ("approval", "Approval", "Auto-approves or escalates a tool call before it runs."),
     ("compression", "Compaction", "Summarises the conversation when the context window fills."),
-    ("judge_sol", "Judge (Sol)", "Release gate: single-shot judge_plan / judge_check."),
-    ("judge_fallback", "Judge (fallback)", "Release gate when Sol is unavailable."),
+    ("judge_sol", "Judge", "Release gate: single-shot judge_plan / judge_check."),
+    ("judge_fallback", "Judge (fallback)", "Release gate when the configured judge is unavailable."),
     ("vision", "Vision", "Image understanding for the auxiliary alias."),
     ("title_generation", "Title generation", "Names a conversation on its first turn."),
 )
@@ -4007,6 +4107,17 @@ def _aux_routes(config: Mapping[str, Any] | None,
             if row.get("provider") and row.get("model"):
                 provider = str(row["provider"])
                 model = str(row["model"])
+        if task == "judge_sol":
+            # The judge is chosen by `judge_alias`, which the call path passes explicitly and which
+            # overrides this task's stored pair. Report the alias actually in force so this row
+            # cannot claim "Sol" on a judge pointed somewhere else.
+            wanted = str((settings or {}).get("judge_alias") or "").strip()
+            if wanted:
+                judge_row = _alias_rows.get(wanted) or {}
+                if judge_row.get("provider") and judge_row.get("model"):
+                    provider = str(judge_row["provider"])
+                    model = str(judge_row["model"])
+                    resolved_alias = wanted
         out.append({
             "task": task,
             "label": label,
@@ -4116,20 +4227,22 @@ def _role_matrix(ledger: Iterable[Mapping[str, Any]],
             ) if want else None,
         })
     # The judge never routes a child, so add it explicitly from gate events. Without this the role
-    # strip showed every worker but not the model that approves their releases.
+    # strip showed every worker but not the model that approves their releases. The name is the
+    # configured `judge_alias`, so repointing the judge moves this row without a code change.
+    _judge_alias = str(settings.get("judge_alias") or _default_judge_entry()["name"])
     gates = [ev for ev in ledger
              if ev.get("event") == "gate"
-             and _event_judge(ev).lower() == "sol"]
+             and _event_judge(ev).lower() == _judge_alias.lower()]
     if gates:
         verdicts = Counter(str(ev.get("verdict") or "?") for ev in gates)
         out.append({
             "role": "judge",
-            "alias": "sol",
-            "alias_counts": {"sol": len(gates)},
+            "alias": _judge_alias,
+            "alias_counts": {_judge_alias: len(gates)},
             "tasks": len(gates),
             "reroutes": 0,
             "escalations": 0,
-            "intended_alias": "sol",
+            "intended_alias": _judge_alias,
             "intent_state": intent_state,
             "matches_intended": True,
             # Distinguishes judge calls from delegated children everywhere this row is summarised.
@@ -4334,24 +4447,27 @@ def overview(basalt_online: bool | None = None,
     ledger = read_ledger()
 
     routes = _route_rows(ledger, settings)
-    # Sol never appears in a `route` event; its row is derived from gate calls so the judge is
-    # visible in the same table as the workers, clearly marked as single-shot.
-    sol_row = _sol_route_row(ledger)
-    if sol_row is None and any(str(t.get("name")) == "sol" for t in (settings.get("aliases") or [])):
+    # The judge never emits a `route` event; its row is derived from gate calls so it is visible in
+    # the same table as the workers, clearly marked as single-shot. The NAME comes from
+    # `judge_alias`, so repointing or renaming the judge changes the row without a code change.
+    _judge_alias = str(settings.get("judge_alias") or _default_judge_entry()["name"])
+    judge_row = _sol_route_row(ledger, _judge_alias, settings)
+    if judge_row is None and any(str(t.get("name")) == _judge_alias
+                                 for t in (settings.get("aliases") or [])):
         # Configured but never called: still list it, at zero, so the table shows every route the
         # config declares rather than only the ones that happen to have traffic.
-        sol_cfg = next(t for t in settings["aliases"] if str(t.get("name")) == "sol")
-        sol_row = {
-            "alias": "sol", "model": str(sol_cfg.get("model") or ""),
+        judge_cfg = next(t for t in settings["aliases"] if str(t.get("name")) == _judge_alias)
+        judge_row = {
+            "alias": _judge_alias, "model": str(judge_cfg.get("model") or ""),
             "dispatches": 0, "reroutes": 0, "vision_reroutes": 0, "overflows": 0,
             "escalations": 0, "last_used": None, "top_label": "",
             "single_shot": True, "counted_from": "gate_calls", "has_traffic": False,
         }
-    if sol_row is not None:
+    if judge_row is not None:
         # `has_traffic` is derived here rather than inside _route_rows, because the judge row is
         # appended after that function returns and would otherwise never be marked.
-        sol_row["has_traffic"] = bool(sol_row.get("dispatches"))
-        routes = routes + [sol_row]
+        judge_row["has_traffic"] = bool(judge_row.get("dispatches"))
+        routes = routes + [judge_row]
     # Sol's row counts gate calls, not dispatches. Summing it in inflated the dispatch total and the
     # free/paid split by every judge call, so single-shot rows are excluded here and reported apart.
     total_dispatches = sum(r["dispatches"] for r in routes if not r.get("single_shot"))
@@ -4368,9 +4484,15 @@ def overview(basalt_online: bool | None = None,
         name = str(t.get("name"))
         billing_by_alias[name] = normalize_billing(
             t.get("billing") or ("metered" if t.get("paid") else "unmetered"))
-    billing_by_alias.setdefault("sol", "plan")
+    billing_by_alias.setdefault(_judge_alias, "plan")
 
-    dispatch_totals = {t: n for t, n in alias_totals.items() if t != "sol"}
+    _single_shot_names = {
+        str(t.get("name")) for t in (settings.get("aliases") or []) if t.get("single_shot")
+    }
+    dispatch_totals = {
+        t: n for t, n in alias_totals.items()
+        if t not in _single_shot_names and t != _judge_alias
+    }
     metered_dispatches = sum(
         n for t, n in dispatch_totals.items() if billing_by_alias.get(t, "unmetered") == "metered"
     )

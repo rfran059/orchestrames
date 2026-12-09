@@ -128,17 +128,17 @@ def register(ctx: Any) -> None:
     if hasattr(ctx, "register_auxiliary_task"):
         ctx.register_auxiliary_task(
             initial_settings.sol_task,
-            display_name="Judge (Sol)",
+            display_name="Judge",
             description=(
                 "Single-shot plan, deadlock, and release-gate calls to the configured judge alias "
-                "(delegation.backends.orchestrate.judge_alias; Sol by default)."
+                "(delegation.backends.orchestrate.judge_alias)."
             ),
             defaults={},
         )
         ctx.register_auxiliary_task(
             initial_settings.fallback_task,
             display_name="Judge (fallback)",
-            description="Release-gate judge used when Sol is unavailable: DeepSeek V4.1 Flash.",
+            description="Release-gate judge used when the configured judge is unavailable.",
             defaults={},
         )
 

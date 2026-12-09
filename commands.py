@@ -291,7 +291,7 @@ class OrchestrateCommand:
                 f"  Week  ({b['week']}): {b['used_week']} calls\n"
                 f"  All-time judge calls: {b['total_all_time']}\n"
                 f"  Every judge_plan/judge_check call tries `{settings.judge_alias}` directly. If it is rate\n"
-                f"  limited, the result is marked fallback_quota / sol_unavailable."
+                f"  limited, the result is marked as a quota fallback (fallback_quota)."
             )
         else:
             budget_block = (
@@ -301,8 +301,8 @@ class OrchestrateCommand:
                 f"  Week  ({b['week']}): {b['used_week']}/{b['limit_week']} used "
                 f"({b['remaining_week']} remaining)\n"
                 f"  All-time judge calls: {b['total_all_time']} | "
-                f"{'AVAILABLE' if b['allowed'] else 'EXHAUSTED (DeepSeek fallback)'}\n"
-                f"  Set sol_budget.per_day / .per_week to 0 to remove the cap."
+                f"{'AVAILABLE' if b['allowed'] else 'EXHAUSTED (fallback judge)'}\n"
+                f"  Set the judge budget (sol_budget.per_day / .per_week) to 0 to remove the cap."
             )
         return f"{budget_block}\n{self._format_monthly_caps(settings)}"
 

@@ -147,6 +147,7 @@ const data =
     escalation: {local_fail_threshold: 2, deepseek_fail_threshold: 2},
     escalation_ladder: ['qwen4','beam','deepseek'],
     max_parallel_subagents: 8, default_alias: 'qwen4', local_context_window: 262144,
+    judge_alias: 'sol',
     free_alias_cap_overflow: 'deepseek',
     basalt_health_url: 'http://127.0.0.1:8081/v1/models', basalt_probe_timeout_s: 0.75,
     basalt_probe_ttl_s: 15, local_offline_alias: 'flint', pass_context_length_in_route: false,

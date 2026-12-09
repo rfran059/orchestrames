@@ -164,7 +164,7 @@ ORCHESTRATE_STATUS_TOOL_SCHEMA: dict[str, Any] = {
     "name": "orchestrate_status",
     "description": (
         "Return current orchestration state: active lane, live Basalt availability, gate approvals, "
-        "escalation failure count, Sol budget remaining, and free-alias request counters."
+        "escalation failure count, judge budget remaining, and free-alias request counters."
     ),
     "parameters": {
         "type": "object",

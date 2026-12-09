@@ -95,6 +95,121 @@ class SettingContractTests(unittest.TestCase):
                 self.assertNotIn("is not editable", str(res.get("error") or ""),
                                  f"{key} is advertised as editable but the dispatcher refuses it")
 
+    def test_judge_alias_accepts_configured_aliases_and_the_builtin_judge(self) -> None:
+        """The judge may name any configured alias, plus the built-in single-shot entry.
+
+        `sol` is intentionally absent from the fixture's `aliases` list: it is not dispatchable, so
+        it is not in the file's table, but it is still a legal judge. An unknown name must be
+        refused and must name what IS available.
+        """
+        ok = agg.apply_setting("judge_alias", "qwen4")
+        self.assertTrue(ok.get("ok"), f"configured alias refused: {ok.get('error')}")
+        self.assertEqual(agg.read_settings().get("judge_alias"), "qwen4")
+
+        builtin = agg.apply_setting("judge_alias", "sol")
+        self.assertTrue(builtin.get("ok"), f"built-in judge alias refused: {builtin.get('error')}")
+
+        bad = agg.apply_setting("judge_alias", "ghost")
+        self.assertFalse(bad.get("ok"), "an unknown judge alias must be refused")
+        self.assertIn("unknown judge alias", str(bad.get("error")))
+        self.assertIn("qwen4", str(bad.get("error")), "the refusal must name the available aliases")
+
+    def test_every_alias_the_payload_shows_is_writable(self) -> None:
+        """The page and the validator must agree on which aliases exist.
+
+        The live defect: the payload exposed `sol`, but every validator compared against only the
+        config's own entries, so editing the judge failed with `unknown alias 'sol'`. This iterates
+        the payload's OWN alias names and exercises cap, model, billing and thinking writes. A name
+        may be refused for a real reason (e.g. a provider that ignores thinking) but never as
+        unknown while the page is showing it.
+        """
+        view = agg.read_settings()
+        rows = {r["name"]: r for r in view.get("aliases") or []}
+        self.assertIn("sol", rows, "a fresh config must still expose the shipped judge alias")
+        for name, row in rows.items():
+            with self.subTest(alias=name):
+                writes = [
+                    ("free_alias_monthly_cap", {name: 5}),
+                    ("alias_model", {"alias": name,
+                                     "provider": row.get("provider") or "",
+                                     "model": row.get("model") or ""}),
+                    ("alias_billing", {"alias": name, "billing": row.get("billing") or "metered"}),
+                ]
+                opts = row.get("thinking_options") or []
+                writes.append(("alias_thinking", {"alias": name,
+                                                  "thinking": row.get("thinking") or (opts[0] if opts else "")}))
+                for key, value in writes:
+                    res = agg.apply_setting(key, value)
+                    self.assertNotIn(
+                        "unknown alias", str(res.get("error") or ""),
+                        f"{key} refused {name!r} as unknown even though the payload exposes it: {res}")
+                self.assertIn(name, [r["name"] for r in agg.read_settings()["aliases"]])
+
+    def test_the_judge_is_seeded_and_fully_writable_like_any_alias(self) -> None:
+        """The reported defect: the `sol` row looked editable but no write could reach it.
+
+        It used to be a hardcoded row APPENDED to the payload, with no alias record in config, so
+        every edit was written nowhere and the page re-rendered the constant. The first write must
+        seed a real entry, and that entry must then carry model, provider, billing and thinking —
+        and the judge route must resolve the edited values, not a second synthetic row.
+        """
+        res = agg.apply_setting("alias_model", {
+            "alias": "sol", "provider": "commandcode",
+            "model": "deepseek/deepseek-v4.1-flash",
+        })
+        self.assertTrue(res.get("ok"), f"judge model edit refused: {res.get('error')}")
+        view = agg.read_settings()
+        rows = [r for r in view["aliases"] if r["name"] == "sol"]
+        self.assertEqual(len(rows), 1, "the judge must be ONE real alias row, not a synthetic copy")
+        self.assertEqual(rows[0]["provider"], "commandcode")
+        self.assertEqual(rows[0]["model"], "deepseek/deepseek-v4.1-flash")
+
+        from orchestrate.settings import load_settings
+        raw = yaml.safe_load(agg._config_path().read_text(encoding="utf-8"))
+        route = load_settings(raw).judge_route()
+        self.assertEqual((route["provider"], route["model"]),
+                         ("commandcode", "deepseek/deepseek-v4.1-flash"),
+                         "the judge route still resolves the shipped model, not the edited one")
+
+        billing = agg.apply_setting("alias_billing", {"alias": "sol", "billing": "metered"})
+        self.assertTrue(billing.get("ok"), f"judge billing edit refused: {billing.get('error')}")
+        thinking = agg.apply_setting("alias_thinking", {"alias": "sol", "thinking": "high"})
+        self.assertTrue(thinking.get("ok"), f"judge thinking edit refused: {thinking.get('error')}")
+        row = next(r for r in agg.read_settings()["aliases"] if r["name"] == "sol")
+        self.assertEqual(row["billing"], "metered")
+        self.assertEqual(row["reasoning_effort"], "high")
+
+        vision = agg.apply_setting("alias_vision", {"alias": "sol", "vision": True})
+        self.assertTrue(vision.get("ok"), f"judge vision edit refused: {vision.get('error')}")
+        row = next(r for r in agg.read_settings()["aliases"] if r["name"] == "sol")
+        self.assertTrue(row["trust_supports_vision"])
+
+    def test_the_judge_role_survives_deleting_sol_and_pointing_at_another_alias(self) -> None:
+        """The ROLE is special, never the name. Replacing the judge must leave no code path behind."""
+        self.assertTrue(agg.apply_setting("alias_model", {
+            "alias": "sol", "provider": "commandcode",
+            "model": "deepseek/deepseek-v4.1-flash",
+        }).get("ok"))
+        self.assertTrue(agg.apply_setting("alias_add", {
+            "alias": "my-judge", "provider": "commandcode",
+            "model": "deepseek/deepseek-v4.1-flash", "billing": "metered",
+        }).get("ok"))
+        self.assertTrue(agg.apply_setting("judge_alias", "my-judge").get("ok"))
+        removed = agg.apply_setting("alias_remove", {"alias": "sol"})
+        self.assertTrue(removed.get("ok"), f"deleting the replaced judge was refused: {removed}")
+
+        view = agg.read_settings()
+        names = [r["name"] for r in view["aliases"]]
+        self.assertNotIn("sol", names, "the default judge must not be re-seeded after it is deleted")
+        self.assertIn("my-judge", names)
+        self.assertEqual(view["judge_alias"], "my-judge")
+
+        from orchestrate.settings import load_settings
+        raw = yaml.safe_load(agg._config_path().read_text(encoding="utf-8"))
+        route = load_settings(raw).judge_route()
+        self.assertEqual(route["name"], "my-judge")
+        self.assertEqual(route["model"], "deepseek/deepseek-v4.1-flash")
+
     def test_vision_toggle_persists_for_a_local_alias(self) -> None:
         """The reported failure: clicking vision on swift said it was not editable.
 

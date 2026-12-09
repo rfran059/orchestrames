@@ -79,6 +79,20 @@ class ConfigControlsMarkup(unittest.TestCase):
                       "the role chain is not written through the role_chain intent")
 
     # -- change 5: aux routes inside the routing section, by alias ------------
+    def test_the_judge_is_one_alias_dropdown_above_the_role_chains(self) -> None:
+        self.assertEqual(self.html.count('data-orch-judge="judge"'), 1,
+                         "the judge control is missing or rendered twice")
+        block = self.html.split('data-orch-judge="judge"', 1)[1]
+        block = block.split('data-orch-chain="roles"', 1)[0]
+        self.assertIn("<select", block, "the judge is not chosen from an alias dropdown")
+        self.assertNotIn("<input", block, "the judge must be picked from the alias table, not typed")
+        self.assertIn("never spawned as a subagent", block,
+                      "the judge note does not say it runs in the judge role")
+        self.assertIn("save('judge_alias'", self.src,
+                      "the judge dropdown is not wired to the judge_alias intent")
+        self.assertIn("saving === 'judge_alias'", self.src,
+                      "the judge control has no matching busy token")
+
     def test_aux_routes_sit_below_the_divider_in_the_routing_section(self) -> None:
         roles_at = self.html.find('data-orch-chain="roles"')
         # Locate the ROW, not the words: the card description also names auxiliary routes.
@@ -88,9 +102,11 @@ class ConfigControlsMarkup(unittest.TestCase):
         self.assertGreater(aux_at, roles_at, "aux routes are not inside the routing section")
         self.assertLess(aux_at, editing_at, "aux routes drifted into the editing card")
         tasks = re.findall(r'data-orch-aux="([a-z_]+)"', self.html)
-        self.assertEqual(sorted(tasks), ["approval", "compression", "judge_sol",
+        self.assertEqual(sorted(tasks), ["approval", "compression",
                                          "title_generation", "vision"],
                          f"unexpected aux task set: {sorted(tasks)}")
+        self.assertNotIn('data-orch-aux="judge', self.html,
+                         "a judge row reappeared in auxiliary routes; the judge is chosen above")
         self.assertNotIn("judge_fallback", self.html,
                          "a separate fallback-judge entry reappeared")
         self.assertIn("'aux_chain'", self.src, "aux routes are not written through aux_chain")
