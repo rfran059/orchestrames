@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import datetime as dt
 import json
+import math
 import os
 import threading
 import time
@@ -54,8 +55,14 @@ DEFAULT_ALIAS_CAP_PERIOD: dict[str, str] = {"flint": "day", "beam": "day", "sola
 
 
 def _is_daily_key(key: str | None) -> bool:
-    """Whether a bucket key names a single DAY (`YYYY-MM-DD`) rather than a month (`YYYY-MM`)."""
-    return len(str(key or "").split("-")) >= 3
+    """Whether a bucket key names a single DAY (`YYYY-MM-DD`) rather than a month (`YYYY-MM`).
+
+    MEASURED ON THE BARE PART. A cycle-qualified monthly key is `2026-12@2026-12-04`, which splits into
+    four dash-separated pieces and was therefore classified as DAILY — so passing back the very key a
+    monthly reservation returned read the day map (0 usage) instead of the month map (1), and the same
+    allowance reported two different numbers depending on the spelling.
+    """
+    return len(_cycle_key_parts(key)[0].split("-")) >= 3
 
 
 def _is_daily(period: str | None) -> bool:
@@ -118,6 +125,14 @@ def _is_capped_alias(alias: str) -> bool:
     except Exception:
         return str(alias) in DEFAULT_ALIAS_CAP_PERIOD
     return False
+
+
+def _as_float(value: Any) -> float | None:
+    """Coerce to float, or None. A timestamp may legitimately be absent; it may not be a guess."""
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
 
 
 def _cap_as_int(value: Any, cap: int) -> int:
@@ -196,6 +211,237 @@ def _local_tz() -> dt.tzinfo:
 
 
 _DAY_KEY_CUTOVER_KEY = "day_key_cutover"
+_MONTH_KEY_CUTOVER_KEY = "month_key_cutover"
+
+
+_CYCLE_SEP = "@"
+# Marks a `tier_requests_*` bucket as OUR rollback projection rather than an old build's own record.
+# An old build reads `bucket.get(<alias>)` and never looks this up, so it is invisible to it.
+_MIRROR_SENTINEL = "__mirror__"
+# Identifies the build that last wrote `budget.json`. A rollback writes to the same file through code
+# that knows nothing about this field, so its absence where a mirror exists — or a mismatch — means the
+# balance on disk was produced by a build whose merge rule we do not implement. The policy is FAIL
+# CLOSED: refuse to operate on it and say how to recover, rather than guess and reopen a spent cap.
+_WRITER_KEY = "writer_build"
+
+
+class BudgetRollbackConflict(RuntimeError):
+    """budget.json was written by a build whose rollback rule this one does not implement."""
+WRITER_BUILD = "orchestrate-budget/2"
+
+
+def _cycle_key(month_key: str, cycle_start_ts: float) -> str:
+    """`2026-12@2026-12-04` — a bucket that can only ever hold ONE cycle's usage.
+
+    The counter is `{bucket: {alias: count}}`, so two cycles that share a month were forced to share ONE
+    number with no identity: a 4 → 11 → 4 reset-day round trip overwrote the original charge and its
+    booking metadata, and the spend could never be recovered. Encoding the cycle in the key makes the
+    collision impossible — no count is ever overwritten, and no existing row has to be rewritten.
+    """
+    try:
+        day = dt.datetime.fromtimestamp(float(cycle_start_ts), tz=dt.timezone.utc).strftime("%Y-%m-%d")
+    except (TypeError, ValueError, OverflowError):
+        return str(month_key)
+    return f"{month_key}{_CYCLE_SEP}{day}"
+
+
+def _is_live_bucket(key: Any, live_key: Any, daily: bool) -> bool:
+    """Does *key* name the window that is live RIGHT NOW?
+
+    ONE rule, used by admission, release and every reader. Qualified keys must match the cycle EXACTLY;
+    a bare month matches only a bare live key. Comparing whole keys exempted a bare live name; comparing
+    only the month let a HISTORICAL cycle sharing that month be treated as live and spend real quota.
+    """
+    if daily:
+        return str(key) == str(live_key)
+    km, kc = _cycle_key_parts(key)
+    lm, lc = _cycle_key_parts(live_key)
+    if km != lm:
+        return False
+    # A BARE name means "the live month" — it is an acceptable ALIAS for the qualified live key, which
+    # is what the reserve returns. Requiring an exact cycle match here made a bare read report a live
+    # window as non-live, so BOTH the staleness filter and the migration lift were skipped and an ended
+    # cycle's spend refused a fresh one.
+    if kc is None or lc is None:
+        return True
+    # Two QUALIFIED names must name the same cycle: a historical sibling in the same month is NOT live.
+    return kc == lc
+
+
+def _cycle_key_parts(key: Any) -> "tuple[str, str | None]":
+    """Split a bucket key into `(month_key, cycle_day)`. An old-style key has no cycle."""
+    text = str(key)
+    if _CYCLE_SEP in text:
+        month, _, day = text.partition(_CYCLE_SEP)
+        return month, day or None
+    return text, None
+
+
+def _cycle_start_ts(ts: float, reset_day: int | None = None) -> float:
+    """Epoch at which the billing cycle CONTAINING *ts* opened.
+
+    Two uses, both about not letting a finished cycle govern the live one:
+      1. it lets a reader ask "was this recorded marker made in the CURRENT cycle", which is the only
+         honest bound on migration carryover;
+      2. it compares two instants' cycles directly, instead of comparing month keys derived from two
+         different policies (which is what made a day-11 history shadow a day-4 cycle forever).
+    """
+    _day = int(reset_day) if reset_day is not None else BILLING_RESET_DAY
+    when = dt.datetime.fromtimestamp(float(ts), tz=dt.timezone.utc).astimezone(_local_tz())
+    if when.day >= _day:
+        start = when.replace(day=_day, hour=0, minute=0, second=0, microsecond=0)
+    else:
+        _prev = when.replace(day=1, hour=0, minute=0, second=0, microsecond=0) - dt.timedelta(days=1)
+        start = _prev.replace(day=min(_day, 28), hour=0, minute=0, second=0, microsecond=0)
+    return start.timestamp()
+
+
+def _month_key_candidates(now: dt.datetime | None = None,
+                         reset_day: int | None = None,
+                         legacy_cutover: float | None = None,
+                         recorded_reset_days: "list[int] | None" = None,
+                         recorded_ts: float | None = None,
+                         recorded_keys: "Mapping[str, float] | None" = None,
+                         known_buckets: "Iterable[str] | None" = None) -> list[str]:
+    """Every monthly bucket key that can legitimately hold the CURRENT cycle's usage.
+
+    The monthly bucket key now depends on the CONFIGURED `billing_reset_day` rather than the compiled-in
+    default. That is the correct fix (admission and Status must name one bucket), but it RE-KEYS the
+    buckets: with reset day 11, usage the old writer booked under `2026-12` is invisible to a reader that
+    consults `2026-11`. On upgrade that silently REOPENS a spent allowance — the most expensive direction
+    to be wrong in.
+
+    So during the transition readers consult BOTH the configured key and the default-day key and take the
+    LARGER count. Bounded by `legacy_cutover` exactly like the day migration: once this build has written
+    a bucket under the configured key there is nothing left to migrate, and consulting the legacy key
+    forever would make the effective boundary depend on which buckets happen to exist.
+    """
+    if now is None:
+        now = _utc_now()
+    configured = _month_key(now, reset_day=reset_day)
+    # The PREVIOUS build's key, reproduced EXACTLY — that function rolled back to the previous month
+    # when the UTC day was before the reset day, so a bare calendar month is NOT it:
+    #     if now.day < BILLING_RESET_DAY: return (now.replace(day=1) - 1 day).strftime("%Y-%m")
+    # On Dec 2 with reset day 4 HEAD booked `2026-11` while a calendar-month fallback says `2026-12`,
+    # so an exhausted cap could sit in a bucket this reader never consulted.
+    _u = now.astimezone(dt.timezone.utc)
+    default = ((_u.replace(day=1) - dt.timedelta(days=1)).strftime("%Y-%m")
+               if _u.day < BILLING_RESET_DAY else _u.strftime("%Y-%m"))
+    out = [configured]
+    # The bucket named by the reset day that ACTUALLY booked this alias's usage. On a reset-day change
+    # the configured key and the legacy key can both be empty while the spent cap sits in a third
+    # bucket entirely: cap exhausted under day 11 (booked `2026-11`), operator switches to day 4 on
+    # Dec 8, and both candidates resolve `2026-12`. Adding the recorded policy's key is the only way
+    # that charge stays countable.
+    # PERSISTED, not recomputed. Asking `_month_key(now, reset_day=<recorded day>)` which bucket a
+    # charge is in re-derives the key from the READ time, so the answer changes as time passes without
+    # anything being written: exhausted Jan 5 under reset day 11 sits in `2026-12`; on Jan 11 that same
+    # policy starts naming `2027-01`, so the charge silently disappears while the configured Jan 4 -
+    # Feb 4 window has not reset. Recording the KEY THAT ACTUALLY TOOK THE CHARGE is immune to that,
+    # because it cannot be re-derived into a different answer later.
+    #
+    # Bounded by when the charge was booked: a recorded key governs reads only while its booking falls
+    # inside the CURRENT configured cycle. After one rollover it describes a cycle that has ended.
+    # SIBLING CYCLE KEYS. A charge booked under a policy that has since changed lives in a key naming a
+    # DIFFERENT cycle (`2026-12@2026-12-11` while day 4 now runs `2026-12@2026-12-04`). Reading only the
+    # exact key loses that spend on a reset-day round trip, so every key holding a count for this alias
+    # is a candidate — the staleness rule below decides which of them still count.
+    for _k in (known_buckets or []):
+        if isinstance(_k, str) and _k not in out:
+            out.append(_k)
+    _seen = set(out)
+    try:
+        _live_cycle = _cycle_start_ts(now.timestamp(), reset_day=reset_day)
+    except (TypeError, ValueError, OverflowError):
+        _live_cycle = None
+    for _key, _info in (recorded_keys or {}).items():
+        if not isinstance(_key, str):
+            continue
+        if isinstance(_info, Mapping):
+            _cycle = _as_float(_info.get("cycle_start"))
+            _booked = _as_float(_info.get("booked_at"))
+        else:                                 # older bare-float records
+            _cycle, _booked = None, _as_float(_info)
+        # THE BOOKING TIME decides, against the LIVE window. Comparing recorded CYCLE STARTS is wrong:
+        # the recorded cycle was computed under the OLD policy, so a Jan 5 charge made under day 11 is
+        # stamped into the Dec 11 - Jan 11 cycle, yet on Jan 6 under day 4 that same instant lies inside
+        # Jan 4 - Feb 4 and the charge must still hold. What matters is only "did this booking happen
+        # inside the cycle that is live now", which no future reader can re-derive into a different
+        # answer, and which releases the charge exactly at the intended rollover.
+        if _booked is not None and _live_cycle is not None:
+            if _booked < _live_cycle:
+                continue
+        elif _cycle is not None and _live_cycle is not None:
+            if _cycle < _live_cycle:
+                continue
+        if _key in _seen:
+            continue
+        _seen.add(_key)
+        out.append(_key)
+    _legacy_ts = _as_float(recorded_ts)
+    # A marker that EXISTS but is UNREADABLE must still carry. Two gates were wrong here in turn: first
+    # `_as_float(...) is not None`, which skipped exactly the records whose timing we could not verify;
+    # then `recorded_ts is not None`, which never fires because `_month_key_booked_ts` already collapsed
+    # an unparseable marker to None. The rule is now: carry when we CANNOT prove the booking is stale.
+    # Guessing the bucket from the read clock would be the original defect again (Jan 11 -> `2027-01`
+    # and December's charge vanishes), so an unreadable marker consults EVERY recorded policy from `now`,
+    # which can only over-count — a premature refusal — never under-count a spent allowance.
+    # BOTH shapes count as unreadable: absent (None) and present-but-unparseable ("nope"). Gating on
+    # `recorded_ts is None` alone missed the second, which is the one a corrupt file actually produces.
+    _legacy_unreadable = (recorded_keys is None and _legacy_ts is None
+                         and bool(recorded_reset_days))
+    if _legacy_unreadable and recorded_keys is None:
+        # DO NOT DERIVE FROM `now`. That is the defect this whole section exists to remove, and it fails
+        # in exactly the case that matters: on Jan 11 the day-11 policy resolves to `2027-01` while the
+        # charge sits in `2026-12`, so a derived key finds nothing. When the booking instant is unknown
+        # we cannot PROVE any bucket is stale, so preserve EVERY bucket that actually holds a count for
+        # this alias. Over-counting costs a premature refusal; under-counting spends a spent allowance.
+        for _k in (known_buckets or []):
+            if isinstance(_k, str) and _k not in out:
+                out.append(_k)
+    if recorded_keys is None and _legacy_ts is not None and recorded_reset_days:
+        # LEGACY RECORD: written before `booked_keys` existed, so it carries a reset DAY and a timestamp
+        # but no key. DERIVE THE KEY FROM THE BOOKING INSTANT, NOT FROM `now` — deriving it from the read
+        # clock reproduces the exact defect `booked_keys` was introduced to remove, one path over: a Jan 5
+        # day-11 booking was in `2026-12`, but from Jan 11 the read clock resolves that policy to
+        # `2027-01`, so the charge disappears while the live window does not end until Feb 4.
+        try:
+            _when = dt.datetime.fromtimestamp(_legacy_ts, tz=dt.timezone.utc)
+        except (TypeError, ValueError, OverflowError):
+            # An UNREADABLE timestamp must still fail OPEN. Dropping the migration because a marker is
+            # malformed reopens a spent allowance, which is the expensive direction to be wrong in.
+            _when = now
+        if _when is not None:
+            for _rd in recorded_reset_days:
+                try:
+                    _rec = _month_key(_when, reset_day=int(_rd))
+                except (TypeError, ValueError):
+                    continue
+                if _rec in out:
+                    continue
+                # The SAME staleness rule as everything else: does that booking still fall inside the
+                # window that is live now? Computing the bucket from the booking instant is what lets
+                # this answer stay stable while the read clock moves.
+                if _live_cycle is not None:
+                    try:
+                        if _cycle_start_ts(_legacy_ts, reset_day=reset_day) + 1.0 <= _live_cycle:
+                            continue
+                    except (TypeError, ValueError, OverflowError):
+                        pass                  # unreadable: keep the charge (fail closed)
+                out.append(_rec)
+    # The PREVIOUS build's default-day key: an upgrade may have booked spend there that the configured
+    # key never names. Bounded the same way as every other migration input — and, crucially, NOT
+    # appended once this alias has already been migrated. `legacy_cutover` only retires it when there
+    # is no recorded history, so a migrated alias with history kept this lookup alive forever: with
+    # reset day 2 the January 2 cycle opens and the default day-4 calculation still names December, so
+    # December's spent count refused January admissions until the 4th while Status showed a fresh cycle.
+    if default != configured and default not in out:
+        if not (legacy_cutover and recorded_ts is not None):
+            out.append(default)
+    if legacy_cutover and not recorded_reset_days:
+        # The migration is complete AND the policy is unchanged: only the configured bucket matters.
+        return [configured]
+    return out
 
 
 def _day_key_candidates(now: dt.datetime | None = None,
@@ -236,6 +482,51 @@ def _day_key_candidates(now: dt.datetime | None = None,
     return [local, utc]
 
 
+def _local_midnight_ts(day_key: str) -> float | None:
+    """Epoch seconds of LOCAL midnight for a `YYYY-MM-DD` key, or None if unparseable.
+
+    `_day_key()` is a LOCAL calendar date. Re-tagging it as UTC (`replace(tzinfo=timezone.utc)`) sets
+    the cutoff 7-8h off in PST: the window then counts yesterday evening's requests and misses this
+    morning's. The Budget view already cuts at local midnight, so a shared reader that parsed the key
+    as UTC disagreed with the view it feeds — which is exactly the split this module exists to end.
+
+    Attaching the zone to a NAIVE datetime is what makes this midnight in the operator's zone, rather
+    than midnight UTC relabelled.
+    """
+    try:
+        naive = dt.datetime.strptime(str(day_key), "%Y-%m-%d")
+    except (TypeError, ValueError):
+        return None
+    return naive.replace(tzinfo=_local_tz()).timestamp()
+
+
+def _local_month_start_ts(month_key: str, reset_day: int | None = None) -> float | None:
+    """Epoch seconds of LOCAL midnight on the FIRST DAY OF THE BILLING CYCLE a `YYYY-MM` key names.
+
+    Sol's finding: this cut at the 1st while `_month_key` and the Budget view cut at
+    ``BILLING_RESET_DAY`` (the 4th). Sharing a function does not make two surfaces agree if they use
+    different cycle boundaries — requests from 1-3 December would land in December's key but fall
+    outside its window, so they are counted by the counter and invisible to the reader.
+
+    `reset_day` carries the CONFIGURED value. Hard-coding the module constant here meant a non-default
+    `billing_reset_day` was honoured by the lower bound and ignored by this one, so the window started
+    on the configured date and ended on the default one — a cycle that is neither.
+    """
+    try:
+        # THE BARE PART. A cycle-qualified key (`2026-12@2026-12-04`) has no `%Y-%m` parse, so the
+        # bound silently fell back to epoch zero / infinity and telemetry from every window counted.
+        naive = dt.datetime.strptime(str(_cycle_key_parts(month_key)[0]), "%Y-%m")
+    except (TypeError, ValueError):
+        return None
+    try:
+        day = min(int(reset_day if reset_day is not None else BILLING_RESET_DAY), 28)
+    except (TypeError, ValueError):
+        day = min(BILLING_RESET_DAY, 28)
+    if day < 1:
+        day = min(BILLING_RESET_DAY, 28)
+    return naive.replace(day=day, tzinfo=_local_tz()).timestamp()
+
+
 def _day_key(now: dt.datetime | None = None) -> str:
     """The LOCAL calendar day a request counts against.
 
@@ -256,7 +547,53 @@ def _week_key(now: dt.datetime | None = None) -> str:
     return f"{iso_year}-W{iso_week:02d}"
 
 
-def _month_key(now: dt.datetime | None = None) -> str:
+def _day_key_for_month(month_key: str) -> str:
+    """The representative DAY for a monthly bucket, derived WITHOUT reading the clock.
+
+    A caller that already resolved a month bucket must be able to ask for that bucket's daily
+    companion, or it has to read the clock a second time and can straddle a rollover.
+    """
+    try:
+        y, m = (int(x) for x in str(month_key).strip().split("-")[:2])
+        return f"{y:04d}-{m:02d}-{min(BILLING_RESET_DAY, 28):02d}"
+    except Exception:
+        return _day_key()
+
+
+def _month_key_for_day(day_key: str, reset_day: int | None = None) -> str:
+    """The billing cycle containing a day key, derived WITHOUT reading the clock.
+
+    `reset_day` threads the configured day through, so a daily alias's monthly companion bucket is the
+    same cycle the rest of the reader uses.
+    """
+    try:
+        return _month_key(dt.datetime.strptime(str(day_key).strip(), "%Y-%m-%d"),
+                          reset_day=reset_day)
+    except Exception:
+        return _month_key(reset_day=reset_day)
+
+
+def _configured_reset_day_default() -> int:
+    """The configured `billing_reset_day`, for MODULE-level reservation helpers that have no store.
+
+    Admission, release and Status must name the same monthly bucket. Without this, `_month_key()` fell
+    back to the module constant while `quota_status` used the configured day, so with reset day 11 a
+    reservation was WRITTEN into `2026-12` and READ from `2026-11` — the allowance the operator was
+    shown and the one admission enforced were different buckets.
+    """
+    try:
+        from .settings import load_settings
+
+        raw = getattr(load_settings(None), "billing_reset_day", None)
+        day = int(raw) if raw not in (None, "") else BILLING_RESET_DAY
+    except Exception:                 # noqa: BLE001 - never break a reservation on a bad setting
+        return BILLING_RESET_DAY
+    if day < 1:
+        return BILLING_RESET_DAY
+    return min(day, 28)
+
+
+def _month_key(now: dt.datetime | None = None, reset_day: int | None = None) -> str:
     """Key for the billing cycle containing *now*, e.g. ``2026-12``.
 
     The key is still a month (the per-month counters are keyed that way), but the cycle it names runs
@@ -266,7 +603,26 @@ def _month_key(now: dt.datetime | None = None) -> str:
     and the ledger disagreed about which cycle a request belonged to, and `max()` mixed the two.
     """
     now = now or _utc_now()
-    if now.day < BILLING_RESET_DAY:
+    # COMPARE IN THE LOCAL ZONE. `now` is UTC and `now.day` is its UTC day, while the window this key
+    # must agree with opens at LOCAL midnight. In UTC-8 the two disagree for eight hours a day, so the
+    # key could roll before or after the window actually opened — the mixed-time-base defect one level
+    # down from the bounds.
+    try:
+        now = now.astimezone(_local_tz())
+    except Exception:                 # noqa: BLE001 - a naive datetime stays as given
+        pass
+    # The CONFIGURED reset day. `_month_key` decided this from the module constant while the reader's
+    # bounds honoured the configured day, so with reset day 11 on December 8 the RESERVATION bucket was
+    # read as `2026-12` while the usage window belonged to the cycle that began November 11 — half the
+    # figure correct and half describing a different month.
+    try:
+        day = int(reset_day if reset_day is not None else BILLING_RESET_DAY)
+    except (TypeError, ValueError):
+        day = BILLING_RESET_DAY
+    if day < 1:
+        day = BILLING_RESET_DAY
+    day = min(day, 28)
+    if now.day < day:
         # Roll back into the cycle that began last month.
         prev = now.replace(day=1) - dt.timedelta(days=1)
         return prev.strftime("%Y-%m")
@@ -309,7 +665,7 @@ def _day_start_after(day_key: str) -> str:
         return ""
 
 
-def _month_start_after(month_key: str) -> str:
+def _month_start_after(month_key: str, reset_day: int | None = None) -> str:
     """The RESET DAY of the month AFTER ``month_key`` (``YYYY-MM``).
 
     ``resets`` used to be computed from *now* even when an explicit ``month`` was supplied, so a
@@ -317,14 +673,26 @@ def _month_start_after(month_key: str) -> str:
 
     It also returned the 1st. Every provider here resets on the 4th, so the label was three days
     early and would have told an operator they had headroom they did not have.
+
+    `reset_day` carries the CONFIGURED day. Hard-coding the constant here meant the upper bound of a
+    window could never follow a non-default `billing_reset_day`, so the caller's correct bound was
+    silently discarded and every window ended on the default date.
     """
+    try:
+        day = min(int(reset_day if reset_day is not None else BILLING_RESET_DAY), 28)
+    except (TypeError, ValueError):
+        day = min(BILLING_RESET_DAY, 28)
+    if day < 1:
+        day = min(BILLING_RESET_DAY, 28)
     try:
         year, month = (int(p) for p in str(month_key).split("-")[:2])
     except (TypeError, ValueError):
         return _next_month_start()
     if month == 12:
-        return f"{year + 1:04d}-01-{BILLING_RESET_DAY:02d}"
-    return f"{year:04d}-{month + 1:02d}-{BILLING_RESET_DAY:02d}"
+        return f"{year + 1:04d}-01-{day:02d}"
+    # `day`, not the module constant: the DECEMBER branch was fixed and this one was missed, so a
+    # non-default reset day still produced a default-day successor for every month but January.
+    return f"{year:04d}-{month + 1:02d}-{day:02d}"
 
 
 #: Public alias: the reset date is useful to commands and to status output.
@@ -639,12 +1007,26 @@ class OrchestrateStore:
         return data
 
     def is_enabled(self) -> bool:
+        """Whether orchestrate mode is on.
+
+        The DURABLE file is authoritative and the host's ``ctx.state`` is only a cache. Reading
+        ctx.state first made the switch depend on which process asked: `set_enabled` writes
+        ``state.json`` AND the caller's ctx.state, so writing the file from a CLI (or a repair)
+        left the gateway serving its own stale in-memory ``False`` forever, while every other reader
+        saw ``True``. An operator turning the plugin on would watch it stay off in the UI.
+
+        ``None`` (unset) in ctx.state still defers to the file, so a context that never touches the
+        key behaves as before.
+        """
         with self._lock:
+            root = self._load_root()
+            if "enabled" in root:
+                return bool(root.get("enabled"))
             if self.ctx_state is not None:
                 val = self.ctx_state.get("enabled", default=None)
                 if val is not None:
                     return bool(val)
-            return bool(self._load_root().get("enabled", self.enabled_by_default))
+            return bool(self.enabled_by_default)
 
     def set_enabled(self, enabled: bool) -> None:
         # Cross-process: `on|off` from the CLI while the gateway writes state.json is a lost update
@@ -829,12 +1211,48 @@ class OrchestrateStore:
             self._write_json_atomic(self._state_path, root)
             return dict(fresh)
 
+    def _refuse_foreign_rollback(self, data: Any) -> None:
+        """Raise when the balance was written by a build we cannot reconcile with (policy: fail closed).
+
+        A rollback writes `tier_requests_*` through code that knows nothing about `writer_build`, and
+        the counter it wrote may be the operator's real spend. There is no rule that makes an
+        unknown-writer balance and our per-booking ledger agree, and a wrong guess reopens a cap, so
+        this refuses rather than guesses.
+        """
+        if not isinstance(data, Mapping):
+            return
+        marked = False
+        for legacy in ("tier_requests", "tier_requests_day", "tier_requests_month"):
+            bucket_map = data.get(legacy)
+            if not isinstance(bucket_map, Mapping):
+                continue
+            if any(isinstance(v, Mapping) and v.get(_MIRROR_SENTINEL)
+                   for v in bucket_map.values()):
+                marked = True
+                break
+        if not marked:
+            return                       # nothing of ours on disk, or a plain old-build file
+        if data.get(_WRITER_KEY) == WRITER_BUILD:
+            return                       # our own mirror, our own file
+        raise BudgetRollbackConflict(
+            "budget.json carries this build's rollback mirror but was written by a different build, "
+            "so its balances cannot be reconciled with the per-booking ledger. Refusing to start "
+            "rather than risk reopening a spent allowance. To recover: stop every process using this "
+            "file, move budget.json aside (the harness recreates it), then re-apply the caps for the "
+            "aliases that matter. Counters restart at zero, so treat the current cycle as spent."
+        )
+
     def _load_budget(self) -> dict[str, Any]:
         data = self._read_json(
             self._budget_path,
             {"daily": {}, "weekly": {}, "total": 0, "alias_requests": {},
              "alias_requests_day": {}, "alias_requests_month": {}},
         )
+        # FAIL CLOSED ON A FOREIGN ROLLBACK WRITE. Our mirror is marked; if a marked mirror is present
+        # but this file does not carry OUR writer identity, then a build whose merge rule we do not
+        # implement has written the balance. Guessing at that on-disk state is how a spent allowance
+        # reopens, so refuse instead and say what to do about it.
+        self._refuse_foreign_rollback(data)
         # FIELD MIGRATION: these counters were called `tier_*` before the tier->alias rename. Without
         # this, every existing budget.json would read as ZERO usage — a spent free-alias allowance
         # would silently look untouched and the cap would stop holding on upgrade. Old keys are read,
@@ -922,10 +1340,34 @@ class OrchestrateStore:
         for old_key, new_key in (("tier_requests", "alias_requests"),
                                  ("tier_requests_day", "alias_requests_day"),
                                  ("tier_requests_month", "alias_requests_month")):
-            if old_key in data:
-                old_value = data.pop(old_key)
-                nested = old_key != "tier_requests"
-                data[new_key] = _merge_counters(old_value, data.get(new_key), nested=nested)
+            if old_key not in data:
+                continue
+            old_value = data.pop(old_key)
+            nested = old_key != "tier_requests"
+            existing = data.get(new_key)
+            # THE MIRROR IS AN OUTPUT, NOT AN INPUT.
+            #
+            # `tier_requests_*` exists so an OLD build can read this file. But merging it back into the
+            # modern map on every load made a PROJECTION indistinguishable from a BOOKING: the mirror
+            # is written under a bare key, then re-imported with MAX, so a copy of one cycle's total
+            # behaved like independent usage. That single merge is the root of every "projection counted
+            # as usage" defect in this subsystem.
+            #
+            # It is only authoritative when there is nothing modern to prefer — i.e. a genuine upgrade
+            # from a file an old build wrote. Once the modern map has content, the mirror is redundant
+            # and is DISCARDED (it stays on disk for the old build; it just is not read).
+            # OUR OWN MIRROR IS MARKED, so it can be told apart from a file an OLD BUILD wrote.
+            #
+            # Both land in `tier_requests_*`, and merging ours back made a PROJECTION behave like an
+            # independent booking — the root of every "projection counted as usage" defect here. The
+            # sentinel is a key an old build never looks up (it reads `bucket.get(alias)`), so old
+            # builds are unaffected, while this build discards its own projection instead of re-reading
+            # it. A genuine old-build file has no sentinel and still migrates with MAX.
+            if nested and isinstance(old_value, Mapping) and any(
+                    isinstance(v, Mapping) and v.get(_MIRROR_SENTINEL)
+                    for v in old_value.values()):
+                continue
+            data[new_key] = _merge_counters(old_value, existing, nested=nested)
         data.setdefault("daily", {})
         data.setdefault("weekly", {})
         data.setdefault("total", 0)
@@ -942,6 +1384,8 @@ class OrchestrateStore:
         return data
 
     def _write_budget(self, data: dict[str, Any]) -> None:
+        if isinstance(data, dict):
+            data[_WRITER_KEY] = WRITER_BUILD
         """Persist budget counters, refreshing the legacy `tier_requests*` rollback mirror first.
 
         The mirror exists because the loader folds legacy counts into the modern keys and discards the
@@ -1023,12 +1467,21 @@ class OrchestrateStore:
                     data.pop(old_key, None)
                     continue
                 windowed = {target: per_alias_total}
+                # ONE KEY, NOT A TWIN. Also publishing every CANDIDATE bucket made the mirror hold both
+                # the local and the UTC day with the same count, while the readers take a MAX over the
+                # candidate keys — so releasing the local bucket could never lower the reported total
+                # (measured: release True, used stayed at 3, second release could not reach 0). The
+                # legacy build looks up ONE key from its own clock; publishing `target` covers it.
                 # ALSO keep the bucket the new counters actually used, so both builds find their own
                 # key. HEAD stops at ITS bucket, so this cannot double-read across builds.
                 for bucket, inner in counts.items():
                     if not isinstance(inner, Mapping) or str(bucket) == target:
                         continue
                     if str(bucket) not in candidates:
+                        continue
+                    # Only the LIVE bucket is worth republishing beside `target`; any other candidate is a
+                    # twin of the same allowance and would resurrect a released count.
+                    if str(bucket) != _day_key():
                         continue
                     kept = {}
                     for alias_name, value in inner.items():
@@ -1037,6 +1490,11 @@ class OrchestrateStore:
                             kept[str(alias_name)] = n
                     if kept:
                         windowed.setdefault(str(bucket), kept)
+                # MARK OUR OWN PROJECTION. Without this the mirror is indistinguishable from an old
+                # build's record and gets merged back in as usage.
+                for _bk in windowed.values():
+                    if isinstance(_bk, dict):
+                        _bk[_MIRROR_SENTINEL] = 1
                 data[old_key] = windowed
         except Exception:
             # A mirror failure must never block the real write.
@@ -1047,7 +1505,10 @@ class OrchestrateStore:
     def alias_window_totals(self, aliases: "Mapping[str, int]",
                            alias_period: "Mapping[str, str] | None" = None,
                            telemetry_limit: int = 200000,
-                           cycle_start_epoch: float | None = None) -> dict[str, dict[str, Any]]:
+                           cycle_start_epoch: float | None = None,
+                           bucket: str | None = None,
+                           alias_models: "Mapping[str, set[str]] | None" = None,
+                           reset_day: int | None = None) -> dict[str, dict[str, Any]]:
         """One authoritative usage figure per capped alias, for BOTH the CLI and the dashboard.
 
         The two disagreed in the same session (CLI 253 vs dashboard 251 for flint, 4 vs 0 for beam)
@@ -1061,27 +1522,113 @@ class OrchestrateStore:
         not landed yet must still count, so neither alone is the answer.
         """
         periods = dict(alias_period or DEFAULT_ALIAS_CAP_PERIOD)
-        dk = _day_key()
-        mk = _month_key()
+        # ONE effective reset day for the whole read. Using the caller's `reset_day` for the bounds but
+        # the CONFIGURED day for the key (or vice versa) produced a read that selected one cycle's
+        # bucket and applied another cycle's edges — the window then has the wrong length in exactly the
+        # non-default case this exists to fix. An omitted argument adopts the configured day so both
+        # halves always describe the same cycle.
+        if reset_day is None:
+            reset_day = self._configured_reset_day()
+        # `bucket` lets a caller that has ALREADY resolved its window hand those exact bounds in, so
+        # the check and the read cannot straddle a rollover. Without it this re-reads the clock, and a
+        # midnight or month-end landing in between labels the new bucket's telemetry as the old
+        # bucket's usage.
+        _b = str(bucket).strip() if bucket else ""
+        if _b:
+            # Every key needed for this read is derived from the bucket the caller resolved, never
+            # from a fresh clock read. Sol's finding: a supplied bucket still let the OTHER period's
+            # key come from the live clock, so a read for an old bucket silently mixed in the current
+            # period — the very disagreement this reader exists to remove.
+            _is_daily_bucket = _is_daily_key(_b)
+            dk = _b if _is_daily_bucket else _day_key_for_month(_b)
+            mk = _b if not _is_daily_bucket else _month_key_for_day(_b, reset_day=reset_day)
+        else:
+            dk = _day_key()
+            # The CONFIGURED day, not the module constant: the implicit path and the explicit-bucket
+            # path must name the same cycle or the reader disagrees with itself.
+            mk = _month_key(reset_day=reset_day)
         reserved = self.alias_usage(periods, day=dk, month=mk)
 
         rows = self.read_telemetry(limit=telemetry_limit)
-        try:
-            day_start = dt.datetime.strptime(dk, "%Y-%m-%d").replace(
-                tzinfo=dt.timezone.utc).timestamp()
-        except (TypeError, ValueError):
-            day_start = 0.0
-        cycle_start = float(cycle_start_epoch) if cycle_start_epoch is not None else day_start
+        # LOCAL midnight, not UTC. `_day_key()` is a LOCAL calendar date; re-tagging that string as
+        # UTC puts the cutoff 7-8h off in PST, so the window counts yesterday's evening requests and
+        # misses this morning's. The Budget view already uses local midnight (`_budget_day_start_ts`),
+        # and a shared reader that disagrees with the view it feeds is the bug this function exists
+        # to remove. Falls back to UTC-midnight parsing only if the local tz cannot be resolved.
+        day_start = _local_midnight_ts(dk)
+        if day_start is None:
+            try:
+                day_start = dt.datetime.strptime(dk, "%Y-%m-%d").replace(
+                    tzinfo=dt.timezone.utc).timestamp()
+            except (TypeError, ValueError):
+                day_start = 0.0
+        # A MONTHLY alias must be measured from the start of its month. Defaulting to `day_start`
+        # here made a month-period alias count only today's requests, so `solar` — 305 provider
+        # requests this month — reported used=0/api_requests=0 while the Budget view (which starts
+        # from the cycle) reported 305 for the same alias at the same moment. A cap that reads
+        # "0 used" is the direction that lets an allowance be overrun.
+        # THE CONFIGURED reset day governs the LOWER bound, the UPPER bound and the reservation key
+        # together. Honouring it only for the lower bound produced a window that started on the
+        # configured date and ended on the default one — a cycle that is neither, so a request between
+        # them counted on one surface and not the other.
+        month_start = _local_month_start_ts(mk, reset_day=reset_day)
+        if month_start is None:
+            try:
+                month_start = dt.datetime.strptime(_cycle_key_parts(mk)[0], "%Y-%m").replace(
+                    tzinfo=dt.timezone.utc).timestamp()
+            except (TypeError, ValueError):
+                month_start = 0.0
+        cycle_start = float(cycle_start_epoch) if cycle_start_epoch is not None else month_start
+
+        # THE WINDOW MUST BE BOUNDED ON BOTH SIDES. A start alone makes the read "everything since
+        # the window opened", which includes requests appended AFTER it closed. Sol's finding: a call
+        # that captures yesterday's key just before midnight can read a row written just after
+        # midnight and label today's request as yesterday's usage. There is no way to make the read
+        # atomic with the clock, so the bounds have to be explicit: a row belonging to the next
+        # bucket is excluded here and counted when that bucket is read.
+        def _next_bucket_start(key: str, is_day: bool) -> float | None:
+            """Start of the bucket after `key`, derived FROM `key` — never from a clock read."""
+            try:
+                if is_day:
+                    nxt = _day_start_after(key)
+                    return _local_midnight_ts(nxt) if nxt else None
+                nxt = _month_start_after(key, reset_day=reset_day)
+                return _local_month_start_ts(nxt, reset_day=reset_day) if nxt else None
+            except Exception:
+                return None
+
+        day_end = _next_bucket_start(dk, True)
+        month_end = _next_bucket_start(mk, False)
+        # A missing bound must not silently reopen the race, so fall back to arithmetic on the start.
+        # Daily is exact (86400s); monthly uses the calendar successor of the month key.
+        if day_end is None:
+            day_end = day_start + 86400.0
+        if month_end is None:
+            try:
+                _mk_dt = dt.datetime.strptime(_cycle_key_parts(mk)[0], "%Y-%m")
+                _nxt = (_mk_dt.replace(year=_mk_dt.year + (_mk_dt.month // 12),
+                                       month=(_mk_dt.month % 12) + 1, day=1))
+                month_end = _local_month_start_ts(_nxt.strftime("%Y-%m"), reset_day=reset_day) or (
+                    _nxt.replace(tzinfo=dt.timezone.utc).timestamp())
+            except (TypeError, ValueError):
+                month_end = float("inf")
 
         out: dict[str, dict[str, Any]] = {}
         for alias, cap in aliases.items():
             period = str(periods.get(alias, "month")).lower()
-            start = day_start if period == "day" else cycle_start
-            models = self._alias_model_ids(str(alias))
+            _is_day = period == "day"
+            start = day_start if _is_day else cycle_start
+            end = day_end if _is_day else month_end
+            models = (set(alias_models.get(str(alias)) or set()) if alias_models is not None
+                      else self._alias_model_ids(str(alias)))
             n = 0
             for row in rows:
                 ts = row.get("ts")
                 if not isinstance(ts, (int, float)) or ts < start:
+                    continue
+                if end is not None and ts >= end:
+                    # Appended after this bucket closed. Counting it here is the labels-it-yesterday
+                    # race; it belongs to the next bucket's read.
                     continue
                 if not models:
                     continue
@@ -1089,12 +1636,19 @@ class OrchestrateStore:
                 if any(m in hay for m in models):
                     n += 1
             res = int(reserved.get(str(alias), 0) or 0)
+            # Which bases the figure was taken over, exposed so the Budget view can reuse THIS
+            # definition instead of restating it. Two readers of "how much have we used" is the bug
+            # this function exists to remove; a third one in the dashboard (which additionally counted
+            # cycle-ledger dispatches) meant a capped alias could read 1 in Budget and 0 here.
             out[str(alias)] = {
                 "cap": int(cap or 0),
                 "period": period,
                 "reserved": res,
                 "api_requests": n,
                 "used": max(res, n),
+                "bases": ("reservations", "telemetry"),
+                "window_start": start,
+                "window_end": end,
             }
         return out
 
@@ -1128,8 +1682,14 @@ class OrchestrateStore:
         understated how close they were to the wall by up to 30x.
         """
         periods = dict(alias_period or DEFAULT_ALIAS_CAP_PERIOD)
-        dk = day or _day_key()
-        mk = month or _month_key()
+        # ONE instant and ONE policy for key selection, liveness AND the staleness check below. Resolving
+        # them separately let this reader classify a bucket as live while its caller (which resolved a
+        # different reset day) had already decided it was not — the same one-window/two-answers defect,
+        # one layer down.
+        _now = _utc_now()
+        _rd = self._configured_reset_day()
+        dk = day or _day_key(_now)
+        mk = month or _month_key(_now, reset_day=_rd)
         with self._lock:
             data = self._load_budget()
             daily = data.get("alias_requests_day")
@@ -1137,13 +1697,88 @@ class OrchestrateStore:
             monthly = data.get("alias_requests_month")
             monthly = dict(monthly) if isinstance(monthly, Mapping) else {}
             out: dict[str, int] = {}
+            # Consult the LEGACY bucket while this alias's re-keying migration is outstanding, exactly as
+            # `quota_status` and `reserve_alias_slot` do. Without it this reader — which the BUDGET panel
+            # uses — reports 0 for usage booked under the old default-day key while Status reports the
+            # real figure: the two surfaces disagreeing is the original defect, reintroduced one path over.
             for alias, period in periods.items():
+                _src_key = dk if str(period).lower() == "day" else mk
+                # LIVE WINDOWS ONLY, the same rule `quota_status` and the write path use. Applying
+                # staleness to an explicitly named historical month made a preserved count read as 0
+                # through this reader while `quota_status` returned it: two readers of one file, one
+                # answer apart. A named window is LITERAL.
+                _live_m = (_day_key(_now) if str(period).lower() == "day"
+                           else _cycle_key(_month_key(_now, reset_day=_rd),
+                                           _cycle_start_ts(_now.timestamp(), reset_day=_rd)))
+                _is_live_window = _is_live_bucket(
+                    dk if str(period).lower() == "day" else mk, _live_m,
+                    str(period).lower() == "day")
                 if str(period).lower() == "day":
                     bucket = daily.get(dk)
+                    # THE SAME DAILY MIGRATION AS STATUS AND ADMISSION. This branch read the local key
+                    # only, so a live UTC-only legacy balance was visible to `quota_status` and refused
+                    # admission while the Budget view showed headroom — the two surfaces disagreeing,
+                    # one path over from where it was fixed. Bounded by the shared cutover marker.
+                    _cands = _day_key_candidates(legacy_cutover=self._day_key_cutover(data))
+                    # A NAMED day is read literally, exactly like a named month: candidates describe
+                    # TODAY, so folding them into an explicitly requested other day misreports it.
+                    if dk != _day_key():
+                        _cands = [dk]
                 else:
                     bucket = monthly.get(mk)
+                    _cands = _month_key_candidates(
+                        reset_day=_configured_reset_day_default(),
+                        legacy_cutover=self._month_key_cutover(data, str(alias)),
+                        recorded_reset_days=self._month_key_recorded_days(data, str(alias)),
+                        # SAME BOUND AS ADMISSION. Omitting this made the history permanent on THIS
+                        # path while the helper bounded it on the others, so an expired June count was
+                        # still reported as July usage — the fix applied to one reader and not the
+                        # shared one the Budget view actually uses.
+                        recorded_ts=self._month_key_booked_ts(data, str(alias)),
+                        recorded_keys=self._month_key_booked_keys(data, str(alias)),
+                        known_buckets=self._buckets_with_usage(data, str(alias), daily=False),
+                    )
+                    # NAMED NON-LIVE BUCKETS ARE READ LITERALLY. Migration candidates describe the
+                    # CURRENT cycle, so folding them into an explicitly requested historical or future
+                    # month reported today's reservations as that month's usage. Only resolve
+                    # candidates when the caller asked about the live cycle (or asked for none).
+                    _live_mk = _month_key(_now, reset_day=_rd)
+                    if mk != _live_mk:
+                        _cands = [mk]
                 bucket = bucket if isinstance(bucket, Mapping) else {}
-                out[str(alias)] = _as_int(bucket.get(alias, 0))
+                # THE REQUESTED BUCKET ITSELF IS A CANDIDATE. Reading it before the loop left it
+                # unguarded, so a count a rollover had left behind was still reported even though the
+                # loop below correctly skipped the very same key — the guard applied to every bucket
+                # except the one actually being asked about.
+                _best = 0 if (_is_live_window and self._bucket_is_stale(
+                    data, str(alias), str(_src_key), now=_now, reset_day=_rd))                     else _as_int(bucket.get(alias, 0))
+                _src = monthly if str(period).lower() != "day" else daily
+                for _cand in _cands:
+                    _b2 = _src.get(_cand)
+                    # A STALE bucket must not be re-added by a reader after admission zeroed it — the
+                    # telemetry floor asks this reader, so leaving it in silently undid the guard.
+                    if _is_live_window and self._bucket_is_stale(data, str(alias), str(_cand),
+                                                                 now=_now, reset_day=_rd):
+                        continue
+                    if isinstance(_b2, Mapping) and alias in _b2:
+                        # MAX, never SUM: the same allowance is addressable from two keys only during the
+                        # transition, and adding them would double-count one reservation.
+                        _best = max(_best, _as_int(_b2.get(alias, 0)))
+                if str(period).lower() != "day" and _is_live_window:
+                    # THE BOUNDED COUNTER IS THE ONLY SOURCE for a live monthly window. The MAX scan
+                    # above accepts every bucket that holds a count for this alias, so a write into an
+                    # explicitly named FUTURE or PAST month consumed the live allowance — the operator
+                    # could exhaust this month by writing to next month. `_monthly_used` bounds by
+                    # window, so it is authoritative here rather than one input to a maximum.
+                    _best = 0
+                    # SAME COUNTER AS ADMISSION AND STATUS: sum distinct in-window bookings, exclude
+                    # the rollback projections, and do not let a MAX merge two cycles' grants.
+                    # `cap` is irrelevant to COUNTING here (it only bounds fail-closed parsing of a
+                    # corrupt counter), so pass a large one rather than inventing a fake limit.
+                    _best = max(_best, self._monthly_used(
+                        data, str(alias), 10 ** 9, now=_now, reset_day=_rd,
+                        known_buckets=self._buckets_with_usage(data, str(alias), daily=False)))
+                out[str(alias)] = _best
             return out
 
     def month_alias_usage(self, month: str | None = None, period: str | None = None) -> dict[str, int]:
@@ -1165,7 +1800,8 @@ class OrchestrateStore:
         the monthly window keeps every existing monthly caller unchanged.
         """
         daily = _is_daily(period or "month")
-        bucket_key = month or (_day_key() if daily else _month_key())
+        bucket_key = month or (_day_key() if daily
+                               else _month_key(reset_day=_configured_reset_day_default()))
         field = "alias_requests_day" if daily else "alias_requests_month"
         with self._lock:
             data = self._load_budget()
@@ -1177,8 +1813,51 @@ class OrchestrateStore:
             # gate's hot path, so one corrupt byte here refused every task for the whole alias.
             return {str(k): _as_int(v) for k, v in (raw or {}).items()} if isinstance(raw, Mapping) else {}
 
+    def _configured_reset_day(self) -> int:
+        """The configured `billing_reset_day`, or the module default when it is unusable.
+
+        ONE reader for it, so the window start, the window end and the reservation key cannot each
+        resolve a different day.
+        """
+        try:
+            from .settings import load_settings
+
+            raw = getattr(load_settings(None), "billing_reset_day", None)
+            day = int(raw) if raw not in (None, "") else BILLING_RESET_DAY
+        except Exception:                 # noqa: BLE001 - a bad setting must not break quota reads
+            return BILLING_RESET_DAY
+        if day < 1:
+            return BILLING_RESET_DAY
+        return min(day, 28)
+
+    def _configured_cycle_start_epoch(self, now: dt.datetime | None = None) -> float | None:
+        """Start of the CONFIGURED billing cycle as an epoch, or None when it cannot be resolved.
+
+        The dashboard's Budget view derives its ledger cutoffs from `settings.billing_reset_day`, and this
+        store owns the usage reader those cutoffs must share. Resolving the cycle HERE — from the same
+        setting, through the same `billing_cycle()` function — is what makes the two surfaces measure one
+        window instead of two, and it does so without every call site having to remember a parameter.
+
+        None means "no cycle available": the caller then falls back to the month start, which is the old
+        behaviour for a default reset day.
+        """
+        reset_day = self._configured_reset_day()
+        try:
+            start_iso = billing_cycle(now, reset_day=reset_day)[0]
+            # LOCAL midnight, matching the dashboard and this store's own closing bound. A UTC opening
+            # bound against a local close is a window of the wrong length: in UTC-8 that is an
+            # eight-hour sliver where a request counts in one half of the response and not the other.
+            local = _local_midnight_ts(str(start_iso))
+            if local is not None:
+                return float(local)
+            return dt.datetime.strptime(str(start_iso), "%Y-%m-%d").replace(
+                tzinfo=dt.timezone.utc).timestamp()
+        except (TypeError, ValueError, AttributeError):
+            return None
+
     def quota_status(self, alias: str, cap: int, month: str | None = None,
-                     period: str | None = None) -> dict[str, Any]:
+                     period: str | None = None,
+                     cycle_start_epoch: float | None = None) -> dict[str, Any]:
         """Read-only view of one alias's allowance for its OWN window.
 
         ``period`` defaults to the alias's CONFIGURED window (`settings.free_alias_cap_period`), not
@@ -1201,7 +1880,19 @@ class OrchestrateStore:
             daily = _is_daily(period if period is not None else _default_period_for(alias))
         if period is None:
             period = "day" if daily else "month"
-        key = month or (_day_key() if daily else _month_key())
+        # ONE instant for the whole read.
+        #
+        # Sol's finding: this resolved the key and then called _day_key()/_month_key() AGAIN to decide
+        # whether the bucket was live. Two clock reads is a rollover race — if midnight or a month-end
+        # falls between them, the bucket looks non-live, the shared telemetry reader is SKIPPED, and the
+        # reservation counter is returned as if it were verified usage. The whole point of this fix is
+        # that the two surfaces agree, so deriving them from different instants reintroduces the
+        # disagreement on exactly the night it matters.
+        _now = _utc_now()
+        # ONE configured reset day, used for the reservation KEY and the usage bounds alike.
+        _reset_day = self._configured_reset_day()
+        _live_day, _live_month = _day_key(_now), _month_key(_now, reset_day=_reset_day)
+        key = month or (_live_day if daily else _live_month)
         field = "alias_requests_day" if daily else "alias_requests_month"
         capped = cap > 0
         # Read the RAW bucket here rather than via `month_alias_usage`, which coerces with `_as_int`.
@@ -1215,10 +1906,36 @@ class OrchestrateStore:
         # UTC bucket may still hold usage that the local key does not. Ignoring it would reopen an
         # exhausted allowance immediately after the upgrade.
         keys = [key]
-        if daily and month is None:
+        # EXPLICIT != EXEMPT, for the DAILY window too. Gated on `month is None`, a caller that NAMED
+        # today's local date skipped the UTC-day migration: the shared reader does not restore that
+        # bucket, so an explicitly named local day showed headroom while admission refused it.
+        # THE SHARED RULE. Comparing the whole key treated the qualifed key a monthly reserve RETURNS
+        # as non-live, so passing it back read 0 usage while the implicit call read 1 — and it also
+        # skipped the migration and telemetry lifts for that spelling.
+        _live_ref = (_live_day if daily
+                     else _cycle_key(_live_month, _cycle_start_ts(_now.timestamp(),
+                                                                 reset_day=_reset_day)))
+        _is_live_key = _is_live_bucket(key, _live_ref, daily)
+        if _is_live_key:
             with self._lock:
-                _day_doc = self._load_budget()
-            cands = _day_key_candidates(legacy_cutover=self._day_key_cutover(_day_doc))
+                _window_doc = self._load_budget()
+            if daily:
+                cands = _day_key_candidates(legacy_cutover=self._day_key_cutover(_window_doc))
+            else:
+                # The reset-day change RE-KEYS monthly buckets just like the UTC->local change re-keyed
+                # daily ones. Consult the legacy key as well, bounded by its own cutover, or an upgrade
+                # silently reopens a spent allowance.
+                cands = _month_key_candidates(now=_now, reset_day=_reset_day,
+                                              legacy_cutover=self._month_key_cutover(
+                                                  _window_doc, alias),
+                                              recorded_reset_days=self._month_key_recorded_days(
+                                                  _window_doc, alias),
+                                              recorded_ts=self._month_key_booked_ts(
+                                                  _window_doc, alias),
+                                              recorded_keys=self._month_key_booked_keys(
+                                                  _window_doc, alias),
+                                              known_buckets=self._buckets_with_usage(
+                                                  _window_doc, alias, daily=False))
             keys = cands if cands else [key]
         with self._lock:
             data = self._load_budget()
@@ -1227,13 +1944,90 @@ class OrchestrateStore:
             bucket_map = raw_map if isinstance(raw_map, Mapping) else {}
             for _key in keys:
                 _inner = bucket_map.get(_key)
+                # THE SAME STALENESS RULE AS ADMISSION. A count left behind in a REUSED key (the same
+                # `YYYY-MM` under two different reset days) was still reported as exhausted here while
+                # admission and `alias_window_totals` discarded it — Status disagreeing with the guard
+                # that acts on it, at exactly the rollover that matters. Applied only to the LIVE window:
+                # an explicitly named historical month is read literally.
+                if _is_live_key and self._bucket_is_stale(data, alias, str(_key),
+                                                          now=_now, reset_day=_reset_day):
+                    continue
                 if isinstance(_inner, Mapping) and alias in _inner:
                     raw_values.append(_inner.get(alias))
-        if capped:
+        # Whether this figure could consult the authoritative total. False means the shared reader
+        # raised, so `used` is the reservation counter only and UNDER-reports real provider requests:
+        # surfaced rather than silently reported as headroom.
+        degraded = False
+        if capped and not daily and _is_live_key:
+            # THE SAME COUNTER AS ADMISSION. A MAX over the raw buckets UNDERCOUNTS distinct grants once
+            # monthly buckets are cycle-qualified: two bookings under day 4 and two under day 11 in one
+            # live window are four, and this reported two — so Status said "2 of 4" while admission
+            # refused the third. One implementation, asked by both.
+            used = self._monthly_used(data, alias, cap, now=_now, reset_day=_reset_day,
+                                      known_buckets=self._buckets_with_usage(data, alias,
+                                                                             daily=False))
+        elif capped:
             used = max((_cap_as_int(v, cap) for v in raw_values), default=0)
         else:
             used = max((_as_int(v) for v in raw_values), default=0)
+        # Lift the figure to the same authoritative number the BUDGET view and the reservation path
+        # both use. Without this, `quota_status` reported the reservation counter alone while Budget
+        # read max(reservations, telemetry requests) — so one surface said "0/1000" and the other
+        # "305 used" for the same alias in the same second. Two readers of "how much have we used"
+        # IS the bug; ask the one implementation rather than restating it here.
+        #
+        # ONLY for a LIVE bucket. Telemetry is "requests that have happened", so it can describe
+        # today or this month and nothing else. An explicitly named FUTURE bucket (a caller asking
+        # about 2027-01 to prove rollover resets an allowance) has no telemetry history, and applying
+        # the live figure to it reported a brand-new month as already exhausted.
+        #
+        # "Live" is determined by the RESOLVED key, not by whether the caller passed one: asking for
+        # the current month by name must return the same number as asking for it implicitly. Gating on
+        # `month is None` made those two disagree — 305 implicitly, 0 explicitly.
+        #
+        # The resolved key is captured ONCE, above, and handed to the shared reader rather than letting
+        # it re-resolve from its own clock. Two clock reads is a rollover race: if midnight or a
+        # month-end falls between this check and that read, the new bucket's telemetry gets labelled as
+        # usage for the old one.
+        # ONE LIVENESS ANSWER, reused. This line compared the whole key, so the QUALIFIED key a monthly
+        # reservation returns was treated as non-live here even though `_is_live_key` (above) called it
+        # live — and the telemetry floor was skipped for that spelling, reporting false headroom while
+        # claiming `usage_verified: true`.
+        live_bucket = _is_live_key
+        if live_bucket:
+            # Fall back to the CONFIGURED cycle when the caller passed none, so an unmodified call site
+            # still measures the same window Budget does. `None` here means the setting was unusable, in
+            # which case the reader's own month start applies — the old default behaviour.
+            _cycle = cycle_start_epoch
+            if _cycle is None:
+                _cycle = self._configured_cycle_start_epoch(_now)
+            try:
+                _tot = self.alias_window_totals(
+                    {alias: cap},
+                    {alias: "day" if daily else "month"},
+                    bucket=key,
+                    # THE SAME CYCLE BOUND THE BUDGET VIEW USES. Without it the reader falls back to
+                    # its own month start, so for a NON-DEFAULT `billing_reset_day` this surface and
+                    # Budget measure different windows and report different usage for one alias in one
+                    # second — the exact disagreement this method exists to end.
+                    cycle_start_epoch=_cycle,
+                    reset_day=_reset_day,
+                )
+                used = max(used, int((_tot.get(alias) or {}).get("used") or 0))
+                verified = True
+            except Exception:
+                # The shared reader failed, so `used` is the RESERVATION count only — a lower bound on
+                # real provider requests, never a ceiling. Reporting it as ordinary `remaining` is how
+                # an alias at its limit shows full headroom. Below, that is converted into an
+                # explicitly unverified state rather than a number a caller can act on.
+                degraded = True
+                verified = False
         remaining = max(0, cap - used) if capped else None
+        # A degraded figure is a LOWER BOUND on usage. Presenting it as verified headroom inverts the
+        # risk: the operator sees "1000 remaining" when the true answer is unknown. Withhold the
+        # headroom instead of asserting one.
+        if degraded and capped:
+            remaining = None
         return {
             "alias": alias,
             "month": key,
@@ -1243,8 +2037,16 @@ class OrchestrateStore:
             "cap": cap,
             "capped": capped,
             "remaining": remaining,
-            "exhausted": bool(capped and used >= cap),
-            "resets": _day_start_after(key) if daily else _month_start_after(key),
+            # Only a verified read may claim "not exhausted"; an unverified one is UNKNOWN, not zero.
+            "exhausted": bool(capped and used >= cap) if not degraded else None,
+            # The reset LABEL must use the same configured day as the key and the bounds, or the
+            # operator is told the allowance resets on a date the window does not actually end on.
+            "resets": (_day_start_after(key) if daily
+                       else _month_start_after(key, reset_day=_reset_day)),
+            # True when the figure could not consult the shared total. `used` is then a LOWER bound
+            # and `remaining`/`exhausted` are withheld, so no caller presents it as confirmed capacity.
+            "degraded": degraded,
+            "usage_verified": (not degraded),
         }
 
     def _day_key_cutover(self, data: Any) -> float | None:
@@ -1262,6 +2064,557 @@ class OrchestrateStore:
             return float(raw) if raw is not None else None
         except (TypeError, ValueError):
             return None
+
+    def _month_key_cutover(self, data: Any, alias: str | None = None) -> float | None:
+        """The recorded reset-day re-keying cutover for *alias*, or None while it is outstanding.
+
+        PER-ALIAS, not global. A global marker let the FIRST successful grant to any alias retire the
+        legacy lookup for EVERY alias: with alias A exhausted under `2026-12` and alias B holding
+        headroom, B's first grant persisted the marker and A's next reservation then consulted only the
+        empty `2026-11` bucket and was granted. A migration is complete per-alias, when that alias has
+        written under the configured key — no earlier and no later.
+        """
+        if not isinstance(data, Mapping):
+            return None
+        raw = data.get(_MONTH_KEY_CUTOVER_KEY)
+        if isinstance(raw, Mapping):
+            raw = raw.get(str(alias)) if alias is not None else None
+        elif alias is not None:
+            # A bare float is the old global marker. Treat it as absent so every alias is still
+            # protected once, rather than inheriting a cutover it never completed.
+            return None
+        if isinstance(raw, Mapping):
+            raw = raw.get("ts")
+        try:
+            stamp = float(raw) if raw is not None else None
+        except (TypeError, ValueError):
+            return None
+        # FAIL CLOSED when the policy that booked this alias's usage is not the current one. The marker
+        # records which reset day wrote the buckets; if the operator has since changed that day, those
+        # buckets are no longer the ones this setting names, so the legacy lookup must stay live and the
+        # alias cannot be granted fresh capacity until a genuine rollover.
+        # NOTE: a policy mismatch does NOT return None here. None means "migration outstanding" and
+        # only ever ADDS the legacy bucket; a mismatch needs the RECORDED policy's bucket consulted,
+        # which is `_month_key_recorded_day` below. On Dec 8 a cap exhausted under day 11 is booked in
+        # `2026-11`; switching to day 4 makes the configured and legacy keys both `2026-12`, so without
+        # this the spent cap is invisible and admission grants against an empty bucket.
+        return stamp
+
+    def _month_key_recorded_days(self, data: Any, alias: str | None = None) -> list[int]:
+        """EVERY reset day that has booked *alias*'s buckets, newest first."""
+        if not isinstance(data, Mapping):
+            return []
+        raw = data.get(_MONTH_KEY_CUTOVER_KEY)
+        raw = raw.get(str(alias)) if isinstance(raw, Mapping) else None
+        if not isinstance(raw, Mapping):
+            return []
+        days: list[int] = []
+        for cand in list(raw.get("history") or []) + [raw.get("reset_day")]:
+            try:
+                d = int(cand)
+            except (TypeError, ValueError):
+                continue
+            if d not in days:
+                days.append(d)
+        days.sort(key=lambda d: 0 if d == raw.get("reset_day") else 1)
+        return days
+
+    def _month_key_booked_ts(self, data: Any, alias: str | None = None) -> float | None:
+        """When a recorded policy last actually BOOKED usage for *alias*.
+
+        NOT the same as the upgrade marker's `ts`. A legacy record carries only `ts`, which never moves,
+        so using it as the expiry boundary judged a fresh spend against an upgrade that could be months
+        old: metered in December, cap spent under day 11 on Jan 5, policy switched to day 4 on Jan 6 —
+        both January dates fall outside the December cycle, so the January spend was dropped even though
+        they are within one day-4 cycle. Falls back to `ts` for records written before this field.
+        """
+        if not isinstance(data, Mapping):
+            return None
+        raw = data.get(_MONTH_KEY_CUTOVER_KEY)
+        raw = raw.get(str(alias)) if isinstance(raw, Mapping) else None
+        if not isinstance(raw, Mapping):
+            return None
+        for field in ("booked_ts", "ts"):
+            try:
+                val = float(raw.get(field))
+            except (TypeError, ValueError):
+                continue
+            return val
+        return None
+
+    def _month_key_booked_keys(self, data: Any,
+                               alias: str | None = None) -> "dict[str, float] | None":
+        """Every monthly bucket that has actually TAKEN a charge for *alias*, with when it did.
+
+        The authoritative migration input. A recorded reset DAY has to be re-derived into a key by each
+        reader, and that derivation changes with the reader's clock, so the same charge can be invisible
+        from one surface and counted by another depending on the hour. A recorded KEY cannot drift.
+        """
+        if not isinstance(data, Mapping):
+            return {}
+        raw = data.get(_MONTH_KEY_CUTOVER_KEY)
+        raw = raw.get(str(alias)) if isinstance(raw, Mapping) else None
+        if not isinstance(raw, Mapping):
+            return {}
+        keys = raw.get("booked_keys")
+        if not isinstance(keys, Mapping):
+            # None, NOT {}. `_month_key_candidates` runs the legacy reset-day fallback only when this is
+            # None, so returning {} meant that fallback was UNREACHABLE through the real store: every
+            # production record lacks `booked_keys` on the first upgrade, and it came back as an empty
+            # mapping that says "migrated, nothing to carry" — the spend was then ignored. Only a test
+            # that passed None directly could ever exercise the path.
+            return None            # type: ignore[return-value]
+        out: dict[str, Any] = {}
+        for k, v in keys.items():
+            if isinstance(v, Mapping):
+                # PRESERVE `projection`. Dropping it made a rollback copy indistinguishable from a real
+                # booking, so it was counted as usage and a fresh cycle was refused after one grant —
+                # the mirror had to be marked and that mark had to survive a reload.
+                out[str(k)] = {"booked_at": _as_float(v.get("booked_at")),
+                               "cycle_start": _as_float(v.get("cycle_start")),
+                               "projection": bool(v.get("projection"))}
+                continue
+            try:
+                out[str(k)] = {"booked_at": float(v), "cycle_start": None}
+            except (TypeError, ValueError):
+                continue
+        return out
+
+    def _buckets_with_usage(self, data: Any, alias: str, daily: bool = False) -> list[str]:
+        """Every bucket key that actually carries a count for *alias*, newest first.
+
+        Used only when the booking instant is unknown: we cannot then prove which bucket is stale, so the
+        conservative recovery is to keep every candidate that holds a count rather than guess from the
+        read clock. Empty buckets are skipped so the list stays bounded by real usage.
+        """
+        if not isinstance(data, Mapping):
+            return []
+        raw = data.get("alias_requests_day" if daily else "alias_requests_month")
+        if not isinstance(raw, Mapping):
+            return []
+        out: list[str] = []
+        for key, bucket in raw.items():
+            if not isinstance(bucket, Mapping):
+                continue
+            try:
+                if _cap_as_int(bucket.get(alias), 1) > 0:
+                    out.append(str(key))
+            except Exception:                 # noqa: BLE001 - a corrupt row must not abort a read
+                continue
+        return sorted(out, reverse=True)
+
+    # ------------------------------------------------------------------ per-booking ledger
+    #
+    # A monthly bucket held ONE cumulative count and ONE last-booking timestamp. Two bookings on either
+    # side of a new reset-day boundary therefore shared a record, and switching the reset day carried the
+    # wrong count into the new window — there is no arithmetic that can split an aggregate after the
+    # fact. The ledger stores each booking separately, so any boundary splits exactly.
+    #
+    # It is the SOLE authority once present. Migration from the aggregate is one-way and happens at most
+    # once per alias: `_ledger_migrate` turns every window-eligible bucket into rows, and after that the
+    # map's qualified counts and bare projections are no longer read for usage at all.
+
+    _LEDGER_KEY = "alias_bookings_month"
+
+    def _ledger_established(self, data: Any, alias: str) -> bool:
+        """Whether this alias has been migrated to the ledger ALREADY (possibly holding zero rows).
+
+        Without this, an alias whose rows were all released re-migrated from the leftover qualified
+        counters and the released booking came back — the allowance never actually returned.
+        """
+        if not isinstance(data, Mapping):
+            return False
+        led = data.get(self._LEDGER_KEY)
+        return isinstance(led, Mapping) and alias in led
+
+    def _bookings(self, data: Any, alias: str) -> list:
+        if not isinstance(data, Mapping):
+            return []
+        led = data.get(self._LEDGER_KEY)
+        if not isinstance(led, Mapping):
+            return []
+        rows = led.get(alias)
+        return rows if isinstance(rows, list) else []
+
+    @staticmethod
+    def _row_count(row: Any) -> int:
+        """How many bookings a row stands for. A migrated aggregate is ONE row carrying its count —
+        expanding it per unit both truncated at 100,000 (leaving a slot on an exhausted balance) and
+        turned a carried balance into rows that could be counted twice."""
+        if not isinstance(row, Mapping):
+            return 0
+        try:
+            return max(0, int(row.get("n", 1)))
+        except (TypeError, ValueError):
+            return 0
+
+    def _ledger_add(self, data: Any, alias: str, at: float, bucket: str, n: int = 1) -> None:
+        if not isinstance(data, dict):
+            return
+        led = data.get(self._LEDGER_KEY)
+        if not isinstance(led, dict):
+            led = {}
+            data[self._LEDGER_KEY] = led
+        rows = led.get(alias)
+        if not isinstance(rows, list):
+            rows = []
+            led[alias] = rows
+        rows.append({"at": float(at), "bucket": str(bucket), "n": max(1, int(n))})
+
+    def _ledger_remove(self, data: Any, alias: str, bucket: "str | None") -> bool:
+        """Remove ONE booking, preferring the named bucket."""
+        rows = self._bookings(data, alias)
+        if not rows:
+            return False
+        pick = None
+        if bucket is not None:
+            for i, row in enumerate(rows):
+                if isinstance(row, Mapping) and str(row.get("bucket")) == str(bucket):
+                    pick = i
+                    break
+        if pick is None:
+            # NO MATCH, NO RELEASE. Falling back to the newest row removed an unrelated live charge — the
+            # caller then reported a successful release while usage for the addressed bucket was
+            # untouched, and a real booking had silently vanished.
+            return False
+        row = rows[pick]
+        # DECREMENT, DO NOT DELETE. A migrated balance is ONE row carrying `n`, so popping it erased the
+        # whole carried charge — one release could wipe several bookings. Only a row standing for a
+        # single booking disappears.
+        try:
+            if self._row_count(row) > 1:
+                row["n"] = self._row_count(row) - 1
+            else:
+                rows.pop(pick)
+        except (IndexError, AttributeError, TypeError):
+            return False
+        return True
+
+    def _ledger_migrate(self, data: Any, alias: str, months: Mapping, booked: Mapping,
+                        now: dt.datetime, reset_day: int,
+                        live_start: "float | None", live_end: "float | None",
+                        bare_ok: "set[str]") -> None:
+        """Convert every WINDOW-ELIGIBLE aggregate bucket into booking rows, once per alias.
+
+        Only eligible buckets are converted: an explicitly named FUTURE or PAST month is not live spend,
+        and seeding it would move that reservation into the live window. A bucket that qualifies is
+        turned into `amount` rows at its own booking time, so a later reset-day change can split it.
+        """
+        if self._ledger_established(data, alias) or live_start is None:
+            return
+        try:
+            now_ts = now.timestamp()
+        except (TypeError, ValueError, OverflowError):
+            return
+        _rows_before = len(self._bookings(data, alias))
+        for key, bucket in months.items():
+            if not isinstance(bucket, Mapping) or alias not in bucket:
+                continue
+            amount = _as_int(bucket.get(alias), 0)
+            if not amount:
+                continue
+            rec = booked.get(str(key))
+            if isinstance(rec, Mapping) and rec.get("projection"):
+                continue                       # a copy, never a booking
+            when = None
+            if isinstance(rec, Mapping):
+                when = _as_float(rec.get("booked_at"))
+                if when is None:
+                    when = _as_float(rec.get("cycle_start"))
+            if _CYCLE_SEP in str(key):
+                # A QUALIFIED KEY NEEDS ITS OWN EVIDENCE. An explicitly named future or historical month
+                # is written without booking metadata, and assigning such a bucket `live_start` moved its
+                # reservation into the live window. Without a timestamp, migrate nothing: the bucket keeps
+                # its own count and its own window answers for it.
+                if when is None or not math.isfinite(when):
+                    continue
+                if not self._bucket_is_stale(data, alias, str(key), now=now, reset_day=reset_day):
+                    _at = when
+                else:
+                    continue
+            else:
+                # A bare key is a carried balance. It migrates only when it is a legitimate live or
+                # legacy-live month; `2099-07` or `2020-03` must stay out of the live window.
+                if when is not None and math.isfinite(when):
+                    if when + 1.0 <= live_start or (live_end is not None and when >= live_end):
+                        continue
+                    _at = when
+                elif str(key) in bare_ok:
+                    _at = live_start
+                else:
+                    continue
+            # ONE ROW CARRYING THE COUNT — lossless, and it cannot be truncated.
+            self._ledger_add(data, alias, float(_at), str(key), int(amount))
+        if len(self._bookings(data, alias)) == _rows_before:
+            # Establish the alias anyway: "migrated, nothing to migrate" must be DISTINGUISHABLE from
+            # "never migrated", or a later release that empties the rows re-derives them from the
+            # counters it just decremented and the released slot never returns.
+            led = data.get(self._LEDGER_KEY)
+            if isinstance(led, dict) and alias not in led:
+                led[alias] = []
+
+    def _monthly_used(self, data: Any, alias: str, cap: int,
+                      now: "dt.datetime | None" = None,
+                      reset_day: int | None = None,
+                      known_buckets: "Iterable[str] | None" = None) -> int:
+        """Requests actually booked into the LIVE window for *alias*, counted ONCE each.
+
+        MAX was wrong here and it UNDERCOUNTS: with cycle-qualified buckets, two grants under day 4 and
+        two under day 11 are four DISTINCT bookings that can all fall inside one live window, and a
+        maximum across them reports 2 — so admission allowed a fifth. SUM is equally wrong for the
+        mirror keys, which hold a COPY of another bucket's count rather than a booking of their own.
+
+        So: qualified, non-projection buckets whose booking lies in the live window are SUMMED; a bare
+        legacy key counts only when nothing qualified covers it (an old single-counter document); the
+        rollback projections are excluded because they are copies.
+        """
+        if not isinstance(data, Mapping):
+            return 0
+        months = data.get("alias_requests_month")
+        if not isinstance(months, Mapping):
+            months = {}
+        try:
+            live_start = _cycle_start_ts((now or _utc_now()).timestamp(),
+                                         reset_day=(reset_day if reset_day is not None
+                                                    else self._configured_reset_day()))
+        except (TypeError, ValueError, OverflowError):
+            live_start = None
+        live_end = None
+        if live_start is not None:
+            try:
+                live_end = _cycle_start_ts(live_start + 35 * 86400.0,
+                                           reset_day=(reset_day if reset_day is not None
+                                                      else self._configured_reset_day()))
+            except (TypeError, ValueError, OverflowError):
+                live_end = None
+        # THE LEDGER IS AUTHORITATIVE when this file has one: it records each booking separately, so a
+        # boundary can be split exactly instead of inferring a whole bucket's age from one timestamp.
+
+        # A record whose `booked_keys` is not a mapping (an older shape, or a damaged file) must not
+        # abort the read: `_month_key_booked_keys` is typed loosely and this guard is what keeps a
+        # malformed record from taking down admission.
+        _bk = self._month_key_booked_keys(data, alias)
+        booked = _bk if isinstance(_bk, Mapping) else {}
+        # TWO ACCUMULATORS, because these are TWO QUESTIONS. A qualified bucket records BOOKINGS, which
+        # are distinct and SUMMED; a bare key records a carried BALANCE, which is one number taken
+        # ONCE. Adding them through a single `max` made the answer depend on file order when both were
+        # present, and it let a STALE qualified record pull an unrelated bare balance into the live cap
+        # — `covered_by_qualified` was set before the staleness test, so the bare rescan ran unbounded.
+        qualified_total = 0
+        bare_total = 0
+        _cutover = self._month_key_cutover(data, alias)
+        _rec_days = self._month_key_recorded_days(data, alias)
+        _legacy_ts = self._month_key_booked_ts(data, alias)
+        _bare_ok: set[str] = set()
+        if live_start is not None:
+            # THE PREVIOUS BUILD CHOSE ITS KEY IN UTC while `_month_key` converts to LOCAL first, so a
+            # hand-built "configured + default-day" pair named two LOCAL months and missed HEAD's UTC
+            # bucket entirely: around a reset boundary a spent balance sat where this sum never looked.
+            # `_month_key_candidates` already reproduces HEAD's key exactly — use it HERE, in the
+            # authoritative sum, instead of re-deriving a weaker version beside it.
+            try:
+                _bare_ok = {k for k in _month_key_candidates(
+                    now or _utc_now(), reset_day=reset_day, legacy_cutover=_cutover,
+                    recorded_reset_days=_rec_days, recorded_ts=_legacy_ts,
+                    recorded_keys=booked) if _CYCLE_SEP not in str(k)}
+                # NOT `known_buckets`: that list is "every bucket on disk holding a count", so passing it
+                # whitelisted an explicitly named FUTURE or PAST month straight into the live sum. The
+                # undateable branch below is the one place a known bucket may count, and it demands
+                # migration history as well.
+            except (TypeError, ValueError, OverflowError):
+                _bare_ok = set()
+        # THE LEDGER BECOMES AUTHORITATIVE HERE, by one-way migration. Once an alias has rows, the map's
+        # qualified counts and bare projections are no longer read for usage: the rows ARE the bookings,
+        # and summing both would count them twice.
+        self._ledger_migrate(data, alias, months, booked, now or _utc_now(),
+                             reset_day if reset_day is not None else self._configured_reset_day(),
+                             live_start, live_end, _bare_ok)
+        _rows = self._bookings(data, alias)
+        if _rows or self._ledger_established(data, alias):
+            _total = 0
+            for _row in _rows:
+                _at = _as_float(_row.get("at")) if isinstance(_row, Mapping) else None
+                if _at is None or not math.isfinite(_at):
+                    continue
+                if live_start is not None and _at < live_start:
+                    continue
+                if live_end is not None and _at >= live_end:
+                    continue
+                _total += self._row_count(_row)
+            return _total
+        # NO LEDGER AT ALL: a file this build has never touched. The aggregate path below is what an
+        # upgrade sees on first read, and it is bounded exactly as before.
+        for key, bucket in months.items():
+            if not isinstance(bucket, Mapping) or alias not in bucket:
+                continue
+            amount = _cap_as_int(bucket.get(alias), cap)
+            if not amount:
+                continue
+            rec = booked.get(str(key))
+            if isinstance(rec, Mapping) and rec.get("projection"):
+                continue                       # a copy, never a booking
+            _b_ts = _as_float(rec.get("booked_at")) if isinstance(rec, Mapping) else None
+            _c_ts = _as_float(rec.get("cycle_start")) if isinstance(rec, Mapping) else None
+            when = _b_ts if _b_ts is not None else _c_ts
+            if _CYCLE_SEP in str(key):
+                # WINDOW FIRST, THEN COVER. Deciding coverage before the window test is what let a
+                # stale qualified record suppress the legacy fallback while itself contributing
+                # nothing, and then admit a bare balance from outside the window.
+                if when is None:
+                    # NO TIMING EVIDENCE. `_bucket_is_stale` returns False for a bucket with no record,
+                    # so asking it here ADMITTED an explicitly named future month into live usage — the
+                    # same hole the migration closes. A bucket with no timestamp is not live spend, and
+                    # nothing in this tree can prove otherwise; only DATED buckets are summed.
+                    continue
+                elif live_start is not None:
+                    if when + 1.0 <= live_start:
+                        continue               # booked before this window opened: an ended cycle
+                    if live_end is not None and when >= live_end:
+                        continue               # booked after it closes: a future cycle
+                qualified_total += amount
+                continue
+            # ---- a BARE key: a carried balance, counted at most once ----
+            if live_start is None:
+                continue
+            _dated_live = False
+            if when is not None:
+                _dated_live = when + 1.0 > live_start and (live_end is None or when < live_end)
+            elif _legacy_ts is not None:
+                _dated_live = _legacy_ts + 1.0 > live_start
+            # An UNDATEABLE balance cannot be proven stale, so it is preserved — but only when it is a
+            # bucket this alias has migration history for, never for an arbitrary bucket on disk.
+            _undateable = (_legacy_ts is None and when is None and bool(_rec_days))
+            if (str(key) in _bare_ok or _dated_live
+                    or (_undateable and str(key) in set(known_buckets or ()))):
+                bare_total = max(bare_total, amount)
+        # ADD, not MAX: a carried balance and booked spend are different usage, and taking the larger
+        # dropped one of them. Neither can now double-count the other, because a projection is skipped
+        # and a stale qualified record is rejected before it can suppress the bare fallback.
+        return qualified_total + bare_total
+
+    def _bucket_is_stale(self, data: Any, alias: str, key: str,
+                        now: "dt.datetime | None" = None,
+                        reset_day: int | None = None) -> bool:
+        """Has *key*'s recorded charge been left behind by a rollover?
+
+        ONE definition for every path. Admission zeroed a stale count and then the TELEMETRY FLOOR asked
+        `alias_window_totals`, which re-added it from the same bucket — so the guard undid itself one call
+        later. A reader that disagrees with admission about staleness is how the two surfaces diverged in
+        the first place, so the rule lives here and both call it.
+
+        False (i.e. "still live") when nothing is recorded: an untracked bucket must keep counting.
+        """
+        keys = self._month_key_booked_keys(data, alias)
+        rec = (keys or {}).get(str(key))
+        if not isinstance(rec, Mapping):
+            return False
+        booked = _as_float(rec.get("booked_at"))
+        if isinstance(rec, Mapping) and rec.get("projection"):
+            # A rollback PROJECTION is never authoritative usage: it describes the cycle it copied, so
+            # it is stale as soon as THAT cycle ends.
+            cyc = _as_float(rec.get("cycle_start"))
+            try:
+                live = _cycle_start_ts((now or _utc_now()).timestamp(),
+                                       reset_day=(reset_day if reset_day is not None
+                                                  else self._configured_reset_day()))
+            except (TypeError, ValueError, OverflowError):
+                return False
+            return cyc is None or cyc < live
+        if booked is None:
+            # NO TIMING AT ALL. Treating this as "live" made every unannotated historical bucket block
+            # admission forever; treating it as stale reopens spend. Refuse to guess: keep it live ONLY
+            # while its own cycle is the live one, which for an unannotated record means the caller must
+            # have proven that elsewhere. Conservative default: live (a premature refusal).
+            return False
+        try:
+            live = _cycle_start_ts((now or _utc_now()).timestamp(),
+                                   reset_day=(reset_day if reset_day is not None
+                                              else self._configured_reset_day()))
+        except (TypeError, ValueError, OverflowError):
+            return False                      # unreadable: keep the charge (fail closed)
+        return booked < live
+
+    def _month_key_recorded_day(self, data: Any, alias: str | None = None) -> int | None:
+        """The reset day that actually booked *alias*'s buckets, or None if never recorded."""
+        if not isinstance(data, Mapping):
+            return None
+        raw = data.get(_MONTH_KEY_CUTOVER_KEY)
+        raw = raw.get(str(alias)) if isinstance(raw, Mapping) else None
+        raw = raw.get("reset_day") if isinstance(raw, Mapping) else None
+        try:
+            return int(raw) if raw is not None else None
+        except (TypeError, ValueError):
+            return None
+
+    def _mark_month_key_cutover(self, data: Any, alias: str,
+                                 reset_day: int | None = None,
+                                 now: "dt.datetime | None" = None,
+                                 bucket_key: str | None = None) -> None:
+        """Record that *alias* wrote under a configured key, and WHICH reset day that was.
+
+        The day is stored, not just a timestamp. A marker alone says "this alias's buckets are
+        trustworthy", which is only true for the policy that produced them: an alias exhausted under
+        reset day 4 and then judged under reset day 11 has its usage in a bucket the new day never
+        names, and retiring the legacy lookup on that basis grants fresh capacity with no rollover.
+        """
+        if not isinstance(data, MutableMapping):
+            return
+        raw = data.get(_MONTH_KEY_CUTOVER_KEY)
+        if not isinstance(raw, MutableMapping):
+            raw = {}
+        try:
+            _day = int(reset_day) if reset_day is not None else int(self._configured_reset_day())
+        except (TypeError, ValueError):    # noqa: BLE001
+            _day = BILLING_RESET_DAY
+        _prev = raw.get(str(alias))
+        # KEEP EVERY POLICY that has ever booked this alias, not just the first. Recording only the
+        # initial day let a 4 -> 11 -> 4 sequence lose a charge: spent under 11 (booked `2026-11`),
+        # switched back to 4 before the boundary, at which point configured, recorded AND legacy all
+        # resolve `2026-12` and the spend is invisible.
+        #
+        # BOTH timestamps SHARE the expiry decision, so a later-cycle spend cannot be judged against an
+        # upgrade that happened long ago: first metered in December, cap spent under day 11 on Jan 5,
+        # policy switched to day 4 on Jan 6 — with only the December stamp, both January dates look
+        # "outside the recorded cycle" and the January spend is dropped even though both are within one
+        # day-4 cycle. `booked_ts` is refreshed by every successful LIVE grant, exactly like
+        # `reset_day`; `ts` stays as the original upgrade marker for historical replay.
+        _hist = list(_prev.get("history") or []) if isinstance(_prev, Mapping) else []
+        for _d in ([_prev.get("reset_day")] if isinstance(_prev, Mapping) else []):
+            try:
+                _di = int(_d)
+            except (TypeError, ValueError):
+                continue
+            if _di not in _hist:
+                _hist.append(_di)
+        if _day not in _hist:
+            _hist.append(_day)
+        # The SAME instant the write used. A fresh clock read here could stamp the marker under the
+        # next cycle while the charge landed in this one.
+        _stamp = (now or _utc_now()).timestamp()
+        # THE BUCKET THAT ACTUALLY TOOK THE CHARGE. Recording the policy alone forces every reader to
+        # re-derive the key from its own clock, and a re-derived key changes without any write: a charge
+        # booked Jan 5 under reset day 11 lives in `2026-12`, but on Jan 11 that policy starts naming
+        # `2027-01`, so the spend disappears while the configured Jan 4 - Feb 4 window has not reset.
+        # A recorded key cannot be re-derived into a different answer later.
+        _keys = dict(_prev.get("booked_keys") or {}) if isinstance(_prev, Mapping) else {}
+        if bucket_key:
+            # The month key ALONE cannot say which cycle a count belongs to, and a reset-day change can
+            # reuse one: a Jan 5 grant under day 4 writes `2027-01`, and after switching to day 11 the
+            # new Jan 11 cycle also writes `2027-01`. Recording the cycle each charge belongs to is what
+            # lets a reader tell "stale count in a reused key" from "live count in the current cycle".
+            try:
+                _cycle = _cycle_start_ts(_stamp, reset_day=_day)
+            except (TypeError, ValueError, OverflowError):
+                _cycle = None
+            _keys[str(bucket_key)] = {"booked_at": _stamp, "cycle_start": _cycle}
+        raw[str(alias)] = {"ts": (_prev.get("ts") if isinstance(_prev, Mapping) and _prev.get("ts")
+                                 else _stamp),
+                           # WHEN a policy last actually BOOKED usage — refreshed on every live grant.
+                           "booked_ts": _stamp,
+                           "booked_keys": _keys,
+                           "reset_day": _day,
+                           "history": _hist}
+        data[_MONTH_KEY_CUTOVER_KEY] = raw
 
     def _mark_day_key_cutover(self, data: Any) -> None:
         """Record that the UTC->local migration is complete. No-op if it already is."""
@@ -1297,10 +2650,51 @@ class OrchestrateStore:
             daily = _is_daily_key(month)
         else:
             daily = _is_daily(period if period is not None else _default_period_for(alias))
-        bucket_key = (month or (_day_key() if daily else _month_key()))
+        # ONE reset day for the whole reservation. This resolved it THREE times — for the bucket key,
+        # for candidate selection and again inside `_mark_month_key_cutover` — so a config change
+        # landing mid-call could WRITE the charge under one policy and record another, leaving the
+        # spend invisible to every later read.
         store_field = "alias_requests_day" if daily else "alias_requests_month"
         with self._cross_process_lock(), self._lock:
+            # Resolve the policy and the instant INSIDE the locks. Computing the write bucket before
+            # acquiring them let lock acquisition span a reset: admission could then check one cycle
+            # and charge another, and the charge is absent from the live cycle from then on.
+            _pin_reset_day = self._configured_reset_day()
+            _pin_now = _utc_now()
+            if month:
+                # An explicit key is honoured, EXCEPT when it names the LIVE window: then it must resolve
+                # to the SAME authoritative counter the implicit path uses. Writing a bare `2026-12`
+                # beside the qualified `2026-12@2026-12-04` gave one allowance two counters, so an
+                # implicit release found the bare twin, emptied the qualified one, and cleared two
+                # reservations instead of returning one slot.
+                _live_named = (_month_key(_pin_now, reset_day=_pin_reset_day) if not daily
+                               else _day_key(_pin_now))
+                bucket_key = (month if not _is_live_bucket(month, _live_named, daily)
+                              or _CYCLE_SEP in str(month)
+                              or daily
+                              else _cycle_key(_live_named,
+                                              _cycle_start_ts(_pin_now.timestamp(),
+                                                              reset_day=_pin_reset_day)))
+            elif daily:
+                bucket_key = _day_key(_pin_now)
+            else:
+                # CYCLE-QUALIFIED, so two cycles that share a month cannot collide. Every monthly WRITE
+                # lands in a key that names exactly one cycle.
+                bucket_key = _cycle_key(_month_key(_pin_now, reset_day=_pin_reset_day),
+                                         _cycle_start_ts(_pin_now.timestamp(),
+                                                         reset_day=_pin_reset_day))
             data = self._load_budget()
+            # Read the re-keying cutover BEFORE recording it. Marking first would make the check below
+            # consult only the configured key on the very grant that is supposed to find the legacy
+            # usage — the marker would excuse the migration it exists to wait for, and the first
+            # admission after an upgrade would reopen a spent allowance (measured: granted on a cap
+            # already exhausted under the legacy key).
+            #
+            # The marker is recorded LATER, only once a grant actually succeeds (see the `granted`
+            # branch below). Recording it here marked a REFUSED attempt as a completed migration: after
+            # one refusal the alias's own protection was retired, so the next admission consulted only
+            # the empty configured bucket and was granted — the guard disabling itself.
+            _legacy_month_cutover = self._month_key_cutover(data, alias)
             data.setdefault(store_field, {})
             months = data[store_field]
             if not isinstance(months, Mapping):
@@ -1322,7 +2716,41 @@ class OrchestrateStore:
             # allowance is addressable from two keys, and reading only one of them would grant a
             # request the cap had already spent.
             used = _cap_as_int(bucket.get(alias), cap)
-            if daily and month is None:
+            # A COUNT IN A REUSED KEY BELONGS TO THE CYCLE THAT WROTE IT. A reset-day change can make
+            # two different cycles share one `YYYY-MM` key (`2027-01` under day 4 and under day 11), and
+            # the raw count has no way to say which. If `booked_keys` records this bucket with a
+            # DIFFERENT cycle, the number in it is last cycle's and must not refuse the fresh one —
+            # otherwise switching the reset day carries a spent cap into a cycle that never spent it.
+            # A COUNT IN A REUSED KEY BELONGS TO THE CYCLE THAT WROTE IT. A reset-day change can make
+            # two different cycles share one `YYYY-MM` key (`2027-01` under day 4 and again under day
+            # 11), and the raw number cannot say which. The rule is STALENESS, not "different cycle":
+            # a charge stops counting once its BOOKING falls before the live cycle's opening. A Jan 5
+            # grant under day 4 is still inside the Dec 11 - Jan 11 window that day 11 names on Jan 6,
+            # so it must hold there and release only at the Jan 11 rollover.
+            # Is this the window that is LIVE right now? Decided ONCE, above every use.
+            # The LIVE bucket must be named the same way the write names it, or the comparison never
+            # matches and every guard keyed on liveness silently stops applying.
+            _live_bucket_key = (_day_key(_pin_now) if daily
+                                 else _cycle_key(_month_key(_pin_now, reset_day=_pin_reset_day),
+                                                 _cycle_start_ts(_pin_now.timestamp(),
+                                                                 reset_day=_pin_reset_day)))
+            # LIVENESS BY MONTH, not by exact key: a caller may name the live month bare (`2026-11`)
+            # while writes are qualified (`2026-11@2026-12-04`). Comparing whole keys called the bare
+            # one historical, which EXEMPTED it from the migration guard — the same bypass, reintroduced
+            # by the new naming. What decides liveness is the CYCLE, so compare that.
+            _is_live = _is_live_bucket(bucket_key, _live_bucket_key, daily)
+            # LIVE WINDOWS ONLY. A write into an explicitly named HISTORICAL month must reconstruct its
+            # accumulated total, not replace it: zeroing here made the first backdated reservation set
+            # the bucket to 1 and lose everything already recorded there.
+            if _is_live and self._bucket_is_stale(data, alias, str(bucket_key), now=_pin_now,
+                                                  reset_day=_pin_reset_day):
+                used = 0
+            # EXPLICIT != EXEMPT. The guard below was gated on `month is None`, so a caller that NAMED
+            # the current bucket skipped the migration entirely: with the configured bucket `2026-11`
+            # and an exhausted legacy count in `2026-12`, an implicit reservation was refused while an
+            # explicit `month="2026-11"` granted. Same cycle, opposite answers — the guard was
+            # bypassable by passing an argument.
+            if daily and _is_live:
                 # Consulted ONLY while the UTC->local migration is still outstanding. Once this build
                 # has granted a local-day slot there is nothing left to find, and continuing to read the
                 # UTC bucket would let yesterday's spent count hold a brand-new local day hostage (on a
@@ -1334,6 +2762,15 @@ class OrchestrateStore:
                     _inner = months.get(_other)
                     if isinstance(_inner, Mapping):
                         used = max(used, _cap_as_int(_inner.get(alias), cap))
+            elif not daily and _is_live:
+                # ONE COUNTER, counted once per booking. The MAX loop that used to live here
+                # UNDERCOUNTED distinct grants — two under day 4 and two under day 11 in one live
+                # window are four bookings, and a maximum reported two, admitting a fifth — and it
+                # wrote the merged figure back into a single bucket, mixing carried usage into that
+                # bucket's own count.
+                used = max(used, self._monthly_used(
+                    data, alias, cap, now=_pin_now, reset_day=_pin_reset_day,
+                    known_buckets=self._buckets_with_usage(data, alias, daily=False)))
             # TELEMETRY FLOOR: the request cap is defined in API CALLS, and this counter numbers
             # DISPATCHES. One delegated child that greps and reads for a hundred turns spends ~100
             # provider requests and 1 unit here, so the local counter reads "11/1000" while the
@@ -1362,11 +2799,131 @@ class OrchestrateStore:
             capped = cap > 0
             granted = (not capped) or used < cap
             if granted:
-                bucket[alias] = used + 1
-                used += 1
-                if daily and month is None:
-                    # First local-day grant: the migration is done, stop reading the UTC bucket.
+                # The booking this cycle already had, if any — the projection must inherit ITS timing,
+                # not "now", or it outlives the cycle it is supposed to describe.
+                _bk_now = self._month_key_booked_keys(data, alias) or {}
+                _prev = _bk_now.get(str(bucket_key))
+                _prev_booked_ts = (_as_float(_prev.get("booked_at"))
+                                   if isinstance(_prev, Mapping) else None) or _pin_now.timestamp()
+                _prev_booked_cycle = (_as_float(_prev.get("cycle_start"))
+                                      if isinstance(_prev, Mapping) else None)
+                # PERSIST ONLY THIS BUCKET'S OWN BOOKING. `used` is the AGGREGATE across every live
+                # bucket, so writing `used + 1` here stored the whole carried total in ONE bucket and the
+                # next sum counted it again — two grants read as three. The admission decision uses the
+                # aggregate; the write records one booking in the bucket that took it.
+                _own = _cap_as_int(bucket.get(alias), cap)
+                # ONLY A BARE LEGACY BALANCE is absorbed. Another CYCLE'S qualified bucket is a real
+                # separate booking and must stay separate — folding it in would be the doubling that
+                # `CarriedChargeIsNotRePersisted` exists to prevent.
+                _bk_map = self._month_key_booked_keys(data, alias) or {}
+                _bare_legacy = any(
+                    _CYCLE_SEP not in str(k) and isinstance(v, Mapping) and alias in v
+                    and _cap_as_int(v.get(alias), cap) > 0
+                    # A rollback PROJECTION is a copy of this allowance, never a migration record;
+                    # absorbing one would double-count the very balance it mirrors.
+                    and not (isinstance(_bk_map.get(str(k)), Mapping)
+                             and _bk_map[str(k)].get("projection"))
+                    for k, v in (months or {}).items())
+                if not daily and _is_live and _own == 0 and used > 0 and _bare_legacy:
+                    # ABSORB THE LEGACY BALANCE BEFORE PROJECTING OVER IT. A pre-upgrade document
+                    # carries its spend in the bare bucket; if this bucket has none of its own, that
+                    # balance is the migration record and must be CARRIED INTO the authoritative
+                    # bucket first. Projecting `1` over a bare `2` erased the carried charge and the
+                    # next admission reopened capacity (no telemetry needed to see it).
+                    _own = used
+                    self._mark_month_key_cutover(data, alias, _pin_reset_day, _pin_now,
+                                                 bucket_key=bucket_key)
+                # THE DAILY MIGRATION HAS THE SAME HAZARD. `used` includes the legacy UTC-day balance,
+                # but only `_own + 1` was written — and then `_mark_day_key_cutover` retired the UTC key,
+                # so the carried spend became unreachable and a later read reopened capacity. Carry the
+                # live legacy balance into the LOCAL bucket before that marker is stamped.
+                # ABSORB WHENEVER THE LEGACY CONTRIBUTES — not only when the local counter is EMPTY.
+                # With local 1 and legacy 2 of a cap 3, `_own == 0` was false, so only `1 + 1` was
+                # written and then the UTC key was retired: two of the three spent slots vanished and a
+                # reload admitted another grant. `used > _own` is the real test for "carried spend the
+                # local bucket cannot see".
+                if daily and _is_live and used > _own:
+                    _own = used
+                bucket[alias] = _own + 1
+                # THE BOOKING IS THE ROW. `_monthly_used` above already migrated any pre-ledger
+                # aggregate into rows, so appending here cannot lose or duplicate the carried spend.
+                if not daily and _is_live:
+                    self._ledger_add(data, alias, _pin_now.timestamp(), str(bucket_key))
+                # RECORD THE BOOKING ITSELF, not just a running total: the ledger is what lets a later
+                # reset-day change split this booking from its neighbours instead of guessing a
+                # whole bucket's age from one timestamp.
+                # LIVE WRITES ONLY. A reservation into an explicitly named FUTURE or PAST month is not
+                # a booking in the current window; stamping it with `now` made a 2099-07 write consume
+                # December's cap. Its own bucket keeps the count and its own window reads it.
+
+                # ONE NEW BOOKING ON TOP OF THE AGGREGATE. `used` already counts every existing
+                # booking (plus the telemetry floor); `max(used, _own + 1)` kept the old figure instead,
+                # so a carried charge plus a fresh grant still reported 1 — the rollback projection
+                # then published half the spend and a downgrade re-granted it.
+                used = used + 1
+                if daily and _is_live:
+                    # First LOCAL-day grant: the UTC->local migration is done, so readers can stop
+                    # consulting the UTC twin. It is also what stops the fallback from resurrecting a
+                    # released count, so it must be stamped on every live-day grant.
                     self._mark_day_key_cutover(data)
+                if not daily and _is_live:
+                    # THE AUTHORITATIVE BOOKING FIRST. `_mark_month_key_cutover` rewrites `booked_keys`
+                    # wholesale, so anything stamped before it is lost — that was why the qualified
+                    # bucket looked unbooked and the projection looked live.
+                    self._mark_month_key_cutover(data, alias, _pin_reset_day, _pin_now,
+                                                 bucket_key=bucket_key)
+                    if _CYCLE_SEP in str(bucket_key):
+                        # ROLLBACK PROJECTION — the TOTAL SPENT this window, not this bucket's slice.
+                        #
+                        # Publishing `bucket[alias]` understated the balance: a Jan 5 grant under day 4
+                        # and a Jan 6 grant under day 11 are BOTH live before Jan 11, so the second
+                        # grant wrote `1` under the bare January key HEAD reads while this build
+                        # rightly reported 2. A downgrade would then see half the usage and re-grant a
+                        # spent slot. `used` is the aggregate across every live bucket — that is the
+                        # number a single-counter reader must inherit.
+                        _live_total = used
+                        # HEAD's bucket, computed HEAD's WAY. It keys the month on a UTC datetime
+                        # (`now.strftime`) while `_month_key` converts to the LOCAL zone first, so at
+                        # 04:00 UTC on a reset boundary the two disagree by a whole month and HEAD
+                        # reads a November bucket we filled in December — a downgrade reopening a spent
+                        # cap. Publish under HEAD's UTC month as well as our own.
+                        # A NON-LIVE WRITE PUBLISHES NOTHING. Projecting the running aggregate onto the
+                        # live bare keys after a reservation into an explicitly named FUTURE month made
+                        # that reservation count against the CURRENT cap — the bare key is read by the
+                        # authoritative sum, so publishing there is what leaked it.
+                        _targets = set() if not _is_live else {
+                            _month_key(_pin_now, reset_day=_pin_reset_day),
+                            _month_key(_pin_now, reset_day=BILLING_RESET_DAY)}
+                        try:
+                            _u = _pin_now.astimezone(dt.timezone.utc)
+                            _targets.add((_u.replace(day=1) - dt.timedelta(days=1)).strftime("%Y-%m")
+                                         if _u.day < BILLING_RESET_DAY else _u.strftime("%Y-%m"))
+                        except (TypeError, ValueError, OverflowError):
+                            pass
+                        _cutover = data.get(_MONTH_KEY_CUTOVER_KEY)
+                        if not isinstance(_cutover, MutableMapping):
+                            _cutover = {}
+                        _entry = _cutover.get(str(alias))
+                        _entry = dict(_entry) if isinstance(_entry, Mapping) else {}
+                        _keys = dict(_entry.get("booked_keys") or {})
+                        for _bare in _targets:
+                            if _bare == bucket_key:
+                                continue
+                            _mirror = months.get(_bare)
+                            _mirror = dict(_mirror) if isinstance(_mirror, Mapping) else {}
+                            _mirror[alias] = _live_total
+                            months[_bare] = _mirror
+                            # A PROJECTION IS NOT A BOOKING. It carries THIS cycle's timing plus a
+                            # marker, so `_bucket_is_stale` retires it exactly when the cycle it
+                            # projects ends instead of letting it block a fresh cycle forever.
+                            _keys[str(_bare)] = {"booked_at": _pin_now.timestamp(),
+                                                 "cycle_start": _cycle_start_ts(
+                                                     _pin_now.timestamp(),
+                                                     reset_day=_pin_reset_day),
+                                                 "projection": True}
+                        _entry["booked_keys"] = _keys
+                        _cutover[str(alias)] = _entry
+                        data[_MONTH_KEY_CUTOVER_KEY] = _cutover
             # Keep a rolling year of buckets: 366 daily / 12 monthly.
             limit = 366 if daily else 12
             if len(months) > limit:
@@ -1450,7 +3007,30 @@ class OrchestrateStore:
             daily = _is_daily_key(month)
         else:
             daily = _is_daily(period if period is not None else _default_period_for(alias))
-        bucket_key = (month or (_day_key() if daily else _month_key()))
+        if month:
+            # SYMMETRIC WITH THE GRANT. `reserve_alias_slot` maps a bare month that names the LIVE window
+            # onto the qualified counter, so release must apply the SAME mapping or it decrements an
+            # empty mirror and reports success while the real reservation stays charged (measured:
+            # grant bare -> `2026-12@2026-12-04`, release bare -> `released: True`, used stayed 1).
+            _rel_now = _utc_now()
+            _live_named = (_month_key(_rel_now, reset_day=self._configured_reset_day())
+                           if not daily else _day_key(_rel_now))
+            bucket_key = (month if not _is_live_bucket(month, _live_named, daily)
+                          or _CYCLE_SEP in str(month) or daily
+                          else _cycle_key(_live_named,
+                                          _cycle_start_ts(_rel_now.timestamp(),
+                                                          reset_day=self._configured_reset_day())))
+        elif daily:
+            bucket_key = _day_key()
+        else:
+            # THE SAME NAMING THE RESERVE USED. A grant now writes a CYCLE-QUALIFIED key, so releasing
+            # the bare month decremented the rollback projection instead of the authoritative counter:
+            # the abandoned dispatch stayed charged on the qualified bucket and the mirror went below
+            # zero. Release must address the record the grant actually incremented.
+            _now_rel = _utc_now()
+            _rd_rel = self._configured_reset_day()
+            bucket_key = _cycle_key(_month_key(_now_rel, reset_day=_rd_rel),
+                                     _cycle_start_ts(_now_rel.timestamp(), reset_day=_rd_rel))
         store_field = "alias_requests_day" if daily else "alias_requests_month"
         with self._cross_process_lock(), self._lock:
             data = self._load_budget()
@@ -1462,17 +3042,158 @@ class OrchestrateStore:
             # `released: True`, so a double release looked successful while the real counter sat at
             # zero. The reserve always writes `bucket_key`, so that is where a reservation lives.
             if isinstance(months, Mapping):
+                # RELEASE FROM EVERY BUCKET THAT COULD BE REPORTING THIS RESERVATION. A daily counter
+                # can be addressable from the local day and the UTC day; the readers take a MAX over
+                # them, and the legacy mirror is merged back in with a MAX on the next load. Decrementing
+                # only the newest key left the other twin holding the old count, so the release
+                # reported True and `used` never moved — and that is not new behaviour, my cycle keys
+                # just made it reachable on the monthly path too.
                 raw_inner = months.get(bucket_key)
                 inner: dict[str, Any] = dict(raw_inner) if isinstance(raw_inner, Mapping) else {}
                 current = _as_int(inner.get(alias, 0))
-                if current > 0:
-                    inner[alias] = current - 1
-                    if inner[alias] <= 0:
-                        inner.pop(alias, None)
+                # TWINS ARE CONSULTED ONLY FOR A LIVE WINDOW. When the caller names a HISTORICAL or
+                # FUTURE bucket, an empty one must not be "released" by finding a twin somewhere else —
+                # that decremented an unrelated live balance and then let the projection rewrite clear
+                # the live mirrors from a historical bucket's remainder. Measured as: release a named
+                # past month, watch the CURRENT allowance drop.
+                _live_ref = (_day_key() if daily
+                             else _cycle_key(_month_key(reset_day=self._configured_reset_day()),
+                                             _cycle_start_ts(_utc_now().timestamp(),
+                                                             reset_day=self._configured_reset_day())))
+                _named_live = _is_live_bucket(bucket_key, _live_ref, daily)
+                _twins = ([] if not _named_live else
+                          ([k for k in _day_key_candidates() if k != bucket_key] if daily else
+                           [k for k in (_month_key(reset_day=self._configured_reset_day()),
+                                        _month_key(reset_day=BILLING_RESET_DAY))
+                            if k != bucket_key]))
+                _any_twin = any(_as_int((months.get(t) or {}).get(alias, 0)) > 0
+                                for t in _twins if isinstance(months.get(t), Mapping))
+                if current > 0 or _any_twin:
+                    if current > 0:
+                        inner[alias] = current - 1
+                        if inner[alias] <= 0:
+                            inner.pop(alias, None)
+                        # REMOVE THE ROW TOO, or the ledger keeps proving a charge the counter says is
+                        # gone and the allowance stays permanently short.
+                        if not daily:
+                            self._ledger_remove(data, alias, str(bucket_key))
+                    else:
+                        # THE BALANCE LIVES UNDER A LEGACY TWIN. With no counter in the addressed bucket,
+                        # a release used to decrement nothing and report success — the carried spend was
+                        # untouched. Take one from the twin that actually holds it.
+                        for _t in _twins:
+                            _tv = months.get(_t)
+                            if not isinstance(_tv, Mapping):
+                                continue
+                            _tc = _as_int(_tv.get(alias, 0))
+                            if _tc <= 0:
+                                continue
+                            _copy = dict(_tv)
+                            if _tc - 1 <= 0:
+                                _copy.pop(alias, None)
+                            else:
+                                _copy[alias] = _tc - 1
+                            months[_t] = _copy
+                            if not daily:
+                                self._ledger_remove(data, alias, str(_t))
+                            break
+
                     months2: dict[str, Any] = dict(months)
                     months2[bucket_key] = inner
+                    # The twin carries the SAME reservation, so it must give back the same slot.
+                    for _t in _twins:
+                        _ti = months2.get(_t)
+                        if not isinstance(_ti, Mapping):
+                            continue
+                        _ti = dict(_ti)
+                        _n = _as_int(_ti.get(alias, 0))
+                        if _n > 0:
+                            _ti[alias] = _n - 1
+                            if _ti[alias] <= 0:
+                                _ti.pop(alias, None)
+                            months2[_t] = _ti
+                    # KEEP THE ROLLBACK PROJECTION IN STEP — WITH THE AGGREGATE, not the released
+                    # bucket's remainder. Publishing `inner[alias]` erased the surviving booking: a
+                    # Jan 5 grant under day 4 and a Jan 6 grant under day 11 are both live, and
+                    # releasing the second emptied its bucket while the bare key HEAD reads lost BOTH
+                    # — a downgrade would then re-grant capacity this build had already spent.
+                    # REFRESH WHEN THE RELEASED BOOKING CONTRIBUTES TO THE LIVE TOTAL — not when its
+                    # key happens to spell the live window. A Jan 5 booking under day 4 still counts in
+                    # the Dec 11 - Jan 11 window after switching to day 11, so releasing it by the key
+                    # the reserve returned left the downgraded reader holding the pre-release balance.
+                    _contributes = bool(_named_live)
+                    if not _contributes and not daily:
+                        try:
+                            _rel_rd = self._configured_reset_day()
+                            _rel_now = _utc_now()
+                            _b_ts = _as_float((self._month_key_booked_keys(data, alias) or {})
+                                              .get(str(bucket_key), {}).get("booked_at"))                                 if isinstance((self._month_key_booked_keys(data, alias) or {})
+                                              .get(str(bucket_key)), Mapping) else None
+                            if _b_ts is not None:
+                                _contributes = _b_ts + 1.0 > _cycle_start_ts(
+                                    _rel_now.timestamp(), reset_day=_rel_rd)
+                        except (TypeError, ValueError, OverflowError):
+                            _contributes = False
+                    if not daily and _CYCLE_SEP in str(bucket_key) and _contributes:
+                        # ONE NUMBER, THE SAME ONE ADMISSION USES. Summing QUALIFIED counters here
+                        # rebuilt the rollback projection from the wrong source: a carried legacy
+                        # balance in a bare key is not a qualified bucket, so the projection published
+                        # 0 over a balance of 3 and a downgrade read a fresh allowance. Ask the bounded
+                        # counter after the decrement instead of re-deriving a weaker total.
+                        try:
+                            _live_total = self._monthly_used(
+                                data, alias, cap, now=_utc_now(),
+                                reset_day=self._configured_reset_day(),
+                                known_buckets=self._buckets_with_usage(data, alias, daily=False))
+                        except (TypeError, ValueError, OverflowError):
+                            _live_total = 0
+                        # THE SAME TARGETS THE GRANT PUBLISHES, INCLUDING HEAD'S UTC MONTH — omitting it
+                        # left the actual downgrade key holding the pre-release figure.
+                        _targets_r = {_month_key(reset_day=self._configured_reset_day()),
+                                      _month_key(reset_day=BILLING_RESET_DAY)}
+                        try:
+                            _ur = _utc_now().astimezone(dt.timezone.utc)
+                            _targets_r.add((_ur.replace(day=1) - dt.timedelta(days=1)).strftime("%Y-%m")
+                                           if _ur.day < BILLING_RESET_DAY else _ur.strftime("%Y-%m"))
+                        except (TypeError, ValueError, OverflowError):
+                            pass
+                        for _bare in _targets_r:
+                            if _bare == bucket_key:
+                                continue
+                            _proj = months2.get(_bare)
+                            _proj = dict(_proj) if isinstance(_proj, Mapping) else {}
+                            if _live_total > 0:
+                                _proj[alias] = _live_total
+                                months2[_bare] = _proj
+                            elif _proj:
+                                _proj.pop(alias, None)
+                                months2[_bare] = _proj
                     data[store_field] = months2
                     released = 1
+                    # REFRESH THE LEGACY MIRROR IN THE SAME WRITE. `_rebuild_legacy_mirror` publishes a
+                    # per-alias MAX into `tier_requests_day`, and the readers take a MAX over the
+                    # candidate keys — so decrementing one bucket while the mirror still held the old
+                    # count left the released reservation fully charged (measured: release reported
+                    # True, `used` stayed 3, and a second release could not reach zero). The mirror is
+                    # an OUTPUT recomputed from the counters on the following write anyway, so doing it
+                    # here keeps it exactly in step instead of one mutation behind.
+                    # DROP THE STALE LEGACY MIRROR ENTRY FOR THIS ALIAS. `tier_requests_day` is
+                    # published as a per-alias MAX for a downgraded build, and the readers take a MAX
+                    # over candidate keys — so a released reservation was still counted from the
+                    # mirror (measured: release returned True, `used` stayed 3, a second release could
+                    # not reach 0). The mirror is a PROJECTION, not a source of truth: tearing down the
+                    # alias's entries lets the next `_write_budget` republish the true figure, while a
+                    # downgraded build correctly sees "no recorded usage for this alias" rather than a
+                    # count we have already returned.
+                    # ONLY FOR A LIVE RELEASE. `tier_requests_day` projects the CURRENT allowance, so
+                    # wiping this alias out of it on a HISTORICAL release made the live count fall
+                    # (measured: 3 -> 2 after releasing a named past month). A historical release
+                    # cannot change what the live projection should say.
+                    if _named_live and not daily:
+                        for _lv in (data.get("tier_requests_day") or {}):
+                            _lk = data["tier_requests_day"][_lv]
+                            if isinstance(_lk, MutableMapping) and alias in _lk:
+                                _lk.pop(alias, None)
                     self._write_budget(data)
             return {
                 "released": bool(released),
@@ -1574,7 +3295,42 @@ class OrchestrateStore:
                     # Max is the conflict rule every other reader of this map already applies
                     # (`_merge_counters._pick`, the mirror's own per_alias_total, quota_status).
                     moved[key] = peak
+            # THE LEDGER IS THE AUTHORITY, SO IT MUST MOVE TOO. Renaming moved the counters and the
+            # cutover metadata but left `alias_bookings_month` under the old name — and since the ledger
+            # overrides the counters, the NEW alias started with no rows (a full allowance, i.e. a
+            # re-grant) while the OLD alias kept rows nothing would ever read. Booking times move with
+            # the rows, so a later reset-day change still splits them exactly.
+            led = data.get(self._LEDGER_KEY)
+            if isinstance(led, MutableMapping) and old in led:
+                rows_old = led.get(old)
+                led = dict(led)
+                if isinstance(rows_old, list):
+                    merged = list(led.get(new) or []) if isinstance(led.get(new), list) else []
+                    merged.extend(row for row in rows_old if isinstance(row, Mapping))
+                    led[new] = merged
+                    moved[self._LEDGER_KEY] = sum(self._row_count(r) for r in rows_old
+                                                  if isinstance(r, Mapping))
+                led.pop(old, None)
+                data[self._LEDGER_KEY] = led
             if moved:
+                # CARRY THE BOOKING METADATA WITH THE COUNTS. `_monthly_used` distinguishes a real
+                # booking from a rollback PROJECTION by these records; leaving them under the old name
+                # made both keys look like independent bookings and the renamed alias read 4 for 2
+                # grants (measured). A rename must move the identity, not just the number.
+                cutover = data.get(_MONTH_KEY_CUTOVER_KEY)
+                if isinstance(cutover, MutableMapping) and old in cutover:
+                    moved_entry = cutover.pop(old)
+                    if isinstance(moved_entry, MutableMapping) and new in cutover:
+                        prev = cutover[new]
+                        if isinstance(prev, MutableMapping):
+                            keys = dict(prev.get("booked_keys") or {})
+                            keys.update(moved_entry.get("booked_keys") or {})
+                            merged_entry = {**prev, **moved_entry, "booked_keys": keys}
+                            cutover[new] = merged_entry
+                        else:
+                            cutover[new] = moved_entry
+                    else:
+                        cutover[new] = moved_entry
                 self._write_budget(data)
         return moved
 

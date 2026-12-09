@@ -396,8 +396,14 @@ def collect_snapshot(
                       or f"exit {_capture_proc.returncode}")[:400]
 
     _captured = _capture_proc.stdout or ""
+    # `git diff HEAD` is the WHOLE uncommitted change (staged + unstaged) — it is not the unstaged
+    # stream. Labelling it "### Unstaged diff" was wrong and actively misleading: a reviewer comparing
+    # the report's "staged == worktree" claim against a section headed "Unstaged diff" reasonably
+    # concluded the artifact did not match the tree, while in fact this one capture IS the complete
+    # change and is what `compute_diff_fingerprint` hashes.
+    diff_all = _captured
     diff_staged = ""
-    diff_unstaged = _captured
+    diff_unstaged = ""
 
     parts: list[str] = []
     if diff_unverifiable:
@@ -406,10 +412,9 @@ def collect_snapshot(
             f"git diff failed ({diff_error}). The change below is INCOMPLETE or missing entirely, "
             "which is NOT evidence that the tree is clean. Do not release on this."
         )
-    if diff_staged.strip():
-        parts.append("### Staged diff\n" + diff_staged)
-    if diff_unstaged.strip():
-        parts.append("### Unstaged diff\n" + diff_unstaged)
+    if diff_all.strip():
+        parts.append(
+            "### Complete uncommitted diff (git diff HEAD: staged + unstaged)\n" + diff_all)
 
     untracked_proc = _run_git(["ls-files", "--others", "--exclude-standard"], cwd=repo_root)
     untracked = [p.strip() for p in untracked_proc.stdout.splitlines() if p.strip()]

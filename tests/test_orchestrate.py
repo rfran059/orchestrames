@@ -1637,13 +1637,20 @@ class TestDashboardAggregate(unittest.TestCase):
                     o, rea = int(r.get("out") or 0), int(r.get("reasoning") or 0)
                     if rea and o:
                         pairs.append((o, rea))
-        self.assertGreater(len(pairs), 100, "need a real sample")
         over = [1 for o, rea in pairs if rea > o]
-        # Record the observation rather than failing: either outcome is a legitimate finding.
+        # CHECK THE COUNTEREXAMPLE FIRST. Skipping on a small sample before looking for `reasoning > out`
+        # meant a SMALL sample containing real evidence was skipped, so the test could never fail on the
+        # very data it exists to detect — the skip would have silently retired the check.
         if over:
             self.fail("reasoning now EXCEEDS out in "
                       f"{len(over)} row(s) — that would prove reasoning is billed outside "
                       "completion tokens; update pricing.REASONING_IN_OUTPUT to False and say so")
+        if len(pairs) <= 100:
+            # Only NOW is the sample size relevant: the claim under test is the ABSENCE of a violation,
+            # and absence is weak evidence on ten rows. The sample size is HOST data, not a property of
+            # this code — asserting a row count red-flagged a quiet host instead of a pricing bug.
+            self.skipTest(f"only {len(pairs)} comparable deepseek row(s) on this host and no "
+                          f"reasoning>out counterexample among them; absence needs a real sample")
 
     def test_routes_lists_current_routes_only(self) -> None:
         """A superseded model is dropped; the ALIAS still appears, at zero.

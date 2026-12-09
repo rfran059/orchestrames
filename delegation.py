@@ -90,6 +90,28 @@ class LoadProbe:
 
 
 
+def _usable_id(task: "dict[str, Any]") -> str | None:
+    """A genuine per-dispatch identifier, or None.
+
+    Sol's finding: `(lambda _v: str(_v).strip() or None)(None)` yields the STRING "None", so a task with
+    no id fields wrote a literal fake identity. That broke the legacy fallback for every route that did
+    carry one (an identified stop could no longer pair with it) and made every id-less dispatch look
+    like the SAME child.
+
+    `session_id` is deliberately excluded: it names the parent conversation, shared by all sibling
+    dispatches, so it is not an identity. The value is returned untruncated because the reader compares
+    for equality.
+    """
+    for key in ("dispatch_id", "subagent_id", "task_id", "child_session_id"):
+        raw = task.get(key)
+        if raw is None or isinstance(raw, bool):
+            continue
+        text = str(raw).strip()
+        if text and text.lower() not in ("none", "null"):
+            return text
+    return None
+
+
 def _is_approval_task(agent_role: Any) -> bool:
     """True when *agent_role* names an APPROVAL / verdict role.
 
@@ -1871,6 +1893,17 @@ class OrchestrateDelegationProvider(DelegationProvider):
                     {
                         "alias": chosen_alias,
                         "requested_alias": original_alias,
+                        # A dispatch identity, so a completion can be paired with the route that
+                        # caused it. Without one the dashboard can only match by arrival order, which
+                        # credits a fresh child's stop to an older lost one and reads green while work
+                        # is genuinely gone.
+                        #
+                        # Only a genuine PER-DISPATCH id is accepted. A bare `session_id` is the
+                        # parent's conversation, shared by every sibling dispatch, so using it as an
+                        # identity would pair a stop with an unrelated route. And the value is stored
+                        # UNTRUNCATED: the reader compares ids for equality, so clipping one side to
+                        # 64 chars silently broke the match for a long id.
+                        "dispatch_id": _usable_id(task),
                         "agent_role": agent_role or "default",
                         "label": label,
                         "provider": route.get("provider", "<inherit>"),

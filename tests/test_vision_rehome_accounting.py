@@ -10,6 +10,11 @@ vision-capable) with a text-only overflow is what actually reaches it.
 
 Measured before the fix: reserve(qwen4), reserve(beam), then the route re-homed to deepseek with NO
 release — beam billed for a request it never received, deepseek never metered.
+
+Fixture note: the vision-capable capped alias (qwen4) is declared with an explicit
+`supports_vision: True` and is NOT a Basalt alias. A Basalt alias's capability is verified against the
+live endpoint, and there is no endpoint in this unit test, so the route would re-home the task away
+before the cap block ever ran and no reservation would ever be taken.
 """
 from __future__ import annotations
 
@@ -24,8 +29,8 @@ if str(ROOT.parent) not in sys.path:
 from orchestrate.delegation import OrchestrateDelegationProvider  # noqa: E402
 from orchestrate.health import BasaltHealthMonitor  # noqa: E402
 
-QWEN4 = {"name": "qwen4", "provider": "custom:basalt", "model": "qwen4-35b-a3b-512k",
-         "base_url": "http://127.0.0.1:8081/v1", "supports_vision": True}
+QWEN4 = {"name": "qwen4", "provider": "commandcode", "model": "qwen4-35b-a3b-512k",
+         "supports_vision": True}
 BEAM = {"name": "beam", "provider": "commandcode", "model": "reflection/beam-contributor:free"}
 DEEPSEEK = {"name": "deepseek", "provider": "commandcode",
             "model": "deepseek/deepseek-v4.1-flash", "supports_vision": True}
@@ -86,9 +91,16 @@ class VisionRehomeAccountingTests(unittest.TestCase):
                       f"the overflow alias was never tried: {quota.calls}")
         self.assertEqual(quota.used("beam"), 0,
                          f"beam was abandoned but stayed charged: calls={quota.calls}")
+        self.assertEqual(quota.used("qwen4"), 0,
+                         f"the exhausted original was charged anyway: calls={quota.calls}")
 
     def test_a_release_is_issued_for_the_overflow_alias(self) -> None:
+        """The overflow alias (beam) is charged for the retry and then abandoned by the vision re-home,
+        so the router must give that reservation back."""
         _label, _route, quota = self._route({"qwen4"})
+        self.assertIn(("reserve", "qwen4"), quota.calls)
+        self.assertIn(("reserve", "beam"), quota.calls,
+                       f"the overflow alias was never tried: {quota.calls}")
         self.assertIn(("release", "beam"), quota.calls,
                       f"no release named the overflow alias: {quota.calls}")
 
@@ -97,8 +109,12 @@ class VisionRehomeAccountingTests(unittest.TestCase):
         cfg = {**CONFIG,
                "free_alias_monthly_cap": {"qwen4": 100, "beam": 100, "deepseek": 100}}
         _label, _route, quota = self._route({"qwen4"}, cfg)
-        self.assertGreater(quota.used("deepseek"), 0,
-                           f"the alias that actually ran was never metered: calls={quota.calls}")
+        self.assertIn(("release", "beam"), quota.calls,
+                      f"the overflow alias reservation was not released: {quota.calls}")
+        self.assertEqual(quota.used("beam"), 0,
+                         f"beam was abandoned but stayed charged: calls={quota.calls}")
+        self.assertEqual(quota.used("deepseek"), 1,
+                         f"the alias that actually ran was never metered: calls={quota.calls}")
 
     def test_a_task_that_keeps_its_alias_is_charged_normally(self) -> None:
         """The negative: no overflow, no re-home, so the reservation must simply stand."""
@@ -107,6 +123,8 @@ class VisionRehomeAccountingTests(unittest.TestCase):
                          f"a normal dispatch must be metered once: calls={quota.calls}")
         self.assertNotIn(("release", "qwen4"), quota.calls,
                          f"a kept reservation must not be released: calls={quota.calls}")
+        self.assertEqual(quota.calls, [("reserve", "qwen4")],
+                         f"a kept dispatch must be metered exactly once with no release: calls={quota.calls}")
 
 
 if __name__ == "__main__":

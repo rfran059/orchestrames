@@ -18,10 +18,10 @@ if str(ROOT.parent) not in sys.path:
 from orchestrate.delegation import (  # noqa: E402
     DelegationRouteError,
     LOAD_BUSY,
+    LOAD_IDLE,
     LoadProbe,
     OrchestrateDelegationProvider,
 )
-from orchestrate.health import BasaltHealthMonitor  # noqa: E402
 from orchestrate.settings import load_settings  # noqa: E402
 
 
@@ -60,6 +60,21 @@ def _online_health():
     return monitor
 
 
+def _idle_load_probe(settings, alias_cfg=None, force=False):
+    """A load probe that states the local rig idle (0/1 slots processing).
+
+    The routing tests assert ladder behaviour, not rig occupancy: the live
+    Basalt endpoint's /slots can report the single local slot as busy (another
+    client holding it), and route_task's busy policy then reroutes the scout
+    ladder off qwen4 (the role default) onto flint, which fails the
+    assertions that hold for an empty or absent disabled list.
+    """
+    return LoadProbe(
+        LOAD_IDLE, slots=1, busy_slots=0, loaded_model="qwen4-35b-a3b",
+        source="slots", detail="0/1 slot(s) idle",
+    )
+
+
 class DisabledRouteSettingsTests(unittest.TestCase):
     def test_settings_attribute_and_helper(self):
         s = load_settings(_cfg(ALL, disabled=["swift", "SOLAR"]))
@@ -74,11 +89,13 @@ class DisabledRouteSettingsTests(unittest.TestCase):
 
 class DisabledRouteRoutingTests(unittest.TestCase):
     def setUp(self):
-        # A REAL monitor here probes 127.0.0.1:8081, so this case passed or failed according to
-        # whether the rig happened to be running — green locally, red in CI, no code change. The
-        # assertion under test ("an empty or absent disabled list changes nothing") is about the
-        # LADDER, so the rig must be stated, not observed.
+        # The assertion under test ("an empty or absent disabled list changes nothing") is about
+        # the LADDER, so the rig's real state must not leak into it: the health monitor is mocked
+        # (see _online_health) and the /slots load probe is stated idle (see _idle_load_probe).
         self.provider = OrchestrateDelegationProvider(health=_online_health())
+        # The live rig's /slots occupancy is real state this test does not own: state it idle so
+        # the routing assertions below are about the ladder, not about rig occupancy.
+        self.provider._probe_load = _idle_load_probe
 
     def test_disabled_alias_never_returned_and_next_charged(self):
         """(a) disabled flint is skipped; the busy reroute lands on solar and charges solar once."""
@@ -173,7 +190,11 @@ class DisabledRoutesNonVacuous(unittest.TestCase):
     def test_neutering_the_skip_makes_disabled_reachable(self):
         from orchestrate import delegation as D
 
-        provider = OrchestrateDelegationProvider(health=BasaltHealthMonitor())
+        # Mock health, like the other routing tests: the assertion is about the disabled
+        # skip, not about the live rig being reachable.
+        provider = OrchestrateDelegationProvider(health=_online_health())
+        # State the live rig idle: the assertion is about the disabled skip, not rig occupancy.
+        provider._probe_load = _idle_load_probe
         # neuter the up-front skip
         original = D.OrchestrateDelegationProvider.route_task
 

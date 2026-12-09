@@ -799,6 +799,17 @@ class OrchestrateRuntime:
                 if kwargs.get(src) is not None:
                     record[out_key] = kwargs[src]
                     break
+        # ONE canonical extractor, shared with the route writer. Keeping a second ordered list here is
+        # how the two paths drifted: this one accepted `task_id` while `delegation._usable_id` did not,
+        # so a payload carrying `task_id` and a different `child_session_id` persisted two different ids
+        # and the reader could never match the pair. Delegating means the lists cannot diverge.
+        try:
+            from .delegation import _usable_id as _canonical_id
+        except Exception:                      # noqa: BLE001 - fall back rather than drop the stop
+            from orchestrate.delegation import _usable_id as _canonical_id
+        _id = _canonical_id(kwargs)
+        if _id:
+            record["dispatch_id"] = _id
         self.store.append_ledger("subagent_stop", **record)
 
     def tool_orchestrate_lane(self, params: dict[str, Any], **kwargs: Any) -> str:
