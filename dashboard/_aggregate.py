@@ -46,6 +46,111 @@ def normalize_billing(value: Any) -> str:
     return cls if cls in BILLING_CLASSES else "metered"
 
 
+# ------------------------------------------------------------------------- chains and thinking
+#: The order the Config UI cycles billing classes through. The tuple is the source; this is only
+#: the list-shaped view the payload carries.
+BILLING_CLASS_ORDER: tuple[str, ...] = BILLING_CLASSES
+
+#: Roles, mirrored from `settings.ROLES` (duplicated for the same standalone-load reason as
+#: BILLING_CLASSES; `test_chain_vocabulary_matches_the_settings_module` guards the drift).
+ROLE_NAMES: tuple[str, ...] = ("scout", "worker", "coder", "thinker", "specialist", "reviewer")
+
+#: Hops a chain may hold: primary, secondary, tertiary.
+CHAIN_SLOTS: int = 3
+
+# --- thinking vocabulary (mirrored from `settings`; drift-guarded by the same test) -----------
+# The HOST honours ONE shape for this: a delegation route's `reasoning_effort`, validated with
+# `parse_reasoning_effort` and preferred over `delegation.reasoning_effort` and the parent's level.
+# The allowed values are per provider class and were established against the endpoints themselves
+# (see the long note in settings.py): local Basalt renders each level through /apply-template,
+# Command Code's relay validates its own enum, Codex uses the Astra ladder.
+THINKING_OPTIONS_LOCAL_QWEN4: tuple[str, ...] = ("none", "low", "high", "xhigh")
+THINKING_OPTIONS_LOCAL_QWEN: tuple[str, ...] = ("none", "low", "medium", "xhigh")
+THINKING_OPTIONS_COMMANDCODE: tuple[str, ...] = ("low", "medium", "high", "xhigh", "max")
+THINKING_OPTIONS_CODEX: tuple[str, ...] = ("low", "medium", "high", "xhigh", "max")
+THINKING_DISABLED_WORDS: frozenset[str] = frozenset({"none", "off", "false", "disabled"})
+
+
+def normalize_thinking(value: Any) -> str:
+    """A thinking setting in the route vocabulary: a lowercased level, or "none", or "".
+
+    Only the disable words are rewritten; an unknown level passes through verbatim so a validator
+    can refuse it rather than silently coercing it into a level the operator did not choose.
+    """
+    text = str(value if value is not None else "").strip().lower()
+    if not text:
+        return ""
+    return "none" if text in THINKING_DISABLED_WORDS else text
+
+
+def thinking_options(provider: Any, model: Any) -> list[str]:
+    """The thinking levels this alias' route actually honours, in cycle order.
+
+    EMPTY is a real answer: the host ignores the key for a provider with no declared set, so a
+    control there would be cosmetic. The UI must hide the control when this is empty.
+    """
+    prov = str(provider or "").strip().lower()
+    bare = str(model or "").strip().lower().rsplit("/", 1)[-1]
+    if prov == "custom:basalt" or prov.startswith("basalt"):
+        if bare.startswith("qwen4"):
+            return list(THINKING_OPTIONS_LOCAL_QWEN4)
+        if bare.startswith(("swift15", "swift-", "swift1")):
+            return list(THINKING_OPTIONS_LOCAL_QWEN)
+        return []
+    if prov == "openai-codex":
+        return list(THINKING_OPTIONS_CODEX)
+    if prov in {"commandcode", "commandcode-anthropic"}:
+        return list(THINKING_OPTIONS_COMMANDCODE)
+    return []
+
+
+def _chain_hops(value: Any) -> list[str]:
+    """1..CHAIN_SLOTS alias names from a stored or posted chain value.
+
+    Accepts a list/tuple or a single string (a one-hop chain), strips blanks, drops a repeated hop
+    (a chain that names the same alias twice has no second fallback) and caps at CHAIN_SLOTS.
+    """
+    raw = value if isinstance(value, (list, tuple)) else ([] if value is None else [value])
+    hops: list[str] = []
+    for item in raw:
+        name = str(item or "").strip()
+        if name and name not in hops:
+            hops.append(name)
+    return hops[:CHAIN_SLOTS]
+
+
+def _padded_chain(hops: Iterable[str | None]) -> list[str | None]:
+    """A chain at its FULL width, unused slots explicit `null` so the UI can render them."""
+    out: list[str | None] = [str(h) if h else None for h in hops][:CHAIN_SLOTS]
+    return out + [None] * (CHAIN_SLOTS - len(out))
+
+
+def _first_enabled(hops: Iterable[str | None], disabled: set[str]) -> str | None:
+    """The first hop that is present and NOT disabled — the one a chain would actually use.
+
+    Disabled routes are SKIPPED here, not greyed: a disabled primary must not be chosen and then
+    fail at dispatch, which is what "greyed" amounts to for a fallback chain.
+    """
+    for name in hops:
+        text = str(name or "").strip()
+        if text and text not in disabled:
+            return text
+    return None
+
+
+def _read_chain_map(block: Mapping[str, Any], key: str) -> dict[str, list[str]]:
+    """{role|task: [alias, ...]} from a config block, malformed entries dropped."""
+    raw = block.get(key)
+    if not isinstance(raw, Mapping):
+        return {}
+    out: dict[str, list[str]] = {}
+    for name, chain in raw.items():
+        hops = _chain_hops(chain)
+        if hops:
+            out[str(name)] = hops
+    return out
+
+
 def _event_alias(ev: Mapping[str, Any]) -> Any:
     """Read a ledger event's alias, accepting the pre-rename `tier` field.
 
@@ -89,9 +194,18 @@ SETTINGS_WRITE_INTENT = {
     "editable": [
         # Role/alias/model edits. These change where work actually goes, and switching a model
         # inside a alias is validated against the live /v1/models list for the local rig.
+        "alias_add",
+        "alias_remove",
         "alias_assignment",
+        # The three-hop role chain. One write intent for {role: [alias, alias, alias]}; the legacy
+        # `alias_assignment` pair keeps working because this path writes THOSE keys too.
+        "role_chain",
         "alias_model",
         "alias_vision",
+        # Where a route's thinking effort is set, and its billing class. Both are per-alias and both
+        # are validated against what the host/endpoint actually honours for that alias.
+        "alias_billing",
+        "alias_thinking",
         # How many parallel tasks an alias can serve. The local rig is not uniform any more —
         # qwen4 is configured for 4, swift for 1 — and the operator must be able to change that
         # without hand-editing config.yaml.
@@ -140,6 +254,10 @@ SETTINGS_WRITE_INTENT = {
         # the model first leaves a route pointing a Nous model at Command Code until the second
         # write lands, and a refused second write leaves it there permanently.
         "aux_route",
+        # The aux chain: {task: [alias, ...]} BY NAME. Writing it also resolves the first enabled
+        # hop onto `auxiliary.<task>.{provider, model}` — the pair the HOST actually routes from —
+        # so the chain is live, not a note the UI stores.
+        "aux_chain",
         # R20: compaction model (provider + model) is user-settable, following the aux_route
         # shape. Stored under top-level `auxiliary.compression`.
         "compression_model",
@@ -632,6 +750,26 @@ def _model_refusal(model: str, served: list[str], alias: str,
     return out
 
 
+def _thinking_refusal(alias: str, thinking: str, options: list[str],
+                      provider: Any = "", model: Any = "") -> dict[str, Any]:
+    """The refusal for a thinking level this alias' route will not honour — with the real set.
+
+    A refused level must never be silently coerced: `high` on a qwen4 pack is a different control
+    from `high` on the Codex ladder, and quietly rewriting it would report a setting the operator
+    did not make. When the set is empty the message says the provider ignores the key, which is the
+    one case where there is nothing to choose.
+    """
+    if not options:
+        return {"ok": False,
+                "error": (f"alias {alias!r} takes no thinking setting: provider {provider!r} / model "
+                          f"{model!r} ignores reasoning effort, so a control here would be cosmetic"),
+                "thinking_options": []}
+    return {"ok": False,
+            "error": (f"thinking {thinking!r} is not honoured by alias {alias!r} "
+                      f"({provider}/{model}). Allowed, in order: {', '.join(options)}."),
+            "thinking_options": list(options)}
+
+
 def read_settings() -> dict[str, Any]:
     """Effective orchestration settings, read from config.yaml with the plugin's defaults.
 
@@ -701,6 +839,9 @@ def read_settings() -> dict[str, Any]:
             "weekly_allowance": t.get("weekly_allowance"),
             "window_5h_allowance": t.get("window_5h_allowance"),
             "description": str(t.get("description") or ""),
+            # The host's own key for the route's thinking effort. Carried raw and also surfaced as
+            # `thinking` (normalized) + `thinking_options` by `_thinking_row` below.
+            "reasoning_effort": str(t.get("reasoning_effort") or ""),
             "disabled": name in disabled_set,
         })
 
@@ -755,6 +896,31 @@ def read_settings() -> dict[str, Any]:
                 offline[str(k)] = str(v)
 
     models = raw.get("model") if isinstance(raw.get("model"), Mapping) else {}
+    # ROLE CHAINS: primary, secondary, tertiary. `role_chain` is the stored shape; when it is
+    # absent (every config written before this key existed) the chain is DERIVED from the two maps
+    # that config does have — the online intent, then the Basalt-offline fallback — so a legacy file
+    # reports the same two hops the runtime walks instead of an empty chain.
+    stored_role_chain = _read_chain_map(backend, "role_chain")
+    role_chain: dict[str, list[str | None]] = {}
+    for _role in ROLE_NAMES:
+        _chain = stored_role_chain.get(_role) or [online.get(_role), offline.get(_role)]
+        role_chain[_role] = _padded_chain([str(a) for a in _chain if str(a or "").strip()])
+    # What each role would ACTUALLY use right now: a disabled hop is skipped, not offered. Reported
+    # beside the stored intent so the UI can show both without having to re-implement the rule.
+    role_chain_effective = {
+        _role: _first_enabled([h for h in _chain if h], disabled_set)
+        for _role, _chain in role_chain.items()
+    }
+    # AUX CHAINS: same shape, keyed by task. Only tasks with a chain appear: an aux route with no
+    # chain is still configured through `auxiliary.<task>` and must not be shown as a broken one.
+    stored_aux_chain = _read_chain_map(backend, "aux_chain")
+    aux_chain: dict[str, list[str | None]] = {
+        _task: _padded_chain(_hops) for _task, _hops in stored_aux_chain.items()
+    }
+    aux_chain_effective = {
+        _task: _first_enabled([h for h in _hops if h], disabled_set)
+        for _task, _hops in aux_chain.items()
+    }
     # PROBE the rig for what it serves, through the plugin's cached catalogue. Narrow on purpose:
     # only when the config NAMES a Basalt endpoint (see `_explicit_basalt_url`), so a fixture with
     # no endpoint does not silently acquire a dependency on whatever listens on 8081.
@@ -766,6 +932,15 @@ def read_settings() -> dict[str, Any]:
     _comp = _aux_cfg.get("compression") if isinstance(_aux_cfg.get("compression"), Mapping) else {}
     compression_provider = str(_comp.get("provider") or "")
     compression_model = str(_comp.get("model") or "")
+    # THINKING per alias. The value is the host's own route vocabulary (`reasoning_effort`), read
+    # from the same alias entry the router copies onto the route; `thinking_options` is what that
+    # endpoint will actually honour, and is EMPTY where it ignores the setting.
+    def _thinking_row(row: Mapping[str, Any]) -> dict[str, Any]:
+        opts = thinking_options(row.get("provider"), row.get("model"))
+        current = normalize_thinking(row.get("reasoning_effort"))
+        return {"thinking": current, "thinking_options": opts}
+
+    alias_rows = [{**row, **_thinking_row(row)} for row in alias_rows]
     return {
         "config_path": str(_config_path()),
 
@@ -803,6 +978,16 @@ def read_settings() -> dict[str, Any]:
         "free_alias_cap_overflow": str(backend.get("free_alias_cap_overflow") or ""),
         "offline_role_aliases": offline,
         "role_default_aliases": online,
+        # CHAINS, in the shape the UI edits: every role and every aux task present, all three slots
+        # explicit (`null` where unused) so a slot is an empty control rather than a missing one.
+        # `*_effective` is the hop that would be used RIGHT NOW — a disabled alias is skipped there,
+        # not merely greyed — and is `null` when every hop is disabled.
+        "role_chain": role_chain,
+        "role_chain_effective": role_chain_effective,
+        "aux_chain": aux_chain,
+        "aux_chain_effective": aux_chain_effective,
+        # The ordered set the billing control cycles. Exactly the classes the writer validates.
+        "billing_classes": list(BILLING_CLASS_ORDER),
         "escalation_ladder": (backend.get("telemetry") or {}).get("escalation_ladder")
         or DEFAULT_LADDER,
         "escalation": backend.get("escalation") or {},
@@ -812,7 +997,8 @@ def read_settings() -> dict[str, Any]:
         # has no monthly cap or role of its own.
         # Sol is appended only alongside a real ladder: with no config, alias_rows is empty and
         # appending it produced aliases == ['sol'], making every role look dangling.
-        "aliases": (alias_rows + [dict(SOL_ALIAS, disabled=("sol" in disabled_set))]) if alias_rows else [],
+        "aliases": (alias_rows + [dict(SOL_ALIAS, disabled=("sol" in disabled_set),
+                                      **_thinking_row(SOL_ALIAS))]) if alias_rows else [],
         "disabled_aliases": list(disabled_aliases),
         "basalt_health_url": _basalt_url(backend, aliases) or "http://127.0.0.1:8081/v1/models",
         # What the rig ACTUALLY serves. The Config view posts this list with every write, and
@@ -1359,6 +1545,23 @@ def apply_setting(key: str, value: Any,
             aux_all[task] = task_block
             file_cfg["auxiliary"] = aux_all
             block["__aux_handled__"] = True
+            # A chain that names this task describes WHERE it routes, so a direct
+            # provider/model write has to move the chain's head with it or the two disagree.
+            # No alias matches the pair -> the chain can no longer describe this route, so the
+            # task's chain is dropped (and the response says so).
+            if isinstance(block.get("aux_chain"), Mapping):
+                chains = {t: list(h) for t, h in _read_chain_map(block, "aux_chain").items()}
+                if task in chains:
+                    match = next((str(t.get("name")) for t in file_aliases
+                                  if str(t.get("provider") or "") == provider
+                                  and str(t.get("model") or "") == model), "")
+                    if match:
+                        chains[task] = _chain_hops([match] + chains[task][1:])
+                    else:
+                        chains.pop(task, None)
+                        _alias_ops.setdefault("aux_route", {})["chain_cleared"] = task
+                    block["aux_chain"] = {t: list(h) for t, h in sorted(chains.items())}
+                    block["__block_dirty__"] = True
 
         elif key == "compression_model":
             # R20: user-settable compaction model (provider + model). Follows the aux_route
@@ -1391,6 +1594,20 @@ def apply_setting(key: str, value: Any,
             aux_all["compression"] = {"provider": provider, "model": model}
             file_cfg["auxiliary"] = aux_all
             block["__aux_handled__"] = True
+            # Same head-follow rule as aux_route: the chain describes where compaction routes.
+            if isinstance(block.get("aux_chain"), Mapping):
+                chains = {t: list(h) for t, h in _read_chain_map(block, "aux_chain").items()}
+                if "compression" in chains:
+                    match = next((str(t.get("name")) for t in file_aliases
+                                  if str(t.get("provider") or "") == provider
+                                  and str(t.get("model") or "") == model), "")
+                    if match:
+                        chains["compression"] = _chain_hops([match] + chains["compression"][1:])
+                    else:
+                        chains.pop("compression", None)
+                        _alias_ops.setdefault("compression_model", {})["chain_cleared"] = "compression"
+                    block["aux_chain"] = {t: list(h) for t, h in sorted(chains.items())}
+                    block["__block_dirty__"] = True
 
         elif key == "alias_model":
             # Swap the model inside an existing alias, and optionally its provider. The Config UI
@@ -1618,6 +1835,20 @@ def apply_setting(key: str, value: Any,
             for map_key in ("role_default_aliases", "offline_role_aliases"):
                 current = dict(block.get(map_key) or {})
                 block[map_key] = {r: renamed.get(str(v), str(v)) for r, v in current.items()}
+            # The CHAINS name aliases too. Not cascading them left a chain pointing at a name that
+            # no longer exists — the alias is unknown, so the hop is dead and the fallback silently
+            # shrinks. Both chains are renamed, and the aux pairs they resolve onto are rewritten
+            # below (the host reads those, not the chain).
+            if isinstance(block.get("role_chain"), Mapping):
+                _rc = _read_chain_map(block, "role_chain")
+                block["role_chain"] = {
+                    r: [renamed.get(a, a) for a in hops] for r, hops in sorted(_rc.items())
+                }
+            if isinstance(block.get("aux_chain"), Mapping):
+                _ac = _read_chain_map(block, "aux_chain")
+                block["aux_chain"] = {
+                    t: [renamed.get(a, a) for a in hops] for t, hops in sorted(_ac.items())
+                }
             caps = dict(block.get("free_alias_monthly_cap") or {})
             if caps:
                 block["free_alias_monthly_cap"] = {
@@ -1657,6 +1888,26 @@ def apply_setting(key: str, value: Any,
                     renamed.get(str(t), str(t)) for t in tel["escalation_ladder"]
                 ]
                 block["telemetry"] = tel
+
+            # Re-resolve each aux pair from its (renamed) chain. The host routes from the PAIR, so a
+            # rename that only fixed the chain would leave the aux route on the OLD alias' model —
+            # a rename that quietly kept sending approvals to a model nobody chose.
+            _aux_chains = _read_chain_map(block, "aux_chain")
+            if _aux_chains:
+                _aux_all = dict(file_cfg.get("auxiliary") or {})
+                _disabled_now = {str(x).strip() for x in (block.get("disabled_aliases") or [])
+                                 if str(x).strip()}
+                _by_alias = {str(t.get("name")): dict(t) for t in aliases}
+                for _task, _hops in _aux_chains.items():
+                    _chosen = _first_enabled(_hops, _disabled_now) or (_hops[0] if _hops else "")
+                    _row = _by_alias.get(str(_chosen or "")) or {}
+                    if _row.get("provider") and _row.get("model"):
+                        _aux_all[_task] = {**dict(_aux_all.get(_task) or {}),
+                                           "provider": str(_row["provider"]),
+                                           "model": str(_row["model"])}
+                file_cfg["auxiliary"] = _aux_all
+                block["__aux_handled__"] = True
+                block["__block_dirty__"] = True
 
             # Carry the QUOTA USAGE across with the name, or a rename launders an exhausted cap.
             #
@@ -1778,6 +2029,358 @@ def apply_setting(key: str, value: Any,
                 _alias_ops["route_disable"].update(
                     {"alias": _one["alias"], "before": _one["before"], "after": _one["after"]})
 
+        elif key == "alias_add":
+            # CREATE a route. It lands in the SAME list `alias_model` edits (`aliases`, or the legacy
+            # `tiers` this file already uses), so the next payload's `data.config.aliases` carries it
+            # and every dropdown that reads that one list shows it. Validation is `alias_model`'s:
+            # a local id is checked against the live catalogue, and an unverifiable one is accepted
+            # WITH a warning rather than refused (see the alias_model note above).
+            if not isinstance(value, Mapping):
+                return {"ok": False,
+                        "error": "alias_add must be an object {alias, provider, model, billing?, vision?, thinking?}"}
+            name = str(value.get("alias") or value.get("name") or "").strip()
+            if not name:
+                return {"ok": False, "error": "alias_add needs an alias name"}
+            # A new alias must not collide with an existing one, INCLUDING under a retired spelling
+            # (`local` is qwen4): two entries would be the same route with two identities.
+            _existing = {n.lower() for n in alias_names}
+            _canonical_name = LEGACY_ALIAS_NAMES.get(name.lower(), name.lower())
+            if name.lower() in _existing or _canonical_name in _existing:
+                return {"ok": False, "error": f"alias {name!r} already exists",
+                        "configured": sorted(alias_names)}
+            provider = str(value.get("provider") or "").strip()
+            model = str(value.get("model") or "").strip()
+            if not provider:
+                return {"ok": False, "error": "provider cannot be empty (use 'auto' to inherit)"}
+            if not model:
+                return {"ok": False, "error": "model cannot be empty"}
+            add_billing = ""
+            if value.get("billing") not in (None, ""):
+                add_billing = BILLING_ALIASES.get(str(value["billing"]).strip().lower(),
+                                                  str(value["billing"]).strip().lower())
+                if add_billing not in BILLING_CLASSES:
+                    return {"ok": False,
+                            "error": (f"unknown billing class {value.get('billing')!r}; "
+                                      f"use one of: {', '.join(BILLING_CLASSES)}"),
+                            "billing_classes": list(BILLING_CLASSES)}
+            add_vision: bool | None = None
+            if value.get("vision") not in (None, ""):
+                add_vision, bad = _strict_bool(value.get("vision"))
+                if add_vision is None:
+                    return {"ok": False, "error": f"vision for alias {name!r} is not a boolean: {bad}"}
+            add_thinking = ""
+            if value.get("thinking") not in (None, ""):
+                add_thinking = normalize_thinking(value.get("thinking"))
+                _opts = thinking_options(provider, model)
+                if add_thinking not in _opts:
+                    return _thinking_refusal(name, add_thinking, _opts, provider, model)
+            block_alias_key = "aliases" if isinstance(block.get("aliases"), list) and block.get("aliases") \
+                else ("tiers" if isinstance(block.get("tiers"), list) and block.get("tiers") else "aliases")
+            aliases = list(block.get(block_alias_key) or [])
+            # Same probe as alias_model: server first, posted list only as a fallback.
+            posted = [str(m) for m in (payload.get("served_models") or []) if str(m).strip()]
+            probed = _served_models_from_endpoint(_explicit_basalt_url(block, aliases))
+            served = probed or posted
+            served_from = "endpoint" if probed else ("posted" if posted else "none")
+            warning = ""
+            if "basalt" in provider.lower():
+                if served:
+                    if model not in served:
+                        return _model_refusal(model, served, name, served_from)
+                else:
+                    warning = ("could not verify model id against Basalt (its model list is "
+                               "unavailable right now); saved unverified")
+            entry: dict[str, Any] = {"name": name, "provider": provider, "model": model}
+            if add_billing:
+                entry["billing"] = add_billing
+                # Keep the coarse boolean the older readers use in step with the class.
+                entry["paid"] = add_billing not in UNMETERED_CLASSES
+            if add_vision is not None:
+                entry["supports_vision"] = add_vision
+                entry["trust_supports_vision"] = add_vision
+            if add_thinking:
+                entry["reasoning_effort"] = add_thinking
+            aliases.append(entry)
+            block[block_alias_key] = aliases
+            alias_model_meta["served_from"] = served_from if "basalt" in provider.lower() else "none"
+            if warning:
+                alias_model_meta["warning"] = warning
+            alias_model_meta["added"] = entry
+            _alias_ops.setdefault("alias_add", {}).update({"alias": name, "before": None, "after": entry})
+
+        elif key == "alias_remove":
+            # DELETE a route, but only when nothing points at it. Removing one that a role chain or
+            # an aux chain names would leave that chain naming a route that cannot dispatch — silent
+            # misrouting, which is exactly the class of defect this plugin exists to stop. So the
+            # refusal names every referrer and the operator clears them first (or renames).
+            if isinstance(value, Mapping):
+                name = str(value.get("alias") or value.get("name") or "").strip()
+            else:
+                name = str(value or "").strip()
+            if not name:
+                return {"ok": False, "error": "alias_remove needs {alias: name}"}
+            if name not in alias_names:
+                return {"ok": False, "error": f"unknown alias {name!r}",
+                        "configured": sorted(alias_names)}
+            block_alias_key = "aliases" if isinstance(block.get("aliases"), list) and block.get("aliases") \
+                else ("tiers" if isinstance(block.get("tiers"), list) and block.get("tiers") else "aliases")
+            aliases = list(block.get(block_alias_key) or [])
+            online_refs = {r: str(a) for r, a in (block.get("role_default_aliases") or {}).items()}
+            offline_refs = {r: str(a) for r, a in (block.get("offline_role_aliases") or {}).items()}
+            refs: list[str] = []
+            for role, chain in _read_chain_map(block, "role_chain").items():
+                if name in chain:
+                    refs.append(f"role_chain[{role}]")
+            for role, alias_name in online_refs.items():
+                if alias_name == name:
+                    refs.append(f"role_default_aliases[{role}]")
+            for role, alias_name in offline_refs.items():
+                if alias_name == name:
+                    refs.append(f"offline_role_aliases[{role}]")
+            for task, chain in _read_chain_map(block, "aux_chain").items():
+                if name in chain:
+                    refs.append(f"aux_chain[{task}]")
+            # An aux ROUTE also names a provider/model pair, not an alias, so it only references the
+            # alias through the pair the chain resolves onto. Compare the pair to the entry.
+            target = next((dict(t) for t in aliases if str(t.get("name")) == name), {})
+            for task, cfg in (file_cfg.get("auxiliary") or {}).items():
+                if not isinstance(cfg, Mapping):
+                    continue
+                if (str(cfg.get("provider") or "") == str(target.get("provider") or "")
+                        and str(cfg.get("model") or "") == str(target.get("model") or "")):
+                    refs.append(f"auxiliary.{task}")
+            if str(block.get("default_alias") or "") == name:
+                refs.append("default_alias")
+            if str(block.get("free_alias_cap_overflow") or "") == name:
+                refs.append("free_alias_cap_overflow")
+            ladder = ((block.get("telemetry") or {}).get("escalation_ladder") or [])
+            if isinstance(ladder, list) and name in [str(x) for x in ladder]:
+                refs.append("telemetry.escalation_ladder")
+            if refs:
+                return {"ok": False,
+                        "error": (f"refusing to remove {name!r}: it is still referenced by "
+                                  f"{', '.join(sorted(set(refs)))}"),
+                        "referenced_by": sorted(set(refs))}
+            removed = next((dict(t) for t in aliases if str(t.get("name")) == name), {})
+            block[block_alias_key] = [t for t in aliases if str(t.get("name")) != name]
+            # The disable list and the free-alias quota KEY off the alias name. Left behind, a stale
+            # disable would resurrect on a re-add (the name comes back switched off) and a stale cap
+            # would come back already spent. Drop them with the alias.
+            if isinstance(block.get("disabled_aliases"), list):
+                block["disabled_aliases"] = [x for x in block["disabled_aliases"] if str(x) != name]
+            for _map_key in ("free_alias_monthly_cap", "free_alias_cap_period"):
+                if isinstance(block.get(_map_key), Mapping) and name in block[_map_key]:
+                    _m = dict(block[_map_key])
+                    _m.pop(name, None)
+                    block[_map_key] = _m
+            _alias_ops.setdefault("alias_remove", {}).update(
+                {"alias": name, "before": removed, "after": None})
+
+        elif key == "alias_billing":
+            # The billing CLASS of one alias: the ordered set the UI cycles is `billing_classes`.
+            # Validated STRICTLY against BILLING_CLASSES (plus the one retired spelling "free"),
+            # never normalized: `normalize_billing` maps an unknown value to "metered" so a report
+            # cannot call paid work free, but a WRITE must not silently turn a typo into a class the
+            # operator did not choose.
+            if not isinstance(value, Mapping):
+                return {"ok": False, "error": "alias_billing must be an object {alias, billing}"}
+            name = str(value.get("alias") or "").strip()
+            if not name:
+                return {"ok": False, "error": "alias_billing needs an alias name"}
+            requested = BILLING_ALIASES.get(str(value.get("billing") or "").strip().lower(),
+                                            str(value.get("billing") or "").strip().lower())
+            if requested not in BILLING_CLASSES:
+                return {"ok": False,
+                        "error": (f"unknown billing class {value.get('billing')!r}; "
+                                  f"use one of: {', '.join(BILLING_CLASSES)}"),
+                        "billing_classes": list(BILLING_CLASSES)}
+            block_alias_key = "aliases" if isinstance(block.get("aliases"), list) and block.get("aliases") \
+                else ("tiers" if isinstance(block.get("tiers"), list) and block.get("tiers") else "aliases")
+            aliases = list(block.get(block_alias_key) or [])
+            by_name = {str(t.get("name")): i for i, t in enumerate(aliases)}
+            if name not in by_name:
+                return {"ok": False, "error": f"unknown alias {name!r}",
+                        "configured": sorted(by_name)}
+            idx = by_name[name]
+            before_billing = normalize_billing(aliases[idx].get("billing"))
+            aliases[idx] = {**aliases[idx], "billing": requested,
+                            # `paid` is the coarse boolean older readers use; it means "consumes
+                            # SOME allowance", so only unmetered is false.
+                            "paid": requested not in UNMETERED_CLASSES}
+            block[block_alias_key] = aliases
+            _alias_ops.setdefault("alias_billing", {}).update(
+                {"alias": name, "before": before_billing, "after": requested})
+
+        elif key == "alias_thinking":
+            # Per-alias thinking effort, stored on the alias ENTRY as `reasoning_effort` — the key
+            # the host copies onto the delegation route and validates. An empty value CLEARS it back
+            # to the provider's default; anything else must be in this alias' `thinking_options`,
+            # because a level the endpoint ignores (or 400s) is not a setting.
+            if not isinstance(value, Mapping):
+                return {"ok": False, "error": "alias_thinking must be an object {alias, thinking}"}
+            name = str(value.get("alias") or "").strip()
+            if not name:
+                return {"ok": False, "error": "alias_thinking needs an alias name"}
+            block_alias_key = "aliases" if isinstance(block.get("aliases"), list) and block.get("aliases") \
+                else ("tiers" if isinstance(block.get("tiers"), list) and block.get("tiers") else "aliases")
+            aliases = list(block.get(block_alias_key) or [])
+            by_name = {str(t.get("name")): i for i, t in enumerate(aliases)}
+            if name not in by_name:
+                return {"ok": False, "error": f"unknown alias {name!r}",
+                        "configured": sorted(by_name)}
+            idx = by_name[name]
+            entry = dict(aliases[idx])
+            opts = thinking_options(entry.get("provider"), entry.get("model"))
+            if not opts:
+                return {"ok": False,
+                        "error": (f"alias {name!r} does not take a thinking setting: provider "
+                                  f"{entry.get('provider')!r} model {entry.get('model')!r} ignores "
+                                  f"it, so the control would be cosmetic"),
+                        "thinking_options": []}
+            wanted = normalize_thinking(value.get("thinking"))
+            if wanted and wanted not in opts:
+                return _thinking_refusal(name, wanted, opts, entry.get("provider"), entry.get("model"))
+            before_thinking = normalize_thinking(entry.get("reasoning_effort"))
+            if wanted:
+                entry["reasoning_effort"] = wanted
+            else:
+                entry.pop("reasoning_effort", None)
+            aliases[idx] = entry
+            block[block_alias_key] = aliases
+            _alias_ops.setdefault("alias_thinking", {}).update(
+                {"alias": name, "before": before_thinking, "after": wanted})
+
+        elif key == "role_chain":
+            # {role: [alias, ...]} with 1..3 hops. BACK-COMPAT IS THE POINT OF THIS BRANCH: the two
+            # legacy keys are rewritten from the chain on every save, so an older reader (and the
+            # dispatcher, which only reads those two) keeps working. The chain itself is stored as
+            # intent — unused slots are simply absent, never `null`.
+            if not isinstance(value, Mapping):
+                return {"ok": False, "error": "role_chain must be an object {role: [alias, ...]}"}
+            # Start from the CURRENT chain so a one-role save cannot wipe the others (the same
+            # partial-save defect the caps and role maps were fixed for).
+            current_chains = _read_chain_map(block, "role_chain")
+            if not current_chains:
+                for _role in ROLE_NAMES:
+                    _derived = [str(block.get("role_default_aliases", {}).get(_role) or "").strip(),
+                                str(block.get("offline_role_aliases", {}).get(_role) or "").strip()]
+                    _derived = [a for a in _derived if a]
+                    if _derived:
+                        current_chains[_role] = _derived
+            updates: dict[str, list[str]] = {}
+            for role, spec in value.items():
+                r = str(role).strip()
+                if r not in ROLE_NAMES:
+                    return {"ok": False, "error": f"unknown role {r!r}",
+                            "valid_roles": list(ROLE_NAMES)}
+                hops = _chain_hops(spec)
+                if not hops:
+                    # An empty chain is "no explicit intent": drop the role rather than store [].
+                    updates[r] = []
+                    continue
+                unknown = [a for a in hops if a not in alias_names]
+                if unknown:
+                    return {"ok": False,
+                            "error": f"unknown alias(es) {unknown} for role {r!r}",
+                            "configured": sorted(alias_names)}
+                updates[r] = hops
+            for role, hops in updates.items():
+                if hops:
+                    current_chains[role] = hops
+                else:
+                    current_chains.pop(role, None)
+            block["role_chain"] = {r: list(h) for r, h in sorted(current_chains.items())}
+            # Legacy keys, resolved through the DISABLE list: a disabled primary must not be the
+            # alias written as the route, or an older reader would keep choosing it.
+            disabled_now = {str(x).strip() for x in (block.get("disabled_aliases") or []) if str(x).strip()}
+            online_map = dict(block.get("role_default_aliases") or {})
+            offline_map = dict(block.get("offline_role_aliases") or {})
+            for role in updates:
+                chain = current_chains.get(role) or []
+                live = [a for a in chain if a not in disabled_now] or list(chain)
+                if live:
+                    online_map[role] = live[0]
+                    if len(live) > 1:
+                        offline_map[role] = live[1]
+                    else:
+                        offline_map.pop(role, None)
+                else:
+                    online_map.pop(role, None)
+                    offline_map.pop(role, None)
+            block["role_default_aliases"] = online_map
+            block["offline_role_aliases"] = offline_map
+            _alias_ops.setdefault("role_chain", {}).update(
+                {"before": None, "after": {r: list(h) for r, h in sorted(current_chains.items())},
+                 "roles": sorted(updates)})
+
+        elif key == "aux_chain":
+            # {task: [alias, ...]} BY NAME, 1..3 hops. The HOST routes aux work from
+            # `auxiliary.<task>.{provider, model}`, so this branch RESOLVES the first enabled hop
+            # through the alias table and writes that pair top-level — the chain is live, and a
+            # disabled alias is skipped rather than stored as a route that cannot run.
+            if not isinstance(value, Mapping):
+                return {"ok": False, "error": "aux_chain must be an object {task: [alias, ...]}"}
+            known_tasks = [a[0] for a in AUX_ROUTES]
+            merged = _read_chain_map(block, "aux_chain")
+            updates: dict[str, list[str]] = {}
+            for task, spec in value.items():
+                name = _AUX_RENAMES.get(str(task), str(task))
+                if name not in known_tasks:
+                    return {"ok": False, "error": f"unknown auxiliary task {name!r}",
+                            "known": known_tasks}
+                hops = _chain_hops(spec)
+                if not hops:
+                    updates[name] = []
+                    continue
+                unknown = [a for a in hops if a not in alias_names]
+                if unknown:
+                    return {"ok": False,
+                            "error": f"unknown alias(es) {unknown} for aux task {name!r}",
+                            "configured": sorted(alias_names)}
+                # Every hop disabled means the route would be dead on arrival. Refuse and say which
+                # aliases are disabled, rather than writing a pair the router cannot use.
+                disabled_now = {str(x).strip() for x in (block.get("disabled_aliases") or [])
+                                if str(x).strip()}
+                if not [a for a in hops if a not in disabled_now]:
+                    return {"ok": False,
+                            "error": (f"every alias in the {name!r} chain is disabled "
+                                      f"({', '.join(hops)}); re-enable one or name another"),
+                            "disabled_aliases": sorted(disabled_now)}
+                updates[name] = hops
+            for task, hops in updates.items():
+                if hops:
+                    merged[task] = hops
+                else:
+                    merged.pop(task, None)
+            block["aux_chain"] = {t: list(h) for t, h in sorted(merged.items())}
+            # WRITE-THROUGH to the pair the host reads. Built from the alias table, atomically per
+            # task (provider+model in one mapping) for the same reason `aux_route` does it.
+            aux_all = dict(file_cfg.get("auxiliary") or {})
+            disabled_now = {str(x).strip() for x in (block.get("disabled_aliases") or [])
+                            if str(x).strip()}
+            by_alias = {str(t.get("name")): dict(t) for t in file_aliases}
+            resolved_out: dict[str, dict[str, str]] = {}
+            for task, hops in updates.items():
+                if not hops:
+                    continue
+                chosen = _first_enabled(hops, disabled_now)
+                row = by_alias.get(str(chosen or "")) or {}
+                provider = str(row.get("provider") or "").strip()
+                model = str(row.get("model") or "").strip()
+                if not provider or not model:
+                    return {"ok": False,
+                            "error": (f"cannot resolve aux task {task!r}: alias {chosen!r} has no "
+                                      f"provider/model")}
+                aux_all[task] = {**dict(aux_all.get(task) or {}),
+                                 "provider": provider, "model": model}
+                resolved_out[task] = {"alias": str(chosen), "provider": provider, "model": model}
+            file_cfg["auxiliary"] = aux_all
+            block["__aux_handled__"] = True
+            block["__block_dirty__"] = True
+            _alias_ops.setdefault("aux_chain", {}).update(
+                {"before": None, "after": {t: list(h) for t, h in sorted(merged.items())},
+                 "resolved": resolved_out})
+
         elif key == "alias_assignment":
             # Which alias each ROLE dispatches to. Two payload shapes are accepted:
             #   {"role": alias} — the displayed pair is (alias, alias): the legacy shape.
@@ -1842,6 +2445,20 @@ def apply_setting(key: str, value: Any,
                     offline_map.pop(r, None)
             block["role_default_aliases"] = online_map
             block["offline_role_aliases"] = offline_map
+            # KEEP THE CHAIN IN STEP. A legacy caller writes the two maps; if a `role_chain` also
+            # exists the dispatcher/UI reads THAT, so a legacy save would appear to do nothing. The
+            # chain's first two hops follow the pair; a third hop is preserved (this write cannot
+            # express it). Only an EXISTING chain is touched — a legacy config stays legacy-shaped.
+            if isinstance(block.get("role_chain"), Mapping):
+                chains = {r: list(h) for r, h in _read_chain_map(block, "role_chain").items()}
+                for role in value:
+                    r = str(role)
+                    hops = [online_map.get(r), offline_map.get(r)]
+                    tail = chains.get(r, [])[2:]
+                    chains[r] = _chain_hops([h for h in hops if h] + tail)
+                    if not chains[r]:
+                        chains.pop(r, None)
+                block["role_chain"] = {r: list(h) for r, h in sorted(chains.items())}
 
         elif key == "alias_channels":
             # How many PARALLEL tasks this alias can serve. The user asked to be able to change it
@@ -1919,8 +2536,16 @@ def apply_setting(key: str, value: Any,
             block["telemetry"] = telemetry
 
         # Read-modify-write of the TEXT is intentional: only the affected block changes.
+        # An aux write touches the TOP-LEVEL `auxiliary:` section, which the orchestrate splice
+        # cannot reach — and a chain write (or a rename) ALSO changes the orchestrate block. Doing
+        # only one of the two dropped the other on the floor, which is how an `aux_chain` write
+        # reported success while the file kept no chain at all. So both are applied, in order, to
+        # the same text.
+        block_dirty = bool(block.pop("__block_dirty__", False))
         if block.pop("__aux_handled__", False):
             new_raw = _splice_top_level_map(raw, "auxiliary", dict(file_cfg.get("auxiliary") or {}))
+            if block_dirty:
+                new_raw = _splice_orchestrate_block(new_raw, block)
         else:
             new_raw = _splice_orchestrate_block(raw, block)
         # Verify before writing. A splice that drops unrelated keys must never reach disk.
@@ -1946,7 +2571,7 @@ def apply_setting(key: str, value: Any,
         }
         # Alias-model provenance rides on the response so a caller can distinguish a live-verified
         # save from one accepted unverified, instead of inferring it from the absence of an error.
-        if key == "alias_model" and alias_model_meta:
+        if key in ("alias_model", "alias_add") and alias_model_meta:
             out.update(alias_model_meta)
         # A transition for a key that is an OPERATION rather than a config key. `before`/`after`
         # above come from `block.get(key)`, which is None for these, so without this the UI can
@@ -3306,7 +3931,8 @@ def _rate_limit_cooldowns() -> list[dict[str, Any]]:
 
 def _aux_routes(config: Mapping[str, Any] | None,
                 ledger: Iterable[Mapping[str, Any]] = (),
-                telemetry_rows: Iterable[Mapping[str, Any]] = ()) -> list[dict[str, Any]]:
+                telemetry_rows: Iterable[Mapping[str, Any]] = (),
+                settings: Mapping[str, Any] | None = None) -> list[dict[str, Any]]:
     """Every auxiliary route with its configured provider/model and its observed call count.
 
     These ran invisibly before: `auxiliary.compression` shipped as ``provider: auto`` with an empty
@@ -3358,11 +3984,29 @@ def _aux_routes(config: Mapping[str, Any] | None,
             last[task_name] = {"model": model_seen}
 
     out: list[dict[str, Any]] = []
+    # Chain resolution. The HOST routes from `auxiliary.<task>.{provider, model}`; when the config
+    # also carries an `aux_chain` for the task, THAT is the intent and the first ENABLED hop is the
+    # alias in force. Resolving here keeps the panel honest even if the pair was hand-edited, and a
+    # disabled hop is skipped rather than shown as the route.
+    _alias_rows = {str(a.get("name")): a for a in (settings.get("aliases") or [])
+                   if isinstance(a, Mapping)} if settings else {}
+    _chains = {t: _chain_hops(h) for t, h in ((settings.get("aux_chain") or {}).items())} if settings else {}
+    _disabled = {str(x) for x in (settings.get("disabled_aliases") or [])} if settings else set()
     for task, label, purpose in AUX_ROUTES:
         block = dict(cfg.get(task) or cfg.get(
             next((k for k, v in _AUX_RENAMES.items() if v == task), ""), {}) or {})
         provider = str(block.get("provider") or "")
         model = str(block.get("model") or "")
+        chain = _chains.get(task) or []
+        resolved_alias = ""
+        if chain:
+            # Prefer the first ENABLED hop; fall back to the head so a wholly disabled chain still
+            # names what was asked for instead of rendering the row blank.
+            resolved_alias = _first_enabled(chain, _disabled) or chain[0]
+            row = _alias_rows.get(resolved_alias) or {}
+            if row.get("provider") and row.get("model"):
+                provider = str(row["provider"])
+                model = str(row["model"])
         out.append({
             "task": task,
             "label": label,
@@ -3375,6 +4019,10 @@ def _aux_routes(config: Mapping[str, Any] | None,
             "calls": int(seen.get(task, 0)),
             "last_model": str((last.get(task) or {}).get("model") or ""),
             "configured": bool(block),
+            # The chain AS STORED, and the alias that would actually serve it now.
+            "chain": list(chain),
+            "resolved_alias": resolved_alias or None,
+            "effective_alias": _first_enabled(chain, _disabled) if chain else None,
         })
     return out
 
@@ -3781,7 +4429,7 @@ def overview(basalt_online: bool | None = None,
             "basalt": basalt,
         },
         "roles": _role_matrix(ledger, settings, basalt_online),
-        "aux_routes": _aux_routes(read_auxiliary_config(), ledger, read_telemetry()),
+        "aux_routes": _aux_routes(read_auxiliary_config(), ledger, read_telemetry(), settings),
         "rate_limit_cooldowns": _rate_limit_cooldowns(),
         "dispatches": _dispatches(ledger),
         "role_intent_state": ("online" if basalt_online is True else

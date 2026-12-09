@@ -94,19 +94,39 @@ const data =
     // (abbreviated, e.g. 524.3k). Without them the cell shows an em dash and the endpoint-rendering
     // regression test has nothing to look at.
     aliases: [{name:'qwen4',provider:'custom:basalt',billing:'unmetered',
-               context_length:524288,context_source:'endpoint'},
+               context_length:524288,context_source:'endpoint',
+               // The local rig ignores thinking: an EMPTY set must render n/a, not a dead button.
+               thinking_options:[]},
             {name:'swift',provider:'custom:basalt',billing:'unmetered',
-               context_length:262144,context_source:'endpoint'},
+               context_length:262144,context_source:'endpoint',thinking_options:[]},
             {name:'flint',provider:'commandcode',billing:'request_cap',
-               context_length:262144,context_source:'endpoint'},
+               context_length:262144,context_source:'endpoint',
+               thinking:'medium',thinking_options:['off','low','medium','high']},
             {name:'beam',provider:'commandcode',billing:'request_cap',disabled:true,
-               context_length:1048576,context_source:'endpoint'},
+               context_length:1048576,context_source:'endpoint',
+               thinking:'high',thinking_options:['off','low','medium','high']},
             {name:'solar',provider:'nous',billing:'usage_cap',
-               context_length:524288,context_source:'endpoint'},
+               context_length:524288,context_source:'endpoint',
+               thinking:'low',thinking_options:['low','medium']},
             {name:'deepseek',provider:'commandcode',billing:'metered',
-               context_length:1048576,context_source:'endpoint'},
+               context_length:1048576,context_source:'endpoint',
+               thinking:'medium',thinking_options:['off','low','medium','high']},
             {name:'sol',provider:'openai-codex',billing:'plan',
-               context_length:1050000,context_source:'endpoint'}],
+               context_length:1050000,context_source:'endpoint',
+               thinking:'high',thinking_options:['low','medium','high']}],
+    // The ordered set the billing control cycles. Raw tokens; the UI must render Human labels.
+    billing_classes: ['unmetered','request_cap','usage_cap','metered','plan'],
+    // Ordered chains: primary, secondary, tertiary with null for an unused slot.
+    role_chain: {
+      scout: ['qwen4','flint',null], worker: ['qwen4','flint',null],
+      coder: ['qwen4','beam',null], thinker: ['beam','deepseek',null],
+      specialist: ['deepseek','beam',null], reviewer: ['deepseek','beam',null],
+    },
+    aux_chain: {
+      approval: ['deepseek',null,null], compression: ['flint','beam',null],
+      judge_sol: ['sol','deepseek',null], judge_fallback: ['deepseek',null,null],
+      vision: ['deepseek',null,null], title_generation: ['flint',null,null],
+    },
     // One alias explicitly disabled, so the Status column renders "Disabled" somewhere. The suite
     // asserts that the disabled STATE is visible; a fixture with every row enabled cannot show it.
     disabled_aliases: ['beam'],

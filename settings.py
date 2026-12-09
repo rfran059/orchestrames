@@ -174,6 +174,102 @@ def normalize_billing(value: Any) -> str:
     cls = BILLING_ALIASES.get(cls, cls)
     return cls if cls in BILLING_CLASSES else "metered"
 
+# ---------------------------------------------------------------------------- roles / chains
+#: The dispatchable roles. Each gets a CHAIN (primary, secondary, tertiary) rather than the two
+#: fixed hops the file used to hold. `judge` is deliberately absent: it is a single-shot aux route,
+#: not a role a child is dispatched into.
+ROLES: tuple[str, ...] = ("scout", "worker", "coder", "thinker", "specialist", "reviewer")
+
+#: A chain is 1..3 hops. Three is the ceiling the router can honour (primary, fallback, last
+#: resort); a longer list would promise depths nothing walks.
+CHAIN_MAX_HOPS: int = 3
+
+
+# ------------------------------------------------------------------------------------ thinking
+# Per-alias thinking effort. THE HOST HONOURS EXACTLY ONE SHAPE: a delegation route carries
+# `reasoning_effort`, `agent.subagents.routes._check_backend_effort` validates it with
+# `parse_reasoning_effort` (an unknown value REFUSES the task, it does not fall back), and
+# `_child_reasoning` gives it precedence over `delegation.reasoning_effort` and over the parent's
+# level. So the value lives ON THE ALIAS ENTRY — `delegation.backends.orchestrate.
+# aliases[].reasoning_effort`, the same entry as model/provider — not in a plugin-private map that
+# nothing reads.
+#
+# `agent.reasoning_overrides` (per MODEL) is NOT the right key here: the host only consults it for
+# the main model and aux calls. A delegation child's route effort is `route.get("reasoning_effort")`
+# and falls back to `delegation.reasoning_effort` (then the parent) when absent, so a per-model
+# override would never be read for a child on an alias.
+#
+# The allowed values are per provider class, established against the endpoints themselves rather
+# than assumed:
+#
+#   local Basalt (`custom:basalt`, chat endpoint at 127.0.0.1:8081) — HONOURED. Rendered through
+#   Basalt 0.7.0's `/apply-template` (no generation, no slot) one level at a time:
+#       qwen4 packs   none -> thinking closed; low/high/xhigh render their own instruction turn;
+#                     `medium` renders as HIGH and `max` as XHIGH, so offering either would present
+#                     a control that does nothing. (Encoder's own set: xhigh/high/low/off.)
+#       Swift 1.5 packs (Qwen template)  none/low/medium/xhigh; `high` and `max` render as xhigh,
+#                     and UNSET renders xhigh — so `medium` (no instruction turn at all) is the only
+#                     neutral level.
+#
+#   Command Code relay (`commandcode`) — HONOURED, and STRICT: the relay answers
+#   `reasoning_effort: "ultra"` with HTTP 400 naming `off|low|medium|high|xhigh|max`. It has no
+#   "none", so no disable level is offered for that class (Hermes' disable form is a different body).
+#
+#   `openai-codex` (gpt-6.2-sol) — HONOURED. gpt-6.2 is on the Astra ladder
+#   (`agent.reasoning_effort.CODEX_ASTRA_EFFORTS`): low/medium/high/xhigh/max; `none` and `minimal`
+#   400 on that model.
+#
+#   anything else — [] on purpose. The host ignores the key for a provider with no declared set, so
+#   a control there would be cosmetic. An empty list is the honest answer, not a default.
+THINKING_OPTIONS_LOCAL_QWEN4: tuple[str, ...] = ("none", "low", "high", "xhigh")
+THINKING_OPTIONS_LOCAL_QWEN: tuple[str, ...] = ("none", "low", "medium", "xhigh")
+THINKING_OPTIONS_COMMANDCODE: tuple[str, ...] = ("low", "medium", "high", "xhigh", "max")
+THINKING_OPTIONS_CODEX: tuple[str, ...] = ("low", "medium", "high", "xhigh", "max")
+
+#: Words that mean "thinking off" on a route. Hermes' own parser accepts all three
+#: (`hermes_constants.parse_reasoning_effort`), and Basalt's encoder calls the same state "off".
+THINKING_DISABLED_WORDS: frozenset[str] = frozenset({"none", "off", "false", "disabled"})
+
+
+def normalize_thinking(value: Any) -> str:
+    """A thinking setting as the route vocabulary spells it: a lowercased level, or "none".
+
+    Returns "" when nothing is set, so a caller can tell "provider default" from an explicit
+    disable. Only the disable words are rewritten; an unknown level is passed through verbatim so a
+    validator can refuse it rather than silently coercing it to something the operator did not pick.
+    """
+    text = str(value if value is not None else "").strip().lower()
+    if not text:
+        return ""
+    if text in THINKING_DISABLED_WORDS:
+        return "none"
+    return text
+
+
+def thinking_options(provider: Any, model: Any) -> list[str]:
+    """The thinking levels THIS alias' route will actually honour, in the order to cycle them.
+
+    Empty means the provider ignores the key for this model, so the control must not be shown —
+    exposing a level the endpoint discards is the cosmetic-control failure this function exists to
+    prevent. See the tables above for the evidence behind each class.
+    """
+    prov = str(provider or "").strip().lower()
+    name = str(model or "").strip().lower()
+    bare = name.rsplit("/", 1)[-1]
+    if prov == BASALT_PROVIDER or prov.startswith("custom:basalt"):
+        if bare.startswith("qwen4"):
+            return list(THINKING_OPTIONS_LOCAL_QWEN4)
+        if bare.startswith(("swift15", "swift-", "swift1")):
+            return list(THINKING_OPTIONS_LOCAL_QWEN)
+        return []
+    if prov == "openai-codex":
+        return list(THINKING_OPTIONS_CODEX)
+    if prov in {"commandcode", "commandcode-anthropic"}:
+        # Free/plan models on the relay share its request schema; the vocabulary is the relay's.
+        return list(THINKING_OPTIONS_COMMANDCODE)
+    return []
+
+
 DEFAULT_BILLING: dict[str, str] = {
     str(t["name"]): normalize_billing(t.get("billing") or "unmetered") for t in DEFAULT_ALIASES
 }
@@ -559,6 +655,14 @@ class OrchestrateSettings:
     pass_context_length_in_route: bool = False
     aliases: list[dict[str, Any]] = field(default_factory=lambda: [dict(t) for t in DEFAULT_ALIASES])
     role_default_aliases: dict[str, str] = field(default_factory=lambda: dict(ROLE_DEFAULT_ALIASES))
+    #: role -> [alias, ...] (1..3). Stored as `role_chain`; when absent the role's chain IS the
+    #: legacy pair (primary from role_default_aliases, then the Basalt-offline fallback), which is
+    #: what the router walks today. `role_chain_for` is the one reader of that rule.
+    role_chain: dict[str, list[str]] = field(default_factory=dict)
+    #: aux task -> [alias, ...] (1..3), BY NAME. The host routes aux work from
+    #: `auxiliary.<task>.{provider, model}`, so a chain is only an intent until the write path
+    #: resolves its first enabled hop onto that pair. Kept here so the file has ONE spelling.
+    aux_chain: dict[str, list[str]] = field(default_factory=dict)
     # Per-route disable toggles (model layer). A alias listed here is treated as unavailable by
     # routing: never dispatched, never charged, and the ladder falls through to the next candidate.
     # Stored as a list so the YAML stays human-editable; membership goes through disabled_alias_set().
@@ -649,6 +753,20 @@ class OrchestrateSettings:
             for x in (self.disabled_aliases or [])
             if str(x).strip()
         }
+
+    def role_chain_for(self, role: str) -> list[str]:
+        """The role's chain: the stored `role_chain`, else the two legacy hops.
+
+        One reader for the back-compat rule. When `role_chain` is absent the chain is exactly
+        [role_default_aliases[role], offline_role_aliases[role]] — the pair the router walks today —
+        so an older file reports the same intent a newer one stores explicitly.
+        """
+        chain = [str(a).strip() for a in (self.role_chain.get(str(role)) or []) if str(a or "").strip()]
+        if chain:
+            return chain[:CHAIN_MAX_HOPS]
+        primary = str(self.role_default_aliases.get(str(role)) or "").strip()
+        offline = str(self.offline_role_aliases.get(str(role)) or "").strip()
+        return [a for a in (primary, offline) if a][:CHAIN_MAX_HOPS]
 
     def basalt_alias_names(self) -> list[str]:
         """Every configured alias served by the local Basalt endpoint.
@@ -1333,6 +1451,20 @@ def load_settings(raw_config: Any = None) -> OrchestrateSettings:
         for k, v in block["role_default_aliases"].items():
             merged[str(k)] = str(v)
         s.role_default_aliases = merged
+
+    # Chains are stored BY NAME, so they need no alias resolution here — the dispatcher and the
+    # write-through resolver both read the alias table themselves. A malformed chain is dropped
+    # rather than guessed at: an empty role falls back to the legacy pair, which is a real answer.
+    for _chain_key in ("role_chain", "aux_chain"):
+        _raw_chains = block.get(_chain_key)
+        if isinstance(_raw_chains, dict):
+            _clean: dict[str, list[str]] = {}
+            for _name, _chain in _raw_chains.items():
+                _hops = _chain if isinstance(_chain, (list, tuple)) else [_chain]
+                _items = [str(h).strip() for h in _hops if str(h or "").strip()]
+                if _items:
+                    _clean[str(_name)] = _items[:CHAIN_MAX_HOPS]
+            setattr(s, _chain_key, _clean)
 
     if isinstance(block.get("free_alias_monthly_cap"), dict):
         # START from the defaults and MERGE. Replacing the whole map dropped every alias the

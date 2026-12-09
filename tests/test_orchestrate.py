@@ -1235,6 +1235,52 @@ class TestDashboardAggregate(unittest.TestCase):
         self.assertFalse(agg.apply_setting("alias_assignment", {"sysadmin": "beam"})["ok"])
         self.assertFalse(agg.apply_setting("alias_assignment", {"coder": "ghost"})["ok"])
 
+    def test_the_writer_still_accepts_every_legacy_intent(self) -> None:
+        """The OTHER half of the routing contract: the old write intents must keep working.
+
+        The Config page now writes `role_chain` / `aux_chain`, and the page-side guards forbid a
+        duplicate control for the legacy intents. That is only safe while the settings writer keeps
+        ACCEPTING the legacy intents — an older caller, a saved script or a stale client still sends
+        `alias_assignment`, `offline_role_aliases`, `aux_route` and `compression_model`. If a rework
+        drops one, those callers fail while the page looks perfectly healthy, which is the silent
+        half-break this test exists to catch.
+
+        So this pins acceptance AND the legacy keys each write must produce.
+        """
+        import yaml
+        agg = self._agg()
+        cfg = self._writable_config()
+
+        role = agg.apply_setting("alias_assignment", {"thinker": "beam"})
+        self.assertTrue(role["ok"], role)
+        offline_only = agg.apply_setting("offline_role_aliases", {"coder": "flint"})
+        self.assertTrue(offline_only["ok"], offline_only)
+        aux = agg.apply_setting("aux_route", {"task": "approval", "provider": "commandcode",
+                                              "model": "deepseek/deepseek-v4.1-flash"})
+        self.assertTrue(aux["ok"], aux)
+        compression = agg.apply_setting("compression_model",
+                                        {"provider": "commandcode",
+                                         "model": "deepseek/deepseek-v4.1-flash"})
+        self.assertTrue(compression["ok"], compression)
+
+        raw = yaml.safe_load(cfg.read_text(encoding="utf-8"))
+        block = raw["delegation"]["backends"]["orchestrate"]
+        # `alias_assignment` still writes BOTH legacy role maps in step, as it always did.
+        self.assertEqual(block["role_default_aliases"]["thinker"], "beam")
+        self.assertEqual(block["offline_role_aliases"]["thinker"], "beam")
+        # `offline_role_aliases` still sets just the offline hop (and leaves the online one alone).
+        self.assertEqual(block["offline_role_aliases"]["coder"], "flint")
+        # Both provider/model intents still land in the TOP-LEVEL `auxiliary.<task>` block the host
+        # actually routes from — not inside the orchestrate block.
+        self.assertEqual(raw["auxiliary"]["approval"],
+                         {"provider": "commandcode", "model": "deepseek/deepseek-v4.1-flash"})
+        self.assertEqual(raw["auxiliary"]["compression"],
+                         {"provider": "commandcode", "model": "deepseek/deepseek-v4.1-flash"})
+        # And a legacy write must not invent a chain: an older caller's config stays legacy-shaped,
+        # or the two halves would disagree about which shape is authoritative.
+        self.assertFalse(block.get("role_chain"))
+        self.assertFalse(block.get("aux_chain"))
+
     def test_role_and_model_edits_preserve_every_top_level_key(self) -> None:
         """A write may not drop unrelated config. A whole-file dump once lost 22 top-level keys."""
         import yaml
@@ -1428,7 +1474,32 @@ class TestDashboardAggregate(unittest.TestCase):
             if re.match(r"\s*,\s*[\w.\[\]]+\s*,", tail):
                 tabulated.add(key)
         invoked |= tabulated
-        missing = [k for k in mod.SETTINGS_WRITE_INTENT["editable"] if k not in invoked and k != 'free_alias_monthly_cap']
+        # The routing contract, half one: the operator can change ROLE routing and AUX routing from
+        # this page. The reworked page writes the two CHAIN intents (`role_chain`, `aux_chain`); the
+        # legacy `alias_assignment` / `offline_role_aliases` / `aux_route` intents stay writable on
+        # the backend for older callers (the other half of the contract, pinned by
+        # test_the_writer_still_accepts_every_legacy_intent) but must NOT get a second control here:
+        # one routing decision already has one control, and the duplicate pill that used to sit on
+        # this row was exactly that redundancy. So a legacy key counts as covered only when the
+        # chain intent that replaced it is actually saved by the UI — if the chain control is ever
+        # rewired away, the legacy key goes missing again and this fails.
+        superseded_by = {
+            "alias_assignment": "role_chain",
+            "offline_role_aliases": "role_chain",
+            "aux_route": "aux_chain",
+        }
+        for legacy, replacement in superseded_by.items():
+            self.assertIn(legacy, mod.SETTINGS_WRITE_INTENT["editable"],
+                          f"{legacy} stopped being advertised as writable")
+            self.assertIn(replacement, invoked,
+                          f"the UI no longer saves {replacement}, so {legacy} has no control at all")
+            invoked.add(legacy)
+        # One editable key deliberately has no Config-tab control: the free-alias cap is owned by the
+        # Budget view. Requiring it here would force a duplicate, which is exactly what made the page
+        # long. It is still editable, just not from here.
+        budget_owned = {"free_alias_monthly_cap"}
+        missing = [k for k in mod.SETTINGS_WRITE_INTENT["editable"]
+                   if k not in invoked and k not in budget_owned]
         self.assertEqual(missing, [], f"editable but never saved by the UI: {missing}")
 
     def test_alias_name_is_an_input_not_a_label(self) -> None:
@@ -2154,6 +2225,20 @@ class TestDashboardAggregate(unittest.TestCase):
             tail = ui[m.end():m.end() + 90]
             if re.match(r"\s*,\s*[\w.\[\]]+\s*,", tail):
                 invoked.add(m.group(1))
+        # Role routing and aux routing are ONE control each, in their chain form. The legacy
+        # `alias_assignment` / `offline_role_aliases` / `aux_route` intents remain writable on the
+        # backend for older callers, but the page writes `role_chain` / `aux_chain`, so those are the
+        # calls that must exist. Asserting the replacement is present — not just excusing the legacy
+        # key — is what keeps "the operator can change routing from this page" a real contract.
+        superseded_by = {
+            "alias_assignment": "role_chain",
+            "offline_role_aliases": "role_chain",
+            "aux_route": "aux_chain",
+        }
+        for legacy, replacement in superseded_by.items():
+            self.assertIn(replacement, invoked,
+                          f"no save('{replacement}') call renders, so the {legacy} control is gone too")
+            invoked.add(legacy)
         # One editable key deliberately has no Config-tab control: the free-alias cap is owned by the
         # Budget view. Requiring it here would force a duplicate, which is exactly what made the page
         # long. It is still editable, just not from here.

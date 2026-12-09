@@ -93,8 +93,11 @@ class UiNoRawUnderscoreTagsTests(unittest.TestCase):
 
     def test_saved_payloads_use_raw_keys(self) -> None:
         # Config write keys passed to save() must remain raw identifiers, never humanised.
+        # `alias_assignment` / `offline_role_aliases` were replaced by the single `role_chain`
+        # intent (primary/secondary/tertiary); aux routes, billing and thinking are their own keys.
         for key in ("alias_rename", "alias_model", "alias_channels", "alias_vision",
-                    "alias_assignment", "offline_role_aliases", "escalation",
+                    "alias_add", "alias_billing", "alias_thinking",
+                    "role_chain", "aux_chain", "escalation",
                     "free_alias_cap_overflow"):
             self.assertIn(f"'{key}'", self.src,
                           f"raw save key {key!r} missing — payload may have been humanised")

@@ -136,6 +136,11 @@ _BASE_ROUTE_KEYS = (
     # otherwise. Without it a live id and a stale configured one look identical on the route.
     "model_source",
     "configured_model",
+    # Per-alias thinking effort. The HOST reads this key off the route and validates it with
+    # `parse_reasoning_effort` (an unknown level REFUSES the task), so it must travel with the alias
+    # entry rather than living in a plugin-side map nothing consumes. Absent on an alias that never
+    # set it, which keeps every existing fixture's route byte-identical.
+    "reasoning_effort",
 )
 
 
@@ -573,10 +578,18 @@ class OrchestrateDelegationProvider(DelegationProvider):
                 return False
             return not self._is_single_shot_alias(name, aliases, settings)
 
-        if agent_role and agent_role in settings.offline_role_aliases:
-            candidate = settings.offline_role_aliases[agent_role]
-            if _dispatchable(candidate):
-                return candidate
+        if agent_role:
+            # The role's FALLBACK HOPS, in order: the chain's second and third entries. The legacy
+            # maps carry only two hops, so a chain can now name a third — and walking it here is what
+            # makes "tertiary" a route rather than a stored note. For a config with no chain,
+            # `role_chain_for` derives [primary, offline], so this is exactly the old single-candidate
+            # behaviour.
+            fallback_hops = settings.role_chain_for(agent_role)[1:]
+            if not fallback_hops and agent_role in settings.offline_role_aliases:
+                fallback_hops = [settings.offline_role_aliases[agent_role]]
+            for candidate in fallback_hops:
+                if _dispatchable(candidate):
+                    return candidate
         # A role whose default alias is NOT Basalt does not need an offline fallback at all —
         # `specialist`/`reviewer` are already on deepseek. Falling through to local_offline_alias
         # silently DOWNGRADED them to flint whenever Basalt was down, and it did so for every task

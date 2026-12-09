@@ -6,21 +6,30 @@
         "provider": "custom:basalt",
         "billing": "unmetered",
         "context_length": 524288,
-        "context_source": "endpoint"
+        "context_source": "endpoint",
+        "thinking_options": []
       },
       {
         "name": "swift",
         "provider": "custom:basalt",
         "billing": "unmetered",
         "context_length": 262144,
-        "context_source": "endpoint"
+        "context_source": "endpoint",
+        "thinking_options": []
       },
       {
         "name": "flint",
         "provider": "commandcode",
         "billing": "request_cap",
         "context_length": 262144,
-        "context_source": "endpoint"
+        "context_source": "endpoint",
+        "thinking_options": [
+          "off",
+          "low",
+          "medium",
+          "high"
+        ],
+        "thinking": "medium"
       },
       {
         "name": "beam",
@@ -28,28 +37,53 @@
         "billing": "request_cap",
         "disabled": true,
         "context_length": 1048576,
-        "context_source": "endpoint"
+        "context_source": "endpoint",
+        "thinking_options": [
+          "off",
+          "low",
+          "medium",
+          "high"
+        ],
+        "thinking": "high"
       },
       {
         "name": "solar",
         "provider": "nous",
         "billing": "usage_cap",
         "context_length": 524288,
-        "context_source": "endpoint"
+        "context_source": "endpoint",
+        "thinking_options": [
+          "low",
+          "medium"
+        ],
+        "thinking": "low"
       },
       {
         "name": "deepseek",
         "provider": "commandcode",
         "billing": "metered",
         "context_length": 1048576,
-        "context_source": "endpoint"
+        "context_source": "endpoint",
+        "thinking_options": [
+          "off",
+          "low",
+          "medium",
+          "high"
+        ],
+        "thinking": "medium"
       },
       {
         "name": "sol",
         "provider": "openai-codex",
         "billing": "plan",
         "context_length": 1050000,
-        "context_source": "endpoint"
+        "context_source": "endpoint",
+        "thinking_options": [
+          "low",
+          "medium",
+          "high"
+        ],
+        "thinking": "high"
       }
     ],
     "disabled_aliases": [
@@ -131,6 +165,77 @@
     "judge": {
       "alias": "sol",
       "model": "gpt-6.2-sol"
+    },
+    "billing_classes": [
+      "unmetered",
+      "request_cap",
+      "usage_cap",
+      "metered",
+      "plan"
+    ],
+    "role_chain": {
+      "scout": [
+        "qwen4",
+        "flint",
+        null
+      ],
+      "worker": [
+        "qwen4",
+        "flint",
+        null
+      ],
+      "coder": [
+        "qwen4",
+        "beam",
+        null
+      ],
+      "thinker": [
+        "beam",
+        "deepseek",
+        null
+      ],
+      "specialist": [
+        "deepseek",
+        "beam",
+        null
+      ],
+      "reviewer": [
+        "deepseek",
+        "beam",
+        null
+      ]
+    },
+    "aux_chain": {
+      "approval": [
+        "deepseek",
+        null,
+        null
+      ],
+      "compression": [
+        "flint",
+        "beam",
+        null
+      ],
+      "judge_sol": [
+        "sol",
+        "deepseek",
+        null
+      ],
+      "judge_fallback": [
+        "deepseek",
+        null,
+        null
+      ],
+      "vision": [
+        "deepseek",
+        null,
+        null
+      ],
+      "title_generation": [
+        "flint",
+        null,
+        null
+      ]
     }
   },
   "capacity": {
