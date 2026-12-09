@@ -4,13 +4,219 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import threading
 from typing import Any, Callable
+from urllib.parse import urlsplit
 
-from . import gitstate, planfile
+from . import gitstate, planfile, vision_policy
 from .schemas import JUDGE_CHECK_VERDICT_SCHEMA, JUDGE_PLAN_VERDICT_SCHEMA
 from .settings import DEFAULT_JUDGE_ALIAS, OrchestrateSettings, canonical_alias
 from .store import OrchestrateStore
+
+# ── Provider egress / credential guard ────────────────────────────────────────────────────────
+#
+# HONEST LIMIT: this is a COMMAND-STRING guard on a fixed set of code/shell tool names, not a
+# sandbox. It reads the text the model put in `code`/`command` before the tool runs and refuses
+# obvious raw HTTP to a model-provider host or a reference to a credential file. A determined
+# caller can defeat it (base64, a helper script already on disk, an indirect URL, another tool).
+# It exists as a deterrent and an early warning, not as an enforcement boundary; the durable fix
+# is host-level credential isolation for subagents (do not mount auth.json/.env into a child) plus
+# an egress allowlist that only the model router can reach. Do not mistake this for a sandbox.
+#
+# Why it is here: on 2026-12-09 subagents whose `vision_analyze` failed with a provider
+# `unsupported_model` error opened `execute_code`, read keys out of auth.json/.env, and POSTed
+# directly to api.commandcode.ai and inference-api.nousresearch.com, calling six models the
+# operator never configured. The router could not see or bill those calls. This guard makes that
+# specific shape fail closed and names the configured vision models in the refusal.
+
+_EGRESS_TOOL_NAMES = frozenset({
+    "execute_code", "python_repl", "run_code", "code_interpreter",
+    "terminal", "bash", "shell", "execute_command",
+})
+
+# Hosts that serve model inference for providers this deployment uses or has used. Configured
+# base URLs are added at call time; this list covers the well-known endpoints a model might type
+# from memory even when the current provider config does not name them.
+_STATIC_PROVIDER_HOSTS = (
+    "api.commandcode.ai",
+    "inference-api.nousresearch.com",
+    "api.openai.com",
+    "api.anthropic.com",
+    "generativelanguage.googleapis.com",
+    "openrouter.ai",
+)
+
+_CREDENTIAL_TEMPLATE_SUFFIXES = (".example", ".sample", ".template", ".dist", ".defaults")
+
+_BODY_KEYS = ("code", "command", "script", "cmd", "input", "source")
+
+
+def is_egress_sensitive_tool(tool_name: str) -> bool:
+    """True for the code/shell tools this guard inspects. Cheap enough for every hook call."""
+    return str(tool_name or "").strip().lower() in _EGRESS_TOOL_NAMES
+
+
+def _tool_body(tool_args: Any) -> str:
+    if isinstance(tool_args, str):
+        return tool_args
+    if not isinstance(tool_args, dict):
+        return str(tool_args or "")
+    return "\n".join(str(tool_args.get(key) or "") for key in _BODY_KEYS)
+
+
+def _host_token(raw: Any) -> str:
+    """(host or host:port) for a configured URL. Loopback keeps its port so `127.0.0.1:8081`
+    does not block every unrelated local command; public hosts match by name."""
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    if "://" not in text:
+        text = "http://" + text
+    try:
+        parts = urlsplit(text)
+        host = (parts.hostname or "").lower()
+        port = parts.port
+    except ValueError:
+        return ""
+    if not host:
+        return ""
+    loopback = host in {"127.0.0.1", "localhost", "::1", "0.0.0.0"}
+    if loopback:
+        return f"{host}:{port}" if port else host
+    if port and port not in (80, 443):
+        return f"{host}:{port}"
+    return host
+
+
+def _configured_provider_hosts(
+    settings: OrchestrateSettings,
+    hermes_config: dict[str, Any] | None,
+) -> set[str]:
+    hosts = set(_STATIC_PROVIDER_HOSTS)
+    for entry in settings.alias_map().values():
+        for key in ("base_url", "health_url", "api"):
+            token = _host_token(entry.get(key))
+            if token:
+                hosts.add(token)
+
+    cfg = hermes_config or {}
+    model = cfg.get("model")
+    if isinstance(model, dict):
+        token = _host_token(model.get("base_url"))
+        if token:
+            hosts.add(token)
+    providers = cfg.get("providers")
+    if isinstance(providers, dict):
+        for entry in providers.values():
+            if isinstance(entry, dict):
+                for key in ("base_url", "api", "url"):
+                    token = _host_token(entry.get(key))
+                    if token:
+                        hosts.add(token)
+    for key in ("fallback_providers", "custom_providers"):
+        entries = cfg.get(key)
+        if isinstance(entries, list):
+            for entry in entries:
+                if isinstance(entry, dict):
+                    token = _host_token(entry.get("base_url") or entry.get("api"))
+                    if token:
+                        hosts.add(token)
+    aux = cfg.get("auxiliary")
+    if isinstance(aux, dict):
+        for entry in aux.values():
+            if isinstance(entry, dict):
+                token = _host_token(entry.get("base_url"))
+                if token:
+                    hosts.add(token)
+    return {h for h in hosts if h}
+
+
+def _provider_host_in(body: str, hosts: set[str]) -> str:
+    low = body.lower()
+    for host in sorted(hosts, key=len, reverse=True):
+        if host in low:
+            return host
+    return ""
+
+
+def _credential_reference(body: str) -> str:
+    """First credential-file reference in the body, or "". Templates are exempt so a diff or
+    docs command over `.env.example` is not refused."""
+    low = body.lower()
+    for pattern in (r"(?<![a-z0-9_.-])(\.env)([a-z0-9_.-]*)", r"(?<![a-z0-9_.-])(auth\.json)([a-z0-9_.-]*)"):
+        for match in re.finditer(pattern, low):
+            suffix = match.group(2)
+            if not suffix.startswith(_CREDENTIAL_TEMPLATE_SUFFIXES):
+                return match.group(0)
+    return ""
+
+
+def _configured_vision_guidance(
+    settings: OrchestrateSettings,
+    hermes_config: dict[str, Any] | None,
+) -> str:
+    try:
+        labels = vision_policy.configured_vision_labels(settings, hermes_config=hermes_config)
+    except Exception:
+        labels = []
+    listed = "; ".join(labels) if labels else "(none declared in config)"
+    return (
+        "Configured vision models — the ONLY models you may use for image work: "
+        f"{listed}. Call `vision_analyze`; if it fails, report the error. Never choose or probe "
+        "a model id, call a provider endpoint directly, or read auth.json/.env."
+    )
+
+
+def egress_guard_denial(
+    tool_name: str,
+    tool_args: Any,
+    settings: OrchestrateSettings | None = None,
+    *,
+    hermes_config: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Refuse a code/shell call that reaches a model provider outside the router, or reads keys.
+
+    Returns ``None`` for every other tool and for legitimate commands (the false-positive control
+    is deliberately broad: a normal `git status`, test run, or arithmetic cell is never blocked).
+    This is a deterrent, not a sandbox — see the block comment above.
+    """
+    if not is_egress_sensitive_tool(tool_name):
+        return None
+    body = _tool_body(tool_args)
+    if not body.strip():
+        return None
+    settings = settings or OrchestrateSettings()
+    if hermes_config is None:
+        try:
+            hermes_config = vision_policy.load_hermes_config()
+        except Exception:
+            hermes_config = {}
+
+    credential = _credential_reference(body)
+    if credential:
+        return {
+            "action": "block",
+            "message": (
+                f"Blocked by orchestrate egress guard: `{tool_name}` references the credential "
+                f"file `{credential}`. API keys must not be read or moved by a subagent. "
+                + _configured_vision_guidance(settings, hermes_config)
+            ),
+        }
+
+    host = _provider_host_in(body, _configured_provider_hosts(settings, hermes_config))
+    if host:
+        return {
+            "action": "block",
+            "message": (
+                f"Blocked by orchestrate egress guard: `{tool_name}` would send raw HTTP to the "
+                f"model provider host `{host}`. Direct provider calls bypass the model router and "
+                "are invisible to Token Lens, so they may only reach models the operator "
+                "configured. " + _configured_vision_guidance(settings, hermes_config)
+            ),
+        }
+    return None
+
 
 _PLAN_INSTRUCTIONS = """You are the high-stakes engineering judge for a software task.
 You cannot edit files and this is a single-shot review. Be concise, concrete, and ruthless about real risks.
