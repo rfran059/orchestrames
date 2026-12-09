@@ -333,33 +333,152 @@ def _cycle_key_parts(key: Any) -> "tuple[str, str | None]":
     return text, None
 
 
-def _cycle_key_window(key: Any) -> "tuple[float | None, float | None]":
-    """The `[start, end)` window a CYCLE-QUALIFIED bucket key NAMES, or `(None, None)` if it names none.
+def _zone_label() -> str:
+    """A human-readable name for the billing timezone in effect, stored beside persisted bounds.
 
-    A bucket this build writes spells its cycle (`2026-12@2026-12-04`), so a row filed under it is a
-    booking OF THAT CYCLE whatever the live window happens to be right now. That is the identity a
-    release must use when the caller addresses a historical cycle by the key the grant returned: the
-    row is real and charged, it is just no longer inside the window the reader currently sums. Judging
-    it by the LIVE window instead dropped it out of consideration, and the release settled for a
-    counter decrement that left the booking on disk — where a reset-day change could bring it back
-    into the live window, charging the "released" slot a second time.
+    `_local_tz()` can be a `ZoneInfo` (which has `.key`) or a fixed-offset `timezone`. The bounds
+    themselves are epochs and do not need the label to be read; the label is provenance, so an
+    operator can see WHICH civil zone a cycle was booked in. It is never used to re-derive edges.
+    """
+    try:
+        tz = _local_tz()
+        key = getattr(tz, "key", None)
+        return str(key or tz)
+    except Exception:                     # noqa: BLE001 - provenance must not break a write
+        return "UTC"
 
-    A BARE key names no cycle (`(None, None)`); its window is whatever the reader is currently
-    applying, which the caller already resolved.
+
+def _cycle_bounds_from_record(rec: Any) -> "tuple[float, float, str | None] | None":
+    """Read persisted cycle bounds from a booking row or a `booked_keys` record.
+
+    Accepts the row shape `{"cycle": {"start", "end", "zone"}}` and the metadata shape
+    `{"cycle_start", "cycle_end"}` so the resolver works for both. Returns None unless BOTH edges
+    are finite and the interval is positive — a half-written pair is not evidence of a window.
+    """
+    if not isinstance(rec, Mapping):
+        return None
+    start: "float | None" = None
+    end: "float | None" = None
+    zone: Any = None
+    cyc = rec.get("cycle")
+    if isinstance(cyc, Mapping):
+        start = _as_float(cyc.get("start"))
+        end = _as_float(cyc.get("end"))
+        zone = cyc.get("zone")
+    if start is None:
+        start = _as_float(rec.get("cycle_start"))
+    if end is None:
+        end = _as_float(rec.get("cycle_end"))
+    if start is None or end is None:
+        return None
+    if not math.isfinite(start) or not math.isfinite(end) or end <= start:
+        return None
+    return float(start), float(end), (str(zone) if zone not in (None, "") else None)
+
+
+def _stored_cycle_bounds(data: Any, key: Any) -> "tuple[float, float, str | None] | None":
+    """The bounds PERSISTED for *key*, if any booking or cutover record carries them.
+
+    Bookings are checked first because a row is the charge itself; `booked_keys` metadata is the
+    fallback for a bucket whose rows were all released. No clock and no timezone participate here —
+    this is the whole point of persistence: the edges a cycle was BOOKED with do not move when the
+    host zone changes.
+    """
+    if not isinstance(data, Mapping):
+        return None
+    led = data.get("alias_bookings_month")
+    if isinstance(led, Mapping):
+        for rows in led.values():
+            if not isinstance(rows, list):
+                continue
+            for row in rows:
+                if not isinstance(row, Mapping):
+                    continue
+                if str(row.get("bucket")) != str(key):
+                    continue
+                bounds = _cycle_bounds_from_record(row)
+                if bounds is not None:
+                    return bounds
+    cut = data.get("month_key_cutover")
+    if isinstance(cut, Mapping):
+        for entry in cut.values():
+            if not isinstance(entry, Mapping):
+                continue
+            keys = entry.get("booked_keys")
+            if not isinstance(keys, Mapping):
+                continue
+            rec = keys.get(str(key))
+            bounds = _cycle_bounds_from_record(rec)
+            if bounds is not None:
+                return bounds
+    return None
+
+
+def _resolved_cycle_window(key: Any, data: Any = None
+                           ) -> "tuple[float | None, float | None, bool]":
+    """`(start, end, legacy_bounds)` for the cycle a bucket key names.
+
+    ONE resolver, used by historical reads, release validation and the row index. A cycle-qualified
+    bucket that was written by this build carries `cycle: {start, end, zone}` on its booking row
+    (and the same edges on its `booked_keys` record); those persisted edges are returned EXACTLY,
+    whatever timezone the process now runs in. Re-deriving a civil date through the READ-TIME zone
+    was the round-12 defect: a bucket written under UTC and reopened under America/Los_Angeles moved
+    its opening epoch by eight hours and excluded a booking made just after the original opening.
+
+    The fallback is ONE-WAY. A row written before bounds were persisted has none, so its edges are
+    derived exactly as before (`date.replace(tzinfo=_local_tz())`) and the result is flagged
+    `legacy_bounds: true`. Nothing ever writes derived bounds back onto a legacy row: doing so would
+    freeze a value that was never the booking's own, and the flag is how a caller can tell which
+    rule produced the edges it is reading. A BARE key names no cycle (`(None, None, False)`).
     """
     _month, _day = _cycle_key_parts(key)
     if _day is None:
-        return None, None
+        return None, None, False
+    if data is not None:
+        stored = _stored_cycle_bounds(data, str(key))
+        if stored is not None:
+            return stored[0], stored[1], False
     try:
         start_date = dt.datetime.strptime(str(_day), "%Y-%m-%d")
     except (TypeError, ValueError):
-        return None, None
+        return None, None, True
     start: "float | None" = None
     try:
         start = start_date.replace(tzinfo=_local_tz()).timestamp()
         end = _cycle_start_ts(start + 35 * 86400.0, reset_day=start_date.day)
     except (TypeError, ValueError, OverflowError):
-        return start, None
+        return start, None, True
+    return start, end, True
+
+
+def _release_request_kind(request: Any, month: Any) -> str:
+    """Resolve what a release call ADDRESSES: `qualified`, `bare`, or `counter_only`.
+
+    An explicit *request* is authoritative and validated — a typo must fail loudly rather than
+    silently take a fallback that removes a booking the caller never named. With no request, the
+    legacy inference is preserved: a key that spells a cycle is `qualified`, everything else (a bare
+    month, or the implicit live bucket) keeps the historical `bare` behaviour including its legacy
+    fallback scan.
+    """
+    if request is not None:
+        kind = str(request).strip().lower()
+        if kind not in ("qualified", "bare", "counter_only"):
+            raise ValueError(
+                f"unknown release request {request!r}; expected one of "
+                "qualified, bare, counter_only")
+        return kind
+    if month is not None and _CYCLE_SEP in str(month):
+        return "qualified"
+    return "bare"
+
+
+def _cycle_key_window(key: Any) -> "tuple[float | None, float | None]":
+    """Back-compat two-tuple view of `_resolved_cycle_window` (no persisted bounds consulted).
+
+    Callers that hold the budget document must use `_resolved_cycle_window(key, data)` so their
+    answer is the same one historical reads and release validation use.
+    """
+    start, end, _legacy = _resolved_cycle_window(key)
     return start, end
 
 
@@ -1829,6 +1948,23 @@ class OrchestrateStore:
         # midnight or month-end landing in between labels the new bucket's telemetry as the old
         # bucket's usage.
         _b = str(bucket).strip() if bucket else ""
+        # THE PERSISTED WINDOW OF THE NAMED BUCKET. Only when the caller did not hand explicit
+        # bounds: release measurement always does, because it measures the LIVE window on both sides
+        # of its write. A historical read (the Budget/Status surface) passes the key alone, and it
+        # must see the edges the bucket was BOOKED with, not a re-derivation through this process's
+        # timezone. `_resolved_cycle_window` is the same resolver release validation uses.
+        _qualified_legacy_bounds: "bool | None" = None
+        if (_b and _CYCLE_SEP in _b and not _is_daily_key(_b)
+                and cycle_start_epoch is None and cycle_end_epoch is None):
+            try:
+                _bounds_data = self._load_budget()
+            except Exception:                 # noqa: BLE001 - a read must not fail on a bad file
+                _bounds_data = None
+            _stored_start, _stored_end, _qualified_legacy_bounds = _resolved_cycle_window(
+                _b, _bounds_data)
+            if _stored_start is not None:
+                cycle_start_epoch = _stored_start
+                cycle_end_epoch = _stored_end
         if _b and _CYCLE_SEP in _b and not _is_daily_key(_b):
             # THE KEY CARRIES ITS OWN CYCLE. `2026-11@2026-11-04` was booked under a reset day of 4.
             # Re-deriving its edges from TODAY's reset day (say 11) produced a window that starts on the
@@ -1977,6 +2113,11 @@ class OrchestrateStore:
                 "window_start": start,
                 "window_end": end,
             }
+            # WHICH RULE PRODUCED THE EDGES. True means the bucket predates persisted bounds and its
+            # civil date was re-derived through this process's timezone; False means the stored pair
+            # was used verbatim. Absent for a bare/unqualified read, which names no cycle.
+            if _qualified_legacy_bounds is not None:
+                out[str(alias)]["legacy_bounds"] = bool(_qualified_legacy_bounds)
         return out
 
     @staticmethod
@@ -2629,8 +2770,8 @@ class OrchestrateStore:
         return None, unplaceable
 
     def _cycle_row_index(self, data: Any, alias: str, bucket_key: str,
-                         now: "float | None" = None) -> "tuple[int | None, bool]":
-        """The FIRST booking row filed under *bucket_key* that belongs to the CYCLE the key names.
+                         now: "float | None" = None) -> "tuple[int | None, bool, bool]":
+        """The FIRST booking row filed under *bucket_key* that belongs to the cycle the key names.
 
         `_live_row_index` asks "does this row count in the window the reader is summing RIGHT NOW?".
         This one asks the different, narrower question a NAMED release must ask: "is there a
@@ -2638,30 +2779,25 @@ class OrchestrateStore:
         key the grant returned, and that booking is still on disk whether or not the live window has
         moved past it.
 
-        The two answers differ exactly when the addressed cycle has ended but its rows survive. There
-        the old code found no live row, took the counter-only branch, decremented a leftover mirror,
-        and reported a released slot while the ledger row stayed put. The row was outside the current
-        window so nothing measured it, but a change of `billing_reset_day` re-keys the window and the
-        surviving row is charged again — the reservation was "returned" and then spent a second time.
+        Membership is decided by `_resolved_cycle_window`, the ONE resolver historical reads and
+        release validation share: a bucket written with persisted bounds is judged by the edges it
+        was BOOKED with, so reopening the file under a different host timezone cannot move them. A
+        legacy row without bounds is derived as before and flagged by that resolver.
 
-        Membership is decided against the ADDRESSED cycle's own edges (`_cycle_key_window`), not the
-        live window: a row filed under a cycle-qualified key is a booking of that cycle, so a readable
-        row of it is a charge this release may identify and remove. A readable row under the same key
-        but stamped OUTSIDE that cycle (a stray or migrated artefact) is not a booking this key
-        addresses; it is left alone, which keeps the counter path available for a genuine
-        counter-only historical write. An UNREADABLE row is reported separately exactly as in
-        `_live_row_index`: it may be a charge, so the caller must refuse rather than guess.
-
-        Returns `(index, unplaceable)`. A BARE key names no cycle, so any placeable row filed under
-        it is the carried balance that key holds; the cycle-qualified case is judged against the
-        window the key spells.
+        Returns `(index, unplaceable, out_of_cycle)`:
+          * `index` — a placeable row inside the addressed cycle, or None;
+          * `unplaceable` — a matching row whose instant cannot be read (the reader charges it);
+          * `out_of_cycle` — a readable row filed under the SAME key but outside the addressed
+            cycle. That is NOT a counter-only charge: the row exists and the counter may be charging
+            it, so a qualified release must refuse rather than decrement behind it.
         """
-        start, end = _cycle_key_window(bucket_key)
+        start, end, _legacy = _resolved_cycle_window(bucket_key, data)
         try:
             rows = self._bookings(data, alias)
         except Exception:                     # noqa: BLE001 - an unreadable ledger is not "no row"
-            return None, True
+            return None, True, False
         unplaceable = False
+        out_of_cycle = False
         for i, row in enumerate(rows):
             if not isinstance(row, Mapping) or self._row_count(row) <= 0:
                 continue
@@ -2669,10 +2805,12 @@ class OrchestrateStore:
                 continue
             state = _ledger_row_window_state(row, start, end, now)
             if state is True:
-                return i, False
+                return i, False, out_of_cycle
             if state is None:
                 unplaceable = True
-        return None, unplaceable
+            elif state is False:
+                out_of_cycle = True
+        return None, unplaceable, out_of_cycle
 
     def _cycle_foreign_row(self, data: Any, alias: str, bucket_key: str,
                            now: "float | None" = None) -> bool:
@@ -2680,14 +2818,11 @@ class OrchestrateStore:
 
         The addressed key has no row of its own, but the cycle it names still holds one (a carried
         bare balance, a migrated aggregate filed under the month key). Which booking is the caller
-        returning? The ledger cannot say. The judge's rule is explicit: validate the exact row in the
-        addressed cycle, OR refuse without mutating the counter when the row cannot be safely
-        identified. Decrementing the counter here is the defect this change exists to close — it
-        reports a released slot while a charged row of the same cycle stays on disk to be summed
-        again after a reset-day change. Only a cycle-qualified key can answer this question; a bare
-        key names no window.
+        returning? The ledger cannot say: decrementing the counter would report a released slot
+        while a charged row of the same cycle stays on disk to be summed again after a reset-day
+        change. Only a cycle-qualified key can answer this question; a bare key names no window.
         """
-        start, end = _cycle_key_window(bucket_key)
+        start, end, _legacy = _resolved_cycle_window(bucket_key, data)
         if start is None:
             return False
         try:
@@ -2703,7 +2838,16 @@ class OrchestrateStore:
                 return True
         return False
 
-    def _ledger_add(self, data: Any, alias: str, at: float, bucket: str, n: int = 1) -> None:
+    def _ledger_add(self, data: Any, alias: str, at: float, bucket: str, n: int = 1,
+                    cycle: "tuple[float | None, float | None] | None" = None) -> None:
+        """Append one booking row. A QUALIFIED bucket records the cycle it was booked in.
+
+        Persisting the resolved window on the row is what keeps the edges stable across a host
+        timezone change: the civil date in the key is re-interpreted through the READ-time zone,
+        while the epoch pair written here is the window the grant actually measured against.
+        Migration rows and bare rows pass no *cycle*: they are legacy evidence, and the resolver
+        flags their derived edges rather than pretending they were persisted.
+        """
         if not isinstance(data, dict):
             return
         led = data.get(self._LEDGER_KEY)
@@ -2714,7 +2858,16 @@ class OrchestrateStore:
         if not isinstance(rows, list):
             rows = []
             led[alias] = rows
-        rows.append({"at": float(at), "bucket": str(bucket), "n": max(1, int(n))})
+        row: dict[str, Any] = {"at": float(at), "bucket": str(bucket), "n": max(1, int(n))}
+        if cycle is not None and _CYCLE_SEP in str(bucket):
+            try:
+                _start, _end = cycle
+                if _start is not None and _end is not None:
+                    row["cycle"] = {"start": float(_start), "end": float(_end),
+                                    "zone": _zone_label()}
+            except (TypeError, ValueError, OverflowError):
+                pass
+        rows.append(row)
 
     def _ledger_remove(self, data: Any, alias: str, bucket: "str | None" = None,
                        index: int | None = None) -> bool:
@@ -3066,7 +3219,8 @@ class OrchestrateStore:
     def _mark_month_key_cutover(self, data: Any, alias: str,
                                  reset_day: int | None = None,
                                  now: "dt.datetime | None" = None,
-                                 bucket_key: str | None = None) -> None:
+                                 bucket_key: str | None = None,
+                                 cycle_window: "tuple[float | None, float | None] | None" = None) -> None:
         """Record that *alias* wrote under a configured key, and WHICH reset day that was.
 
         The day is stored, not just a timestamp. A marker alone says "this alias's buckets are
@@ -3123,7 +3277,21 @@ class OrchestrateStore:
                 _cycle = _cycle_start_ts(_stamp, reset_day=_day)
             except (TypeError, ValueError, OverflowError):
                 _cycle = None
-            _keys[str(bucket_key)] = {"booked_at": _stamp, "cycle_start": _cycle}
+            _rec: dict[str, Any] = {"booked_at": _stamp, "cycle_start": _cycle}
+            # PERSIST THE WINDOW THE BOOKING ACTUALLY USED. `cycle_start` alone was a civil-date
+            # derivation that every reader had to redo through ITS clock and zone; storing the closing
+            # edge too (plus the zone for provenance) is what makes a historical read and a release
+            # validation agree after the host timezone changes.
+            if cycle_window is not None:
+                try:
+                    _c_start, _c_end = cycle_window
+                    if _c_start is not None and _c_end is not None:
+                        _rec["cycle_start"] = float(_c_start)
+                        _rec["cycle_end"] = float(_c_end)
+                        _rec["zone"] = _zone_label()
+                except (TypeError, ValueError, OverflowError):
+                    pass
+            _keys[str(bucket_key)] = _rec
         raw[str(alias)] = {"ts": (_prev.get("ts") if isinstance(_prev, Mapping) and _prev.get("ts")
                                  else _stamp),
                            # WHEN a policy last actually BOOKED usage — refreshed on every live grant.
@@ -3364,8 +3532,14 @@ class OrchestrateStore:
                 bucket[alias] = _own + 1
                 # THE BOOKING IS THE ROW. `_monthly_used` above already migrated any pre-ledger
                 # aggregate into rows, so appending here cannot lose or duplicate the carried spend.
+                # PERSIST THE WINDOW TOO. The key's civil date would otherwise be re-interpreted
+                # through whatever timezone a later process runs in; the epoch pair written here is
+                # the one this grant measured against.
+                _write_cycle = None
                 if not daily and _is_live:
-                    self._ledger_add(data, alias, _pin_now.timestamp(), str(bucket_key))
+                    _write_cycle = _live_month_window(_pin_now, reset_day=_pin_reset_day)
+                    self._ledger_add(data, alias, _pin_now.timestamp(), str(bucket_key),
+                                     cycle=_write_cycle)
                 # RECORD THE BOOKING ITSELF, not just a running total: the ledger is what lets a later
                 # reset-day change split this booking from its neighbours instead of guessing a
                 # whole bucket's age from one timestamp.
@@ -3388,7 +3562,8 @@ class OrchestrateStore:
                     # wholesale, so anything stamped before it is lost — that was why the qualified
                     # bucket looked unbooked and the projection looked live.
                     self._mark_month_key_cutover(data, alias, _pin_reset_day, _pin_now,
-                                                 bucket_key=bucket_key)
+                                                 bucket_key=bucket_key,
+                                                 cycle_window=_write_cycle)
                     if _CYCLE_SEP in str(bucket_key):
                         # ROLLBACK PROJECTION — the TOTAL SPENT this window, not this bucket's slice.
                         #
@@ -3598,7 +3773,8 @@ class OrchestrateStore:
         return max(int(ledger_total), telemetry_count)
 
     def release_alias_slot(self, alias: str, cap: int, month: str | None = None,
-                           period: str | None = None) -> dict[str, Any]:
+                           period: str | None = None,
+                           request: str | None = None) -> dict[str, Any]:
         """Give back ONE slot taken by :meth:`reserve_alias_slot` for the same window.
 
         A reservation is taken for the alias a route *expects* to dispatch, but the vision re-home
@@ -3637,12 +3813,25 @@ class OrchestrateStore:
         headroom comparison on `max(counter, telemetry)`. If an addressed key holds a row whose
         cycle membership cannot be determined, the release REFUSES before mutating anything
         (`unplaceable_row`) rather than decrement a counter that leaves the row to be charged later.
+
+        WHAT THE CALL ADDRESSES IS NOW EXPLICIT. `request` is `"qualified"`, `"bare"` or
+        `"counter_only"`; omitted, it is inferred as before (a key spelling a cycle is qualified,
+        everything else keeps the legacy bare path). `qualified` NEVER runs the legacy fallback scan:
+        an exact row in the addressed cycle is removed; only a foreign row refuses
+        `foreign_cycle_row`; a same-key row outside the addressed cycle refuses
+        `row_outside_addressed_cycle`; no row at all refuses `no_booking`. Each refusal leaves the
+        persisted rows and counters untouched. `bare` (and an implicit release) keeps the live-first
+        identity and its legacy fallback. `counter_only` decrements only when the alias has NO
+        ledger row at all; any row refuses `booking_row_present` rather than decrement behind it.
         """
         if month:
             daily = _is_daily_key(month)
         else:
             daily = _is_daily(period if period is not None else _default_period_for(alias))
         store_field = "alias_requests_day" if daily else "alias_requests_month"
+        _kind = _release_request_kind(request, month)
+        _qualified_request = bool(_kind == "qualified" and not daily)
+        _counter_only_request = bool(_kind == "counter_only" and not daily)
         with self._cross_process_lock(), self._lock:
             # ONE INSTANT AND ONE POLICY, captured ONCE, and every value below is derived from them:
             # the addressed bucket, its liveness, the window edges that authorise a row removal, the
@@ -3699,6 +3888,8 @@ class OrchestrateStore:
             _m_end: "float | None" = None
             _m_ledger = False
             _named_live = False
+            # Which bounds rule the addressed cycle used: True = derived (legacy), False = persisted.
+            _addressed_legacy = False
             # Set when the identified booking belongs to an ENDED cycle: it is returned to the ledger,
             # but it is not part of the live window either measurement reads.
             _outside_window = False
@@ -3775,8 +3966,27 @@ class OrchestrateStore:
                 # A row of the ADDRESSED cycle exists, but under a different bucket spelling, so
                 # WHICH booking the caller returns cannot be identified.
                 _ambiguous_cycle = False
+                # A row filed under the ADDRESSED key but OUTSIDE the cycle it names. That is not a
+                # counter-only charge: the row is on disk and the counter may be charging it.
+                _row_outside_addressed = False
+                # A qualified request that resolved to no identifiable booking at all.
+                _no_booking = False
+                # `counter_only` was asked for, but the alias HAS at least one ledger row.
+                _booking_row_present = False
                 _unplaceable = False
-                if _ledger_established:
+                # Resolved ONCE, before any mutation, so the reported rule describes the bounds the
+                # release actually validated against (a removed row cannot be asked afterwards).
+                _addressed_cycle, _addressed_end, _addressed_legacy = _resolved_cycle_window(
+                    bucket_key, data)
+                if _counter_only_request:
+                    # A COUNTER IS ONLY A CHARGE WHEN THE LEDGER HOLDS NOTHING. If ANY row exists
+                    # for this alias, decrementing a counter behind it reports a released slot while
+                    # the charge stays on disk — the same defect as the out-of-cycle fallthrough.
+                    try:
+                        _booking_row_present = bool(self._bookings(data, alias))
+                    except Exception:         # noqa: BLE001 - unreadable is not "no row"
+                        _booking_row_present = True
+                elif _ledger_established:
                     # THE ADDRESSED CYCLE DECIDES IDENTITY; TODAY'S WINDOW ONLY MEASURES THE
                     # EFFECT OF REMOVING THAT VALIDATED ROW.
                     #
@@ -3798,26 +4008,42 @@ class OrchestrateStore:
                     #
                     # A BARE key names no cycle, so there the live row IS the identity and is
                     # consulted first, exactly as before.
-                    _addressed_cycle, _ = _cycle_key_window(bucket_key)
-                    if _addressed_cycle is None:
-                        _match_live, _unplaceable = self._live_row_index(
-                            data, alias, str(bucket_key), _win_start, _win_end, _snap_ts)
-                        _cycle_row = _match_live
-                    if _cycle_row is None:
-                        # NOT LIVE IS NOT "NOT A CHARGE". A row filed under the ADDRESSED
-                        # cycle-qualified key belongs to the cycle that key NAMES, even when the live
-                        # window has moved past it. The caller is returning the reservation the grant
-                        # recorded, so the release must act on THAT ROW — or refuse when it cannot be
-                        # identified — never settle for a counter decrement that leaves it on disk.
-                        _cycle_row, _cycle_unplaceable = self._cycle_row_index(
-                            data, alias, str(bucket_key), _snap_ts)
+                    if _qualified_request:
+                        # NO FALLBACK SCAN, EVER. An explicitly qualified key names ONE booking:
+                        # an exact row in its cycle, or a refusal. Letting the old live fallback
+                        # run here removed a live row filed under a DIFFERENT bucket — a booking
+                        # the caller never addressed — whenever the addressed key had no row of its
+                        # own. The four outcomes are exhaustive and each is tested.
+                        _cycle_row, _cycle_unplaceable, _row_outside_addressed = (
+                            self._cycle_row_index(data, alias, str(bucket_key), _snap_ts))
                         _unplaceable = _unplaceable or _cycle_unplaceable
-                    if _cycle_row is None and not _named_live:
-                        # NO EXACT ROW, BUT THE CYCLE HOLDS ONE ELSEWHERE. Without an identity
-                        # for the booking the caller is returning, refuse instead of
-                        # decrementing a counter that leaves it charged.
-                        _ambiguous_cycle = self._cycle_foreign_row(
-                            data, alias, str(bucket_key), _snap_ts)
+                        if (_cycle_row is None and not _unplaceable
+                                and not _row_outside_addressed):
+                            _ambiguous_cycle = self._cycle_foreign_row(
+                                data, alias, str(bucket_key), _snap_ts)
+                        if (_cycle_row is None and not _unplaceable
+                                and not _row_outside_addressed
+                                and not _ambiguous_cycle):
+                            _no_booking = True
+                    else:
+                        # LEGACY / BARE: live-first identity and the legacy fallback, unchanged.
+                        if _addressed_cycle is None:
+                            _match_live, _unplaceable = self._live_row_index(
+                                data, alias, str(bucket_key), _win_start, _win_end, _snap_ts)
+                            _cycle_row = _match_live
+                        if _cycle_row is None:
+                            # NOT LIVE IS NOT "NOT A CHARGE". A row filed under the ADDRESSED
+                            # cycle-qualified key belongs to the cycle that key NAMES, even when
+                            # the live window has moved past it.
+                            _cycle_row, _cycle_unplaceable, _legacy_outside = (
+                                self._cycle_row_index(data, alias, str(bucket_key), _snap_ts))
+                            _unplaceable = _unplaceable or _cycle_unplaceable
+                        if _cycle_row is None and not _named_live:
+                            # NO EXACT ROW, BUT THE CYCLE HOLDS ONE ELSEWHERE. Without an identity
+                            # for the booking the caller is returning, refuse instead of
+                            # decrementing a counter that leaves it charged.
+                            _ambiguous_cycle = self._cycle_foreign_row(
+                                data, alias, str(bucket_key), _snap_ts)
                 # AN UNREADABLE ROW UNDER THE ADDRESSED KEY IS NOT AN EMPTY BUCKET. The reader charges
                 # it (`_monthly_used` fails closed), so there is a booking here that this release
                 # cannot identify; taking the counter branch instead would decrement a counter while
@@ -3825,18 +4051,35 @@ class OrchestrateStore:
                 # Refuse BEFORE any mutation, and say so distinctly from "nothing recorded".
                 _unplaceable_refusal = bool(
                     _ledger_established and _cycle_row is None and _unplaceable)
-                _ledger_authority = bool(_ledger_established
-                                         and (_cycle_row is not None or _named_live))
+                _ledger_authority = bool(
+                    _ledger_established and (
+                        _cycle_row is not None
+                        or (not _qualified_request and _named_live)))
                 _removed_bucket: "str | None" = None
-                if _unplaceable_refusal:
+                if _booking_row_present:
+                    _reason = ("a counter-only release was requested, but this alias has at least "
+                               "one booking row; the counter was left untouched because a decrement "
+                               f"behind that row would return a slot still charged ({bucket_key})")
+                    _reason_code = "booking_row_present"
+                elif _unplaceable_refusal:
                     _reason = ("the addressed bucket holds a booking whose instant cannot be placed, "
                                f"so no charge can be returned from it ({bucket_key})")
                     _reason_code = "unplaceable_row"
+                elif _row_outside_addressed:
+                    _reason = ("a booking under the addressed key lies outside the cycle that key "
+                               "names, so the counter cannot be identified independently of it; "
+                               f"nothing was mutated ({bucket_key})")
+                    _reason_code = "row_outside_addressed_cycle"
                 elif _ambiguous_cycle:
                     _reason = ("the addressed cycle holds a booking under another bucket key, so "
                                "the exact row to return cannot be identified; the counter was left "
                                f"untouched ({bucket_key})")
-                    _reason_code = "ambiguous_cycle_row"
+                    _reason_code = ("foreign_cycle_row" if _qualified_request
+                                    else "ambiguous_cycle_row")
+                elif _no_booking:
+                    _reason = ("the ledger is established and holds no booking for the addressed "
+                               f"cycle, so there is nothing to release ({bucket_key})")
+                    _reason_code = "no_booking"
                 elif _ledger_authority:
                     # A RELEASE IS ONE ROW REMOVAL, AND SUCCESS IS THAT REMOVAL. This used to ignore
                     # `_ledger_remove`'s False and report success from `current > 0`, which is not the
@@ -3876,11 +4119,13 @@ class OrchestrateStore:
                     # could have added or reordered one.
                     _pick = _cycle_row
                     _picked_live = True
-                    if _pick is None:
+                    if _pick is None and not _qualified_request:
                         # THEN any OTHER bucket that is live in this same window — exactly the
                         # absorbed-balance shape, where the surviving row is bare while the caller
                         # addresses the qualified key the grant returned. Only for a live window: a
-                        # named historical bucket must not consume a live charge.
+                        # named historical bucket must not consume a live charge. A QUALIFIED
+                        # request never reaches here: its four outcomes are an exact row or a
+                        # refusal, so it can never borrow an unrelated live booking.
                         for _i, _row in enumerate(_rows_now):
                             if not isinstance(_row, Mapping) or self._row_count(_row) <= 0:
                                 continue
@@ -4133,7 +4378,16 @@ class OrchestrateStore:
                 "alias": alias,
                 "period": "day" if daily else "month",
                 "bucket": bucket_key,
+                # WHAT THE CALL ADDRESSED, so a caller can tell the strict qualified contract from
+                # the legacy bare one without re-deriving it from the key.
+                "request": _kind,
             }
+            if not daily and _CYCLE_SEP in str(bucket_key):
+                # WHICH BOUNDS RULE APPLIED. True = legacy row/key with no persisted window, edges
+                # re-derived as before; False = the persisted pair was used verbatim. Captured
+                # BEFORE the mutation (see `_addressed_legacy`), so removing the row cannot change
+                # the answer.
+                out["legacy_bounds"] = bool(_addressed_legacy)
             if _headroom_before is not None and _headroom_after is not None:
                 out["headroom_before"] = _headroom_before
                 out["headroom_after"] = _headroom_after

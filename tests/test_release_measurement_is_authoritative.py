@@ -239,19 +239,56 @@ class AnUnreadableRowIsNotAnAbsentRow(_StoreCase):
         self.assertEqual(self._used(RELEASE_NOW, reset_day=11), 1,
                          "and the reader still charges it after the refused release")
 
-    def test_a_readable_stale_row_under_the_same_key_still_allows_the_counter_path(self) -> None:
-        """CONTROL: it is UNREADABLE that refuses, not 'a row exists under this key'.
+    def test_a_readable_row_outside_the_addressed_cycle_refuses_the_counter(self) -> None:
+        """A SAME-KEY ROW OUTSIDE THE ADDRESSED CYCLE is not a counter-only charge.
 
-        A row booked on Nov 20 is readable and outside the live window: the reader does not charge
-        it, so the leftover counter is the only charge here and releasing it is correct.
+        A row booked on Nov 20 is readable but lies outside the Dec 4 - Jan 4 cycle the addressed key
+        names. The row is still on disk and the leftover counter may be charging it, so a decrement
+        here would report a returned slot while the charge survives — the round-12 B1 fallthrough.
+        A QUALIFIED request must refuse, leaving both the counter and the row byte-identical.
         """
         self._seed(dt.datetime(2026, 11, 20, 12, 0, 0, tzinfo=UTC).timestamp())
+        before = (self.dir / "budget.json").read_text(encoding="utf-8")
         out = self._call(lambda s: s.release_alias_slot(ALIAS, CAP, month=ORIGINAL_KEY),
                          RELEASE_NOW, reset_day=11)
-        self.assertEqual(self._counter(ORIGINAL_KEY), 0,
-                         f"the readable-stale control still takes the counter path: {out}")
+        after = (self.dir / "budget.json").read_text(encoding="utf-8")
+        self.assertEqual(out.get("reason_code"), "row_outside_addressed_cycle",
+                         f"an out-of-cycle row must refuse, not fall through to the counter: {out}")
+        self.assertFalse(out.get("row_removed"), f"{out}")
+        self.assertFalse(out.get("released"), f"{out}")
+        self.assertFalse(out.get("capacity_restored"), f"{out}")
+        self.assertEqual(after, before,
+                         "a refused release must not mutate the persisted document at all")
+        self.assertEqual(self._counter(ORIGINAL_KEY), 1,
+                         f"the counter is untouched: {self._counter(ORIGINAL_KEY)}")
+        self.assertEqual(len(self._rows()), 1, f"and the row stays: {self._rows()}")
+
+    def test_a_genuine_counter_only_charge_still_releases(self) -> None:
+        """POSITIVE CONTROL: no ledger row for the alias at all means the counter IS the charge."""
+        self._write_budget({"alias_requests_month": {ORIGINAL_KEY: {ALIAS: 1}}})
+        out = self._call(
+            lambda s: s.release_alias_slot(ALIAS, CAP, month=ORIGINAL_KEY,
+                                           request="counter_only"),
+            RELEASE_NOW, reset_day=11)
+        self.assertTrue(out.get("released"), f"a counter-only charge must return its slot: {out}")
         self.assertTrue(out.get("row_removed"), f"{out}")
-        self.assertTrue(out.get("released"), f"{out}")
+        self.assertEqual(self._counter(ORIGINAL_KEY), 0, f"{self._counter(ORIGINAL_KEY)}")
+        self.assertEqual(self._rows(), [], "the counter path must not invent a booking row")
+
+    def test_counter_only_refuses_when_any_ledger_row_exists(self) -> None:
+        """A counter-only request may only address a charge the ledger never recorded."""
+        self._seed(dt.datetime(2026, 11, 20, 12, 0, 0, tzinfo=UTC).timestamp())
+        before = (self.dir / "budget.json").read_text(encoding="utf-8")
+        out = self._call(
+            lambda s: s.release_alias_slot(ALIAS, CAP, month=ORIGINAL_KEY,
+                                           request="counter_only"),
+            RELEASE_NOW, reset_day=11)
+        after = (self.dir / "budget.json").read_text(encoding="utf-8")
+        self.assertEqual(out.get("reason_code"), "booking_row_present", f"{out}")
+        self.assertFalse(out.get("row_removed"), f"{out}")
+        self.assertFalse(out.get("released"), f"{out}")
+        self.assertEqual(after, before, "a refused counter_only release must mutate nothing")
+        self.assertEqual(self._counter(ORIGINAL_KEY), 1, "the counter is untouched")
 
 
 class AnIncompleteMeasurementIsUnavailableNotZero(_StoreCase):

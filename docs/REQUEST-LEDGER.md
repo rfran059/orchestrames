@@ -193,20 +193,8 @@ than a vague admission:
 
 | Check | Needed fixture | Expected verdicts | Blocks? |
 |---|---|---|---|
-| `ledger_present` | missing file; unreadable file; file with one malformed JSON line | missing -> `contradicted`; unreadable -> `contradicted`; malformed line skipped with the count reported -> `demonstrated` | yes |
-
-**Three kinds of check, judged differently when their input is missing.** Conflating them is how "I could
-not read the evidence" became "there is no problem":
-
-| Kind | Checks | Missing input -> |
-|---|---|---|
-| READABILITY of a resource | `ledger_present`, `data_dir_writable` | `contradicted` — the missing file IS the defect. "unreadable" and "unwritable" are separate conditions with separate fixtures |
-| LEDGER-dependent | the route/stop/usage checks | `unverified` — the subject is unknown, never a pass and never a contradiction |
-| SETTINGS- or ENDPOINT-only | `aliases_have_models`, `alias_in_ladder`, `ladder_*`, `roles_resolve`, `routes_fully_described`, `disabled_routes`, `local_*`, `billing_classes_valid` | judged normally from their own evidence; an unreadable LEDGER does not make them unverified |
-
-An earlier version of this paragraph claimed every check except two needs the ledger, which was wrong for
-the settings-only rows, and listed `billing_classes_valid` as both tested and untested.
-| `data_dir_writable` | directory made read-only | `contradicted` | yes |
+| `ledger_present` | MISSING ledger file; UNREADABLE file (permission denied); file with one malformed JSON line | missing -> `contradicted`; unreadable -> `contradicted`; malformed line skipped with the count reported -> `demonstrated` | yes |
+| `data_dir_writable` | MISSING directory (cannot be resolved); UNREADABLE directory (permission denied); UNWRITABLE directory (read-only) | missing -> `contradicted`; unreadable -> `contradicted`; unwritable -> `contradicted` | yes |
 | `aliases_have_models` | alias with an empty `model`; alias with a malformed model string | both `contradicted` | yes |
 | `alias_in_ladder` | alias configured but absent from every rung | `contradicted` | yes |
 | `ladder_aliases_exist` | a rung naming an unconfigured alias | `contradicted` | yes |
@@ -223,6 +211,23 @@ the settings-only rows, and listed `billing_classes_valid` as both tested and un
 | `quota_not_overshot` | one request past the cap; a degraded usage read | over -> `contradicted`; degraded -> `unverified` | yes |
 | `commit_after_release` | a commit with no release verdict; a matching verdict | absent -> `contradicted`; present -> `demonstrated` | yes |
 | `lane_reason_recorded` | a dispatch whose lane is recorded with NO reason; one with a reason | missing -> `contradicted`; present -> `demonstrated` | yes |
+
+**Three kinds of check, and the exceptions belong to the RULES, not to prose elsewhere.** Conflating
+them is how "I could not read the evidence" became either a pass or a false defect:
+
+| Kind | Checks | Unreadable / missing input -> | Why |
+|---|---|---|---|
+| READABILITY of a resource | `ledger_present`, `data_dir_writable` | `contradicted` | the missing, unreadable or unwritable resource IS the defect. These are the ONLY checks where unreadable evidence is a contradiction, and each of the three conditions has its own fixture above (missing / unreadable / unwritable), not one read-only fixture standing in for all three. |
+| LEDGER-dependent | the route/stop/usage checks | `unverified` when the LEDGER ITSELF cannot be read | the subject is unknown: an unreadable ledger is never a pass and never a contradiction for these rows. A row that IS read and is unusable (an undateable or oversized route/stop timestamp) is a `contradicted` datum, not an unreadable source — see the pairing table above. |
+| SETTINGS- or ENDPOINT-only | `aliases_have_models`, `alias_in_ladder`, `ladder_*`, `roles_resolve`, `routes_fully_described`, `disabled_routes`, `local_*`, `billing_classes_valid` | judged from their OWN evidence | an unreadable LEDGER does not make a settings check unverified, and a settings defect is still a contradiction. |
+
+So the verdict vocabulary is exactly: `demonstrated` (established), `contradicted` (violated),
+`unverified` (could not be established). `ok: false` iff `verdict == "contradicted"`; `unverified`
+is `ok: true` and `advisory: true`. The distinction is between an UNREADABLE SOURCE and UNUSABLE
+EVIDENCE: for `ledger_present` / `data_dir_writable` the missing, unreadable or unwritable resource
+is itself the defect (`contradicted`); for a LEDGER-dependent check an unreadable ledger is
+`unverified`; but a datum that was read and cannot be placed (an undateable route/stop timestamp) is
+`contradicted`. These exceptions live in this rules table, not in prose elsewhere.
 
 **Sample-size-sensitive checks — the verdict AND the advisory flag, at 19 and 20 displayed routes.**
 The two are independent: `advisory` is forced TRUE for any `unverified` row regardless of sample size,
@@ -1041,3 +1046,82 @@ bypassing `api_requests` yields `Ran 4 tests ... FAILED (errors=20)` with
 
 **Scope.** Unit tests only; O1–O4 remain OPEN and no live gateway was observed. The daily release path,
 the headroom contract (R38.1) and the single-snapshot rule (R36.1) are untouched.
+
+## R41 — Judge review round 12: explicit release requests, persisted cycle bounds, one resolver (2026-12-09)
+
+**Candidate — the ONLY entry that describes the SUBMITTED tree.** Working tree on top of
+`459ff88` (`main`, clean at the start of the change). No commit and no push: this is a fresh change on
+top of a pushed commit. Suite, run from the plugin root: `python -m unittest discover -s tests -q` ->
+`Ran 893 tests ... OK (skipped=3)`, exit status 0. Baseline was `Ran 886 ... OK (skipped=3)`; round 12
+adds 7 test methods (2 in `test_named_release_removes_the_historical_row.py`, 2 net in
+`test_release_measurement_is_authoritative.py`, 3 in `test_nonfinite_and_historical_window.py`).
+Every `Ran ...` elsewhere in this file is HISTORICAL and bound to its own tree.
+
+Findings A, B1 and B2 have ONE root cause: the release path had implicit fallbacks, and cycle bounds
+were re-derived from the key at read time instead of being recorded when the booking was made. The fix
+is the contract below, not three separate patches.
+
+### R41.1 — The release request matrix (`request=`)
+
+`release_alias_slot(..., request="qualified"|"bare"|"counter_only")`; omitted, the old inference is
+kept: a key spelling a cycle (`YYYY-MM@YYYY-MM-DD`) is `qualified`, a bare month or implicit release is
+`bare`. An unknown request raises `ValueError` rather than guessing. `bucket`, `request` and (for a
+qualified bucket) `legacy_bounds` are returned in every result.
+
+| request | exact row IN the addressed cycle | only a FOREIGN row in that cycle | only a SAME-KEY row OUTSIDE that cycle | no row at all |
+|---|---|---|---|---|
+| `qualified` | remove THAT row (`row_removed`; `outside_window` if it is not live today) | refuse `foreign_cycle_row`, nothing mutated | refuse `row_outside_addressed_cycle`, nothing mutated | refuse `no_booking`, nothing mutated (when the ledger is established) |
+| `bare` / implicit | legacy live-first identity, including the UNCHANGED legacy fallback scan | legacy `ambiguous_cycle_row` when the cycle holds a foreign row and the key is not live | row may be left alone; the legacy counter path remains available | counter path (`nothing_recorded` when empty) |
+| `counter_only` | n/a | n/a | n/a | decrement the counter when the alias has NO ledger row at all; ANY row refuses `booking_row_present` |
+
+`qualified` NEVER runs the fallback scan. That scan was the A defect: on Dec 21 under reset day 11,
+releasing `2026-12@2026-12-11` with no row of its own found the Dec 20 booking filed under
+`2026-12@2026-12-04` (live in the addressed cycle) and removed it — a booking the caller never
+addressed. The four qualified outcomes are exhaustive and each has a regression.
+
+### R41.2 — Persisted cycle bounds, and the ONE resolver
+
+Every monthly booking written by `reserve_alias_slot` now stores the window it was booked against on
+the ledger row:
+
+```json
+{"at": 1796947230.0, "bucket": "2026-12@2026-12-11", "n": 1,
+ "cycle": {"start": 1796947200.0, "end": 1799625600.0, "zone": "UTC"}}
+```
+
+The same pair is recorded on the bucket's `booked_keys` metadata as `cycle_start` + `cycle_end` +
+`zone`. `_resolved_cycle_window(key, data)` is the ONE resolver: it returns the persisted pair when
+present, otherwise derives the civil date as before and flags `legacy_bounds: true`. Historical reads
+(`alias_window_totals(bucket=...)`), release validation (`_cycle_row_index`, `_cycle_foreign_row`) and
+the reported `legacy_bounds` all call it, so they cannot disagree. Release MEASUREMENT still passes its
+explicit live-window epochs and therefore still prices the live slot; validation and history share the
+persisted edges.
+
+**The fallback is ONE-WAY.** A row written before this change has no bounds. It is derived exactly as
+before, reported as `legacy_bounds: true`, and nothing ever writes derived bounds back onto it: a
+derived value was never the booking's own, so freezing it would manufacture evidence. There is no path
+from `legacy_bounds: true` to a stored pair; only a NEW booking persists bounds.
+
+**R41.3 — B2: a bucket keeps the edges it was written with.** The key stores a civil date, but
+`_cycle_key_window` used to resolve that date through the timezone in effect AT READ TIME. A bucket
+written under UTC and reopened under America/Los_Angeles moved its opening epoch eight hours later
+(measured: `1796976000.0 != 1796947200.0`) and excluded a booking made just after the original
+opening. Persisted bounds fix that: the test writes under UTC, reopens under Los Angeles, and asserts
+the exact opening and closing epochs, that `[open, close)` keeps a booking one second inside and drops
+one second outside, and that release validation uses the same edges. **The fixture-portability claim in
+R35.5 and this production contract are DIFFERENT properties:** R35.5 pins Los Angeles while varying the
+host to prove the CALCULATION is host-independent; R41.3 proves a PERSISTED bucket retains its original
+edges across a timezone change, which no host-portability fixture can establish.
+
+### R41.4 — Tests and mutation proofs
+
+| Finding | Regression | Mutation (re-injecting the defect) |
+|---|---|---|
+| A: explicit qualified key removed a foreign live row | `tests/test_named_release_removes_the_historical_row.py::AnExplicitQualifiedKeyNeverBorrowsAnotherLiveRow::test_4_the_foreign_row_is_refused_and_nothing_is_mutated` — foreign-only, `request="qualified"`, asserts `foreign_cycle_row`, `row_removed/released/capacity_restored` false, `budget.json` BYTE-IDENTICAL, both counters 1, the foreign row still present. Companion `test_5_no_row_at_all_refuses_no_booking`. | `_qualified_request = False` (restore legacy fallback): `AssertionError: None != 'foreign_cycle_row' ... {'released': True, 'row_removed': True, 'capacity_restored': True, ... 'headroom_before': 9, 'headroom_after': 10}` — the foreign row was removed and headroom claimed. |
+| B1: out-of-cycle same-key row fell through to a counter decrement | `tests/test_release_measurement_is_authoritative.py::AnUnreadableRowIsNotAnAbsentRow::test_a_readable_row_outside_the_addressed_cycle_refuses_the_counter` — Nov 20 row under the day-4 key addressed on Dec 21 under day 11; asserts `row_outside_addressed_cycle`, nothing mutated (byte-identical), counter 1, row retained. Separate positive control `test_a_genuine_counter_only_charge_still_releases` and refusal `test_counter_only_refuses_when_any_ledger_row_exists`. | Hide the out-of-cycle state and the `no_booking` refusal: `AssertionError: None != 'row_outside_addressed_cycle' ... {'released': True, 'row_removed': True, 'capacity_restored': True, ... 'headroom_before': 9, 'headroom_after': 10}` — the old counter-restored-headroom fallthrough. |
+| B2: bounds re-derived through the read-time zone | `tests/test_nonfinite_and_historical_window.py::PersistedCycleBoundsSurviveTimezoneChanges` (3) — write under UTC, reopen under LA, exact epochs and edge membership; legacy row reports `legacy_bounds: true` and still resolves; release uses the persisted bounds for a booking one second inside (removed) and one second outside (refused). | Ignore persisted bounds (`_resolved_cycle_window` skips the stored pair): `AssertionError: 1796976000.0 != 1796947200.0 : reopening under America/Los_Angeles must not move the opening epoch`, and the inside row is refused as `row_outside_addressed_cycle` with `legacy_bounds: True`. |
+
+**Scope.** Unit tests only; O1–O4 remain OPEN and no live gateway was observed. Existing release,
+migration, capacity and measurement tests remain green; the only behavioural expectation updated is
+R39.1's `ambiguous_cycle_row` fixture, which is now the stricter `foreign_cycle_row` because its
+addressed key is explicitly qualified.

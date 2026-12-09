@@ -181,8 +181,8 @@ class ANamedReleaseActsOnTheEndedCyclesLedgerRow(_StoreCase):
                          f"nothing is removed when the booking cannot be identified: {out}")
         self.assertFalse(out.get("released"), f"{out}")
         self.assertFalse(out.get("capacity_restored"), f"{out}")
-        self.assertEqual(out.get("reason_code"), "ambiguous_cycle_row",
-                         f"the refusal must name the unidentifiable cycle row: {out}")
+        self.assertEqual(out.get("reason_code"), "foreign_cycle_row",
+                         f"the refusal must name the unidentifiable FOREIGN row: {out}")
         self.assertEqual(self._counter(ORIGINAL_KEY), 1,
                          "the counter must be UNTOUCHED — a decrement would report a slot while "
                          f"the row stays charged: {self._counter(ORIGINAL_KEY)}")
@@ -300,6 +300,70 @@ class ANamedHistoricalReleaseSelectsTheAddressedCyclesRowFirst(_StoreCase):
         self.assertEqual(
             self._used(dt.datetime(2026, 11, 25, 12, 0, 0, tzinfo=UTC), 4), 0,
             "the addressed booking must be gone from disk, not merely decremented in a counter")
+
+
+class AnExplicitQualifiedKeyNeverBorrowsAnotherLiveRow(_StoreCase):
+    """ROUND 12 (A): a qualified request resolves ONLY the row it names.
+
+    On Dec 21 under reset day 11 the addressed key `2026-12@2026-12-11` has no row of its own; a Dec
+    20 booking is filed under `2026-12@2026-12-04` and IS live in the addressed Dec 11 - Jan 11
+    cycle. The old live fallback scanned for "any other live booking" and removed that foreign row —
+    a booking the caller never addressed. The qualified contract has no fallback scan: a foreign-only
+    situation refuses `foreign_cycle_row` and leaves the document byte-identical.
+    """
+
+    ADDRESSED = "2026-12@2026-12-11"
+    FOREIGN = "2026-12@2026-12-04"
+
+    def _seed_foreign_only(self) -> None:
+        self._write_budget({
+            "alias_requests_month": {self.ADDRESSED: {ALIAS: 1}, self.FOREIGN: {ALIAS: 1}},
+            "alias_bookings_month": {ALIAS: [
+                {"at": dt.datetime(2026, 12, 20, 12, 0, 0, tzinfo=UTC).timestamp(),
+                 "bucket": self.FOREIGN, "n": 1},
+            ]},
+        })
+
+    def test_4_the_foreign_row_is_refused_and_nothing_is_mutated(self) -> None:
+        self._seed_foreign_only()
+        before = (self.dir / "budget.json").read_text(encoding="utf-8")
+        out = self._call(
+            lambda s: s.release_alias_slot(ALIAS, CAP, month=self.ADDRESSED,
+                                           request="qualified"),
+            dt.datetime(2026, 12, 21, 12, 0, 0, tzinfo=UTC), reset_day=11)
+        after = (self.dir / "budget.json").read_text(encoding="utf-8")
+
+        self.assertEqual(out.get("request"), "qualified", f"{out}")
+        self.assertEqual(out.get("reason_code"), "foreign_cycle_row",
+                         f"only a foreign row exists, so the release must refuse: {out}")
+        self.assertFalse(out.get("row_removed"), f"{out}")
+        self.assertFalse(out.get("released"), f"{out}")
+        self.assertFalse(out.get("capacity_restored"), f"{out}")
+        self.assertEqual(after, before,
+                         "a refused qualified release must not mutate a single persisted byte")
+        self.assertEqual(len(self._rows()), 1, f"the foreign booking stays: {self._rows()}")
+        self.assertEqual(self._counter(self.ADDRESSED), 1, "the addressed counter is untouched")
+        self.assertEqual(self._counter(self.FOREIGN), 1, "the foreign counter is untouched")
+
+    def test_5_no_row_at_all_refuses_no_booking(self) -> None:
+        """With the ledger established but nothing for the addressed cycle, a qualified request is
+        a no-op answer, not permission to decrement a counter or borrow a row."""
+        self._write_budget({
+            "alias_requests_month": {self.ADDRESSED: {ALIAS: 1}},
+            "alias_bookings_month": {ALIAS: []},
+        })
+        before = (self.dir / "budget.json").read_text(encoding="utf-8")
+        out = self._call(
+            lambda s: s.release_alias_slot(ALIAS, CAP, month=self.ADDRESSED,
+                                           request="qualified"),
+            dt.datetime(2026, 12, 21, 12, 0, 0, tzinfo=UTC), reset_day=11)
+        after = (self.dir / "budget.json").read_text(encoding="utf-8")
+
+        self.assertEqual(out.get("reason_code"), "no_booking", f"{out}")
+        self.assertFalse(out.get("row_removed"), f"{out}")
+        self.assertEqual(after, before, "nothing may be mutated when there is no booking")
+        self.assertEqual(self._counter(self.ADDRESSED), 1,
+                         "the counter is not a licence to release without a row")
 
 
 if __name__ == "__main__":

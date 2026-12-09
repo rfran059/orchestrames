@@ -202,3 +202,157 @@ class HistoricalQualifiedBucketUsesItsOwnCycleTests(unittest.TestCase):
         self.assertEqual(
             len(interior) + 1, got["api_requests"],
             f"one inclusive opener row plus the two interior rows: {got}")
+
+
+class PersistedCycleBoundsSurviveTimezoneChanges(unittest.TestCase):
+    """ROUND 12 (B2): a written cycle keeps the edges it was BOOKED with.
+
+    The key stores a civil date; before this fix every reader resolved that date through the
+    timezone in effect AT READ TIME. A bucket written under UTC and reopened under
+    America/Los_Angeles therefore moved its opening epoch eight hours later and a booking made just
+    after the original opening fell outside its own cycle. These fixtures pin the persisted pair and
+    its edge membership; they are a PRODUCTION contract, distinct from the host-portability control in
+    `HistoricalQualifiedBucketUsesItsOwnCycleTests` (which pins LA at write time and varies the host).
+    """
+
+    def setUp(self) -> None:
+        self.dir = Path(tempfile.mkdtemp(prefix="persisted_bounds_"))
+        self._orig = OrchestrateStore.__dict__["_alias_model_ids"]
+        OrchestrateStore._alias_model_ids = staticmethod(lambda alias: {MODEL})
+
+    def tearDown(self) -> None:
+        OrchestrateStore._alias_model_ids = staticmethod(self._orig)
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def _write_budget(self, payload: dict) -> None:
+        base = {"alias_requests": {}, "daily": {}, "weekly": {}, "total": 0}
+        base.update(payload)
+        (self.dir / "budget.json").write_text(json.dumps(base), encoding="utf-8")
+
+    def _budget(self) -> dict:
+        return json.loads((self.dir / "budget.json").read_text(encoding="utf-8"))
+
+    def _rows(self) -> list:
+        return list((self._budget().get("alias_bookings_month") or {}).get("flint") or [])
+
+    def _counter(self, key: str) -> int:
+        raw = self._budget()
+        return int(((raw.get("alias_requests_month") or {}).get(key) or {}).get("flint", 0))
+
+    def _telemetry(self, timestamps: list) -> None:
+        with (self.dir / "telemetry.jsonl").open("w", encoding="utf-8") as fh:
+            for ts in timestamps:
+                fh.write(json.dumps({"type": "subagent_outcome", "ts": ts,
+                                     "model": MODEL, "route_key": "flint"}) + "\n")
+
+    def test_bounds_written_under_utc_are_unchanged_when_reopened_in_los_angeles(self) -> None:
+        open_epoch = dt.datetime(2026, 12, 11, 0, 0, 0, tzinfo=UTC).timestamp()
+        close_epoch = dt.datetime(2027, 1, 11, 0, 0, 0, tzinfo=UTC).timestamp()
+        book = dt.datetime(2026, 12, 11, 0, 0, 30, tzinfo=UTC)
+        store = OrchestrateStore(data_dir=self.dir)
+        with mock.patch("orchestrate.store._local_tz", return_value=UTC), \
+             mock.patch.object(store, "_configured_reset_day", return_value=11), \
+             mock.patch("orchestrate.store._utc_now", return_value=book):
+            grant = store.reserve_alias_slot("flint", 10, period="month")
+        key = str(grant.get("bucket") or "")
+        self.assertEqual(key, "2026-12@2026-12-11", f"fixture must book the day-11 cycle: {grant}")
+
+        rows = self._rows()
+        self.assertEqual(len(rows), 1, f"one authoritative row: {rows}")
+        stored = rows[0].get("cycle") or {}
+        self.assertEqual(stored.get("start"), open_epoch,
+                         f"the write must persist its OWN opening epoch: {rows[0]}")
+        self.assertEqual(stored.get("end"), close_epoch,
+                         f"the write must persist its OWN closing epoch: {rows[0]}")
+        self.assertEqual(stored.get("zone"), str(UTC),
+                         f"the billing zone is recorded as provenance: {rows[0]}")
+
+        # One second BEFORE the opener, exactly on it, one second inside, one second before the
+        # closer, and exactly on the closer. Opening is inclusive, closing exclusive.
+        self._telemetry([open_epoch - 1.0, open_epoch, open_epoch + 1.0,
+                         close_epoch - 1.0, close_epoch])
+        fresh = OrchestrateStore(data_dir=self.dir)
+        with mock.patch("orchestrate.store._local_tz", return_value=LA):
+            got = fresh.alias_window_totals(
+                {"flint": 1000}, {"flint": "month"},
+                bucket=key, reset_day=11)["flint"]
+
+        self.assertEqual(got["window_start"], open_epoch,
+                         "reopening under America/Los_Angeles must not move the opening epoch")
+        self.assertEqual(got["window_end"], close_epoch,
+                         "reopening under America/Los_Angeles must not move the closing epoch")
+        self.assertFalse(got["legacy_bounds"],
+                         "a persisted row must report that stored bounds supplied the edges")
+        self.assertEqual(got["api_requests"], 3,
+                         "membership is [open, close): open, open+1 and close-1 count; "
+                         f"open-1 and close do not: {got}")
+
+    def test_a_legacy_row_without_bounds_reports_legacy_bounds_and_still_resolves(self) -> None:
+        key = "2026-12@2026-12-04"
+        open_epoch = _local_to_utc(dt.datetime(2026, 12, 4, 0, 0, 0)).timestamp()
+        close_epoch = _local_to_utc(dt.datetime(2027, 1, 4, 0, 0, 0)).timestamp()
+        self._write_budget({
+            "alias_requests_month": {key: {"flint": 1}},
+            "alias_bookings_month": {"flint": [
+                {"at": _local_to_utc(dt.datetime(2026, 12, 6, 12, 0, 0)).timestamp(),
+                 "bucket": key, "n": 1},
+            ]},
+        })
+        self._telemetry([open_epoch, open_epoch + 60.0, close_epoch])
+        fresh = OrchestrateStore(data_dir=self.dir)
+        with mock.patch("orchestrate.store._local_tz", return_value=LA):
+            got = fresh.alias_window_totals(
+                {"flint": 1000}, {"flint": "month"},
+                bucket=key, reset_day=4)["flint"]
+        self.assertTrue(got["legacy_bounds"],
+                        "a row written before bounds existed must say the edges were derived")
+        self.assertEqual(got["window_start"], open_epoch,
+                         f"the legacy derivation must still resolve in the pinned zone: {got}")
+        self.assertEqual(got["window_end"], close_epoch, f"{got}")
+        self.assertEqual(got["api_requests"], 2,
+                         f"[open, close) keeps open and open+1 and drops the closer: {got}")
+
+    def test_release_uses_persisted_bounds_for_edge_membership(self) -> None:
+        key = "2026-12@2026-12-11"
+        open_epoch = dt.datetime(2026, 12, 11, 0, 0, 0, tzinfo=UTC).timestamp()
+        close_epoch = dt.datetime(2027, 1, 11, 0, 0, 0, tzinfo=UTC).timestamp()
+        release_now = dt.datetime(2026, 12, 21, 12, 0, 0, tzinfo=UTC)
+        cycle = {"start": open_epoch, "end": close_epoch, "zone": "UTC"}
+
+        # ONE SECOND INSIDE stays inside after reopening in Los Angeles: the row is removed.
+        self._write_budget({
+            "alias_requests_month": {key: {"flint": 1}},
+            "alias_bookings_month": {"flint": [
+                {"at": open_epoch + 1.0, "bucket": key, "n": 1, "cycle": dict(cycle)},
+            ]},
+        })
+        fresh = OrchestrateStore(data_dir=self.dir)
+        with mock.patch("orchestrate.store._local_tz", return_value=LA), \
+             mock.patch.object(fresh, "_configured_reset_day", return_value=11), \
+             mock.patch("orchestrate.store._utc_now", return_value=release_now):
+            inside = fresh.release_alias_slot("flint", 10, month=key, request="qualified")
+        self.assertFalse(inside.get("legacy_bounds"), f"{inside}")
+        self.assertTrue(inside.get("row_removed"),
+                        "a booking one second inside the PERSISTED window must be released even "
+                        f"though LA-derived bounds would exclude it: {inside}")
+        self.assertEqual(self._rows(), [], "the validated row is gone")
+
+        # ONE SECOND OUTSIDE stays outside: the same key's row is refused, nothing mutates.
+        self._write_budget({
+            "alias_requests_month": {key: {"flint": 1}},
+            "alias_bookings_month": {"flint": [
+                {"at": open_epoch - 1.0, "bucket": key, "n": 1, "cycle": dict(cycle)},
+            ]},
+        })
+        before = (self.dir / "budget.json").read_text(encoding="utf-8")
+        fresh2 = OrchestrateStore(data_dir=self.dir)
+        with mock.patch("orchestrate.store._local_tz", return_value=LA), \
+             mock.patch.object(fresh2, "_configured_reset_day", return_value=11), \
+             mock.patch("orchestrate.store._utc_now", return_value=release_now):
+            outside = fresh2.release_alias_slot("flint", 10, month=key, request="qualified")
+        after = (self.dir / "budget.json").read_text(encoding="utf-8")
+        self.assertEqual(outside.get("reason_code"), "row_outside_addressed_cycle", f"{outside}")
+        self.assertFalse(outside.get("row_removed"), f"{outside}")
+        self.assertEqual(after, before, "a refused release mutates nothing")
+        self.assertEqual(self._counter(key), 1, "the counter is untouched")
+        self.assertEqual(len(self._rows()), 1, "the out-of-cycle row stays")
