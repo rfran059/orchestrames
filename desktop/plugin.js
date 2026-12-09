@@ -682,7 +682,7 @@ function JudgeCard({ judge }) {
     // "Judge" is the ROLE. The alias (`sol`) is a resolved-model detail and appears in `right`,
     // never in the title — `Sol — the release judge` made the role unreadable as a role.
     title: 'Judge',
-    desc: `Single-shot review through sol_plan and sol_check. It never receives a dispatch, so its calls are counted apart from the aliases above; each one spends Codex plan allowance.`,
+    desc: `Single-shot review through judge_plan and judge_check. It never receives a dispatch, so its calls are counted apart from the aliases above; each one spends Codex plan allowance.`,
     right: jsxs('span', { style: { display: 'inline-flex', gap: '5px', alignItems: 'center' }, children: [
       jsx('span', { style: S.pill(billingTone('plan')), children: humanLabel('plan') }),
       jsx('span', { style: { ...S.mono, fontSize: '10.5px', color: C.muted }, children: judge.alias }),
@@ -1557,7 +1557,7 @@ function GatesView({ data }) {
     children: [
       jsx(Card, {
         title: 'Release verdicts',
-        desc: 'sol_check outcomes. A release binds the diff fingerprint; any further file change voids it.',
+        desc: 'judge_check outcomes. A release binds the diff fingerprint; any further file change voids it.',
         children: releases.length === 0
           ? jsx(Empty, { children: 'No gate calls recorded.' })
           : jsxs('table', { style: S.table, children: [

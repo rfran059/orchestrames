@@ -176,7 +176,7 @@ class GitCaptureFailsClosedTests(unittest.TestCase):
 
 
 class _FakeLlm:
-    """Minimal stand-in: `sol_check` is patched at the judge boundary, so this is never called."""
+    """Minimal stand-in: `judge_check` is patched at the judge boundary, so this is never called."""
 
     def __init__(self) -> None:
         self.calls: list[Any] = []
@@ -200,10 +200,10 @@ class ReleaseWriteTests(unittest.TestCase):
         return GateHandlers(ctx=_FakeCtx(), store=store, get_settings=lambda: settings)
 
     def test_a_missing_governed_plan_is_a_veto_not_a_skip(self) -> None:
-        """Drives the REAL sol_check: a deleted governed ledger must not come back `release`.
+        """Drives the REAL judge_check: a deleted governed ledger must not come back `release`.
 
         The rejected behaviour gated the whole plan block on `plan_path is not None`, so a deleted
-        ledger skipped every plan veto and sol_check persisted a release with commit_unblocked=true —
+        ledger skipped every plan veto and judge_check persisted a release with commit_unblocked=true —
         while the commit hook, reading `plan_required` off the conversation, still refused the commit.
         This exercises the handler and inspects what was PERSISTED, not a copy of the predicate.
         """
@@ -249,7 +249,7 @@ class ReleaseWriteTests(unittest.TestCase):
                                           "judge_alias": "deepseek", "fallback_used": False,
                                           "fallback_reason": "", "sol_unavailable": False,
                                           "usage": {}}):
-                out = json.loads(handlers.sol_check(
+                out = json.loads(handlers.judge_check(
                     {"repo_path": str(repo), "goal": "g", "test_command": "true",
                      "test_output": "ok"},
                     conversation_id="c1",

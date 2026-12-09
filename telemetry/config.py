@@ -57,7 +57,7 @@ class TelemetryConfig:
     paid_model_patterns: tuple[str, ...] = ("sol", "deepseek")
 
     # Ordered delegation aliases from cheapest -> strongest for task-level escalation.
-    # Never includes Sol (Sol stays strictly single-shot via sol_plan / sol_check).
+    # Never includes Sol (Sol stays strictly single-shot via judge_plan / judge_check).
     # flint and swift are NOT rungs. flint is an equal-intelligence ALTERNATIVE to qwen4 (offline
     # fallback / light parallelism), and swift is the same local box. `next_alias` climbs provider-
     # side, so a local failure lands on beam.

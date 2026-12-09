@@ -3,9 +3,17 @@ version: "3.1.0"
 description: >-
   7-alias Hermes Agent routing, gating & observability plugin: DeepSeek V4.1 Flash orchestrator/specialist/reviewer,
   live-probed 8-lane local Basalt with automatic offline rerouting to free Flint 1.1 (262k) and Beam 1.0 Contributor (1M),
-  single-shot budgeted GPT 6.2 Sol gates, plus integrated raw token telemetry, cache-aware compaction,
+  a single-shot judge whose alias is configurable (delegation.backends.orchestrate.judge_alias; Sol by default),
+  plus integrated raw token telemetry, cache-aware compaction,
   quality-preserving loop guard, task-level escalation, /tokens command, and Desktop status-bar chip.
+# The judge resolves its provider/model from the alias table at call time, so it needs the host's
+# provider/model override gates. Declared here; grant them once via `hermes plugins capabilities`.
+capabilities:
+  - llm.provider_override
+  - llm.model_override
 provides_tools:
+  - judge_plan
+  - judge_check
   - sol_plan
   - sol_check
   - orchestrate_lane

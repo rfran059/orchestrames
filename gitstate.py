@@ -32,7 +32,7 @@ class GitSnapshot:
     max_diff_chars: int = 0
     #: TRUE when a git call used to COLLECT the diff failed (timeout, lock, OS error). It is NOT the
     #: same as "no changes": `_run_git` converts a failure into `stdout=""`, so an unreadable diff was
-    #: indistinguishable from an empty one and `sol_check` could release a change it never saw — a
+    #: indistinguishable from an empty one and `judge_check` could release a change it never saw — a
     #: fail-OPEN on the one gate whose whole job is to fail closed. A release over this is vetoed.
     diff_unverifiable: bool = False
     #: The command that failed, so a refusal can name what could not be read.
@@ -249,7 +249,7 @@ def staged_index_problem(repo_root: str) -> str | None:
         return (
             "the staged content differs from the working tree "
             f"({listed}). A release authorizes exactly what will be committed, so stage the "
-            "reviewed version (or re-run sol_check on what you intend to commit)."
+            "reviewed version (or re-run judge_check on what you intend to commit)."
         )
     return "could not compare the index against the working tree"
 
@@ -260,7 +260,7 @@ def compute_diff_fingerprint(repo_path: str | None = None) -> tuple[str | None, 
     Deliberately does NOT include `git status` output or the staged/unstaged split. Those change
     when a file is merely staged, which used to void a release verdict on the exact byte-identical
     change the judge had just approved. ``git diff HEAD`` reports worktree-vs-HEAD, so staging
-    before or after ``sol_check`` produces the same hash while a real content edit still changes it.
+    before or after ``judge_check`` produces the same hash while a real content edit still changes it.
     """
     repo_root = resolve_repo_root(repo_path)
     if not repo_root:

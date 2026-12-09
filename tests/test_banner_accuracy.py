@@ -47,7 +47,7 @@ class BannerAccuracyTests(unittest.TestCase):
 
     def test_names_gate_by_function_not_one_model(self):
         text = _render()
-        self.assertIn("sol_plan/sol_check", text)
+        self.assertIn("judge_plan/judge_check", text)
         self.assertNotIn("Sol:", text)
 
     def test_free_of_retired_vocabulary(self):

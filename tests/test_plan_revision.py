@@ -81,7 +81,7 @@ class TestPlanRevision(unittest.TestCase):
                     "plan_changes": ["switch to constant-time compare"]},
             model="gpt-6.2-sol", provider="openai-codex", usage={},
         ))
-        out = json.loads(self.gates.sol_plan(
+        out = json.loads(self.gates.judge_plan(
             {"gate": "plan", "goal": "Fix auth", "plan": "1. Edit auth.py"},
             conversation_id="c1",
         ))
@@ -99,7 +99,7 @@ class TestPlanRevision(unittest.TestCase):
             parsed={"verdict": "change", "summary": "needs work", "findings": []},
             model="gpt-6.2-sol", provider="openai-codex", usage={},
         ))
-        out = json.loads(self.gates.sol_plan(
+        out = json.loads(self.gates.judge_plan(
             {"gate": "plan", "goal": "Fix auth", "plan": "1. Edit auth.py"},
             conversation_id="c2",
         ))
@@ -114,7 +114,7 @@ class TestPlanRevision(unittest.TestCase):
             parsed={"verdict": "run", "summary": "fine", "findings": [], "revised_plan": "", "plan_changes": []},
             model="gpt-6.2-sol", provider="openai-codex", usage={},
         ))
-        out = json.loads(self.gates.sol_plan(
+        out = json.loads(self.gates.judge_plan(
             {"gate": "plan", "goal": "Fix auth", "plan": "1. Use hmac"},
             conversation_id="c3",
         ))
@@ -131,7 +131,7 @@ class TestPlanRevision(unittest.TestCase):
             parsed={"verdict": "run", "summary": "fine", "findings": []},
             model="gpt-6.2-sol", provider="openai-codex", usage={},
         ))
-        out = json.loads(self.gates.sol_plan(
+        out = json.loads(self.gates.judge_plan(
             {"gate": "plan", "goal": "Fix auth", "plan": "1. Use hmac"},
             conversation_id="c4",
         ))

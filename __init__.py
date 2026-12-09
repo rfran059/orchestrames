@@ -11,6 +11,8 @@ from .gates import GateHandlers
 from .health import BasaltHealthMonitor
 from .runtime import OrchestrateRuntime
 from .schemas import (
+    JUDGE_CHECK_TOOL_SCHEMA,
+    JUDGE_PLAN_TOOL_SCHEMA,
     ORCHESTRATE_LANE_TOOL_SCHEMA,
     ORCHESTRATE_PLAN_TOOL_SCHEMA,
     ORCHESTRATE_STATUS_TOOL_SCHEMA,
@@ -127,7 +129,10 @@ def register(ctx: Any) -> None:
         ctx.register_auxiliary_task(
             initial_settings.sol_task,
             display_name="Judge (Sol)",
-            description="Single-shot plan, deadlock, and release-gate calls to OpenAI/gpt-6.2-sol.",
+            description=(
+                "Single-shot plan, deadlock, and release-gate calls to the configured judge alias "
+                "(delegation.backends.orchestrate.judge_alias; Sol by default)."
+            ),
             defaults={},
         )
         ctx.register_auxiliary_task(
@@ -147,6 +152,20 @@ def register(ctx: Any) -> None:
     gates = GateHandlers(ctx=ctx, store=store, get_settings=get_settings)
     runtime.gates = gates
 
+    ctx.register_tool(
+        name="judge_plan",
+        toolset="orchestrate",
+        schema=JUDGE_PLAN_TOOL_SCHEMA,
+        handler=gates.judge_plan,
+    )
+    ctx.register_tool(
+        name="judge_check",
+        toolset="orchestrate",
+        schema=JUDGE_CHECK_TOOL_SCHEMA,
+        handler=gates.judge_check,
+    )
+    # Deprecated names, kept so a prompt/cron/skill written before the rename still works. Each
+    # forwards to the judge_* handler and warns once per process.
     ctx.register_tool(
         name="sol_plan",
         toolset="orchestrate",

@@ -574,7 +574,7 @@ def push_authorization_problem(command: str, repo_hint: str | None, approved_sha
             return (
                 f"the released commit is {approved_sha[:12]}, but "
                 f"{'`' + branch + '` points at ' if branch else 'HEAD is '}{head[:12]}. "
-                "Push the released commit, or release the new one with sol_check."
+                "Push the released commit, or release the new one with judge_check."
             )
         # IMPORTANT: keep inspecting the remaining segments. Returning None here authorized the
         # WHOLE command from the first good segment, so `git push origin main && git push -f ...`
@@ -695,6 +695,22 @@ def _local_window_label(settings: Any) -> str:
     return f"{big // 1024}k"
 
 
+def _judge_alias_label(settings: Any) -> str:
+    """Name the alias the judge ACTUALLY runs on, from the alias table.
+
+    The banner used to claim `sol` unconditionally; once `judge_alias` is configurable that became a
+    lie for any install pointing it elsewhere. An unresolvable alias is stated as such — that is the
+    one case where the operator most needs the banner to tell the truth.
+    """
+    try:
+        route = settings.judge_route()
+    except Exception:
+        return f"`{getattr(settings, 'judge_alias', '?')}` (UNCONFIGURED — judge calls will fail)"
+    ctx_len = route.get("context_length")
+    ctx_txt = f", {int(ctx_len):,} ctx" if isinstance(ctx_len, int) and ctx_len > 0 else ""
+    return f"`{route.get('name')}` ({route.get('model') or '?'}{ctx_txt})"
+
+
 def build_turn_context(
     conv: dict[str, Any],
     budget: dict[str, Any],
@@ -785,7 +801,7 @@ def build_turn_context(
         (
             f"Lane: {lane} | Release gate: {'RELEASED' if release_ok else 'PENDING'} | "
             f"Gates: {'UNLOCKED (this conversation)' if unlocked else 'ENFORCED'} | "
-            f"Judge (sol_plan/sol_check): {budget.get('summary') or 'uncapped'}"
+            f"Judge (judge_plan/judge_check): {budget.get('summary') or 'uncapped'}"
         ),
         local_line,
         (
@@ -801,7 +817,8 @@ def build_turn_context(
             "beam (thinker ONLY: long-context synthesis, multi-file refactors, cross-module "
             f"reasoning, 1M, free; plugin cap {beam_cap_label}, API REQUESTS per tool call) -> "
             "deepseek (you + specialist/reviewer: hard thinking/vision/escalation, 1M) -> "
-            "the configured judge (sol_plan/sol_check only; this install routes to `sol`, 1.05M)."
+            "the configured judge (judge_plan/judge_check only; this install routes to "
+            f"{_judge_alias_label(settings)})."
         ),
         (
             "IMAGES: flint and beam are text-only and cannot accept images. Any delegated task "
@@ -812,15 +829,15 @@ def build_turn_context(
         ),
         (
             "Lanes: quick (do directly) | standard (scout/worker -> coder/thinker -> proof -> DeepSeek reviewer) | "
-            "high (build/specialist -> proof -> DeepSeek reviewer -> sol_check BEFORE git commit/push; "
-            "sol_plan(gate=plan) is optional advisory review — it blocks no edits, but calling it voids "
+            "high (build/specialist -> proof -> DeepSeek reviewer -> judge_check BEFORE git commit/push; "
+            "judge_plan(gate=plan) is optional advisory review — it blocks no edits, but calling it voids "
             "an outstanding release verdict)."
         ),
         (
             "ASKING THE USER: you hold the project picture, so when a decision is genuinely the user's "
             "— a product requirement, a destructive/irreversible step, a security tradeoff, scope or "
             "cost, or two reasonable paths with different blast radius — ask them directly with the "
-            "clarify tool instead of guessing or deferring to the judge (sol_plan/sol_check). Agents below you cannot ask "
+            "clarify tool instead of guessing or deferring to the judge (judge_plan/judge_check). Agents below you cannot ask "
             "(children have no clarify), so their open questions surface in their results: relay those "
             "to the user too, with the context they lack. One clarify call, grouped questions, then "
             "wait — do not proceed on an assumption you flagged as load-bearing."
@@ -843,7 +860,7 @@ def build_turn_context(
             # Sol asked for a human decision. The plan gate no longer blocks edits, but these are
             # still product/security tradeoffs the orchestrator must not answer on the user's behalf.
             lines.append(
-                "THE JUDGE (sol_plan/sol_check) ASKED YOU A QUESTION. Relay these to the user verbatim (clarify tool, one call) "
+                "THE JUDGE (judge_plan/judge_check) ASKED YOU A QUESTION. Relay these to the user verbatim (clarify tool, one call) "
                 "before proceeding:"
             )
             for i, q in enumerate(questions, 1):
@@ -858,7 +875,7 @@ def build_turn_context(
         elif conv.get("release_verdict") == "stop":
             # A STOP is surfaced HERE, at the checkpoint, not only when the agent tries to commit.
             #
-            # Measured: 17 of 17 sol_check calls returned 'stop' and none returned 'release', yet most
+            # Measured: 17 of 17 judge_check calls returned 'stop' and none returned 'release', yet most
             # commits happened anyway — because a stop was discovered only as a blocked `git commit`,
             # and the cheapest escape from that block was `/orchestrate unlock`. Reporting the findings
             # at the moment they exist turns the judge into a reviewer with something to say, instead
@@ -867,7 +884,7 @@ def build_turn_context(
             findings = [str(f) for f in (conv.get("release_findings") or []) if str(f).strip()]
             lines.append(
                 "GATE ACTIVE: the judge REVIEWED the current diff and did NOT release it. "
-                "git commit / git push stay BLOCKED. Fix the listed defects and call sol_check again."
+                "git commit / git push stay BLOCKED. Fix the listed defects and call judge_check again."
                 + (f" Blocking reason: {blocking}" if blocking else "")
             )
             for i, finding in enumerate(findings[:5], 1):
@@ -883,7 +900,7 @@ def build_turn_context(
             )
         else:
             lines.append(
-                "GATE ACTIVE: git commit / git push are BLOCKED until sol_check returns verdict='release'. "
+                "GATE ACTIVE: git commit / git push are BLOCKED until judge_check returns verdict='release'. "
                 "Code-execution tools (execute_code, python_repl, run_code, code_interpreter) are refused "
                 "in this lane; shell is otherwise unrestricted. This gate reads the terminal command "
                 "string, so it is a workflow control, not a boundary."
@@ -891,14 +908,14 @@ def build_turn_context(
 
     if stops >= 2:
         lines.append(
-            f"STOP LIMIT: sol_check returned 'stop' {stops} times on the current change (reset by a "
+            f"STOP LIMIT: judge_check returned 'stop' {stops} times on the current change (reset by a "
             "release verdict or by editing a file). Ask the user before another cycle."
         )
 
     if fails >= settings.local_fail_threshold + settings.deepseek_fail_threshold:
         lines.append(
             f"DEADLOCK ESCALATION ({fails} consecutive test/build failures): "
-            "Call sol_plan(gate='deadlock') with the failing command, exact output, and attempts so far."
+            "Call judge_plan(gate='deadlock') with the failing command, exact output, and attempts so far."
         )
     elif fails >= settings.local_fail_threshold:
         lines.append(

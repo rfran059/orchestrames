@@ -472,7 +472,7 @@ def _fmt_iso(ts: Any) -> str | None:
 
 DEFAULT_LADDER = ["qwen4", "flint", "beam", "deepseek"]
 
-# Sol is NOT a subagent alias: it is the single-shot judge reached through sol_plan / sol_check. It
+# Sol is NOT a subagent alias: it is the single-shot judge reached through judge_plan / judge_check. It
 # never receives a dispatch, so it produces no `route` event — which is why it was invisible in
 # Routes, absent from the Config ladder, and unranked in the role strip despite judging every gate
 # call. Declared once here and appended to the places that should show it.
@@ -491,7 +491,7 @@ SOL_ALIAS = {
     "paid": True,  # retained for display back-compat; `billing` is authoritative
     "single_shot": True,
     "description": (
-        "GPT 6.2 Sol via Codex OAuth (1.05M ctx). Single-shot judge only — sol_plan and sol_check. "
+        "GPT 6.2 Sol via Codex OAuth (1.05M ctx). Single-shot judge only — judge_plan and judge_check. "
         "Never a delegated subagent. Paid: provider quota applies."
     ),
 }
@@ -2794,7 +2794,7 @@ def _route_rows(ledger: Iterable[Mapping[str, Any]],
 def _sol_route_row(ledger: Iterable[Mapping[str, Any]]) -> dict[str, Any] | None:
     """A Routes row for Sol, built from GATE events rather than `route` events.
 
-    Sol is reached through sol_plan/sol_check, not a dispatch, so it never emits a `route` event and
+    Sol is reached through judge_plan/judge_check, not a dispatch, so it never emits a `route` event and
     was entirely absent from the Routes table despite judging every gate call. Counting gate events
     is the correct denominator: one gate call is one Sol request.
     """
@@ -3516,7 +3516,7 @@ def _health(settings: Mapping[str, Any], budget: Mapping[str, Any],
         ("before first release: " + ", ".join(orphan_commits[:3])) if orphan_commits else "ordering sane",
         why=("A commit was recorded with no release verdict before it, so the change was never "
              "judged — the gate was bypassed, not satisfied."),
-        fix="Historical. Going forward, call sol_check and get verdict='release' before committing.")
+        fix="Historical. Going forward, call judge_check and get verdict='release' before committing.")
 
     # 5. The ledger is being written at all.
     add("ledger_present", "Ledger has records (the plugin is loaded and routing)",
@@ -3876,7 +3876,7 @@ AUX_ROUTES: tuple[tuple[str, str, str], ...] = (
     # one route that dominates aux cost the one route the panel did not show.
     ("approval", "Approval", "Auto-approves or escalates a tool call before it runs."),
     ("compression", "Compaction", "Summarises the conversation when the context window fills."),
-    ("judge_sol", "Judge (Sol)", "Release gate: single-shot sol_plan / sol_check."),
+    ("judge_sol", "Judge (Sol)", "Release gate: single-shot judge_plan / judge_check."),
     ("judge_fallback", "Judge (fallback)", "Release gate when Sol is unavailable."),
     ("vision", "Vision", "Image understanding for the auxiliary alias."),
     ("title_generation", "Title generation", "Names a conversation on its first turn."),

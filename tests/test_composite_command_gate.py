@@ -60,7 +60,7 @@ class CompositeCommandGateTests(unittest.TestCase):
 
     # ------------------------------------------------------------------ the gate
     def test_a_release_command_with_no_release_is_blocked_on_the_commit_half(self) -> None:
-        """No sol_check release: the composite must be refused for the COMMIT, not waved through.
+        """No judge_check release: the composite must be refused for the COMMIT, not waved through.
 
         Before the fix this command was classified push-only, so with no approved push SHA the
         block came from the push branch and the commit checks silently never ran. The message must
@@ -92,7 +92,7 @@ class CompositeCommandGateTests(unittest.TestCase):
             "an approved push must not authorize the commit half of a composite command")
         # Name the COMMIT reason specifically. A block for the push half would mean the push
         # authorization is broken, which is a different defect and must not satisfy this test.
-        self.assertIn("sol_check", str(blocked.get("message", "")),
+        self.assertIn("judge_check", str(blocked.get("message", "")),
                       "the refusal must come from the commit half (missing release verdict)")
 
     def test_a_plain_push_does_not_require_a_release_fingerprint(self) -> None:

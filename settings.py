@@ -116,6 +116,42 @@ DEFAULT_ALIASES: list[dict[str, Any]] = [
     },
 ]
 
+
+# ------------------------------------------------------------------------------------ judge alias
+#: The judge is addressed by ALIAS, not by a pinned model id. That is what lets an operator point
+#: the release gate at any alias they already run — a local Basalt model, another provider, or the
+#: default Sol — without a code change.
+#:
+#: `sol` is deliberately NOT in DEFAULT_ALIASES: it never receives a delegated dispatch (Sol cannot
+#: be spawned as a subagent), so putting it in the routing table would advertise a route that does
+#: not exist. It is declared here and merged into the JUDGE's view of the alias table instead.
+#: This entry is the one place the default model id lives; everything else reads `judge_route()`.
+SOL_JUDGE_ALIAS: dict[str, Any] = {
+    "name": "sol",
+    "provider": "openai-codex",
+    "model": "gpt-6.2-sol",
+    "context_length": 1_050_000,
+    "billing": "plan",
+    "supports_vision": False,
+    "single_shot": True,
+    "description": (
+        "GPT 6.2 Sol via Codex OAuth, 1.05M ctx. Single-shot judge behind judge_plan / judge_check. "
+        "Never a delegated subagent."
+    ),
+}
+
+#: Default judge alias. `delegation.backends.orchestrate.judge_alias` overrides it.
+DEFAULT_JUDGE_ALIAS = "sol"
+
+
+class JudgeAliasError(ValueError):
+    """The configured judge alias is not present in the alias table.
+
+    Raised instead of silently falling back to Sol: a typo in `judge_alias` must be obvious, not a
+    gate that quietly reviews with a different model than the operator chose.
+    """
+
+
 # --------------------------------------------------------------------------------------- billing
 # Five classes, because "free" was doing three different jobs and reporting all of them as costing
 # nothing is how a spent allowance looks untouched:
@@ -494,7 +530,7 @@ APPROVAL_FALLBACK_ORDER: tuple[str, ...] = ("deepseek", "sol")
 
 #: Aliases from APPROVAL_ALLOWED_ALIASES that can actually EXECUTE an approval as a delegated subagent.
 #:
-#: Sol is allowed by POLICY but is single-shot only (`sol_plan`/`sol_check`), so it can never be
+#: Sol is allowed by POLICY but is single-shot only (`judge_plan`/`judge_check`), so it can never be
 #: dispatched through `route_task` — that path raises unconditionally. Picking candidates from the full
 #: fallback order therefore offered sol as the fix for a misrouted approval and then died with
 #: "GPT 6.2 Sol cannot run as a delegated subagent", a message that never mentions the operator's
@@ -692,6 +728,10 @@ class OrchestrateSettings:
     # AUX_TASK_RENAMES) so an existing config.yaml keeps working without an edit.
     sol_task: str = "judge_sol"
     fallback_task: str = "judge_fallback"
+    #: Which alias the single-shot judge runs on. Resolved THROUGH THE ALIAS TABLE at call time
+    #: (`judge_route()`), so this may name a local Basalt alias, another provider, or the built-in
+    #: Sol entry. An unknown name fails loudly instead of silently falling back to Sol.
+    judge_alias: str = DEFAULT_JUDGE_ALIAS
     # Sol spend caps. 0 = no plugin-imposed limit: the provider quota is the real ceiling, and a
     # local counter only makes the gate refuse to try Sol. Set a positive number to restore gating.
     #
@@ -702,7 +742,7 @@ class OrchestrateSettings:
     sol_budget_per_day: int = 0
     sol_budget_per_week: int = 0
     # Auto-run the release review at the proof checkpoint (a green test/build). This spends Sol
-    # WITHOUT being asked, and that is intended: the measured history is 17 of 17 sol_check calls
+    # WITHOUT being asked, and that is intended: the measured history is 17 of 17 judge_check calls
     # returning `stop` with substantive findings while 73 commits went through, because review only
     # happened when an agent was already blocked and the cheapest escape was `/orchestrate unlock`.
     # Reviewing when the evidence appears is what makes the judge useful.
@@ -712,10 +752,11 @@ class OrchestrateSettings:
     auto_review_enabled: bool = True
     auto_review_min_files: int = 3
     auto_review_min_lines: int = 40
-    # Response-model substrings that prove a call was answered by the Sol gate rather than by the
-    # auxiliary ladder's silent fallback to the main provider (Sol 429s on an exhausted plan).
+    # Response-model patterns that prove the JUDGE answered rather than the auxiliary ladder's
+    # silent fallback to the main provider. Empty = derive the pattern from the resolved judge
+    # alias's model id (the default), so a judge pointed at any alias is verified against ITS model.
     # Matched against model-id segments, so `solar-mini` is NOT Sol.
-    sol_model_patterns: list[str] = field(default_factory=lambda: ["gpt-6.2-sol"])
+    sol_model_patterns: list[str] = field(default_factory=list)
     edit_tools: list[str] = field(default_factory=lambda: list(DEFAULT_EDIT_TOOLS))
     code_tools: list[str] = field(default_factory=lambda: list(DEFAULT_CODE_TOOLS))
     shell_tools: list[str] = field(default_factory=lambda: list(DEFAULT_SHELL_TOOLS))
@@ -741,6 +782,50 @@ class OrchestrateSettings:
 
     def alias_map(self) -> dict[str, dict[str, Any]]:
         return {str(t["name"]): dict(t) for t in self.aliases if isinstance(t, dict) and t.get("name")}
+
+    def judge_alias_map(self) -> dict[str, dict[str, Any]]:
+        """The alias table as the JUDGE sees it: every configured alias plus the built-in Sol entry.
+
+        `sol` is not a dispatchable alias (it is single-shot and never a subagent), so it does not
+        live in `self.aliases`. It still has to be resolvable by name, and a config that defines its
+        own `sol` entry must WIN over the built-in one.
+        """
+        table = self.alias_map()
+        table.setdefault(canonical_alias(DEFAULT_JUDGE_ALIAS), dict(SOL_JUDGE_ALIAS))
+        return table
+
+    def judge_route(self) -> dict[str, Any]:
+        """Resolve the configured judge alias to its provider/model AT CALL TIME.
+
+        This is the only reader of `judge_alias`. It goes through the alias table, so pointing the
+        judge at a local Basalt alias or another provider is a config change, never a code change.
+        An unknown alias raises `JudgeAliasError` naming the alias and every alias that exists —
+        silently substituting Sol would make a typo look like a working gate.
+        """
+        wanted = str(self.judge_alias or "").strip() or DEFAULT_JUDGE_ALIAS
+        table = self.judge_alias_map()
+        key = canonical_alias(wanted)
+        cfg = table.get(key)
+        if cfg is None:
+            raise JudgeAliasError(
+                f"judge_alias={wanted!r} is not configured. Available aliases: "
+                + ", ".join(sorted(table))
+                + ". Set delegation.backends.orchestrate.judge_alias to one of them."
+            )
+        row = dict(cfg)
+        row["name"] = key
+        return row
+
+    def judge_model_patterns(self, route: dict[str, Any] | None = None) -> list[str]:
+        """Model-id patterns that prove the configured judge — not its fallback — answered.
+
+        An explicit `sol_model_patterns` override wins. Otherwise the pattern is the resolved
+        alias's own model id, which is what keeps this check meaningful when the judge is not Sol.
+        """
+        if self.sol_model_patterns:
+            return list(self.sol_model_patterns)
+        model = str((route or {}).get("model") or "").strip()
+        return [model] if model else []
 
     def disabled_alias_set(self) -> set[str]:
         """Normalized (canonical + lowercased) set of disabled alias names.
@@ -1548,6 +1633,9 @@ def load_settings(raw_config: Any = None) -> OrchestrateSettings:
         s.sol_task = canonical_aux_task(str(block["sol_task"]))
     if block.get("fallback_task"):
         s.fallback_task = canonical_aux_task(str(block["fallback_task"]))
+    # The judge alias is resolved against the alias table at call time; here we only store the NAME.
+    if block.get("judge_alias"):
+        s.judge_alias = str(block["judge_alias"]).strip()
     if isinstance(block.get("free_alias_cap_period"), dict):
         merged = dict(DEFAULT_FREE_ALIAS_CAP_PERIOD)
         for k, v in block["free_alias_cap_period"].items():

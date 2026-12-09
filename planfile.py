@@ -13,8 +13,8 @@ fingerprint of the plan's content, exactly as the release gate binds its verdict
 fingerprint (see ``gates.GateHandlers._apply_verdict`` and ``runtime._check_release_gate``), so an
 edit after approval makes the approval STALE instead of silently transferring to different text.
 
-Nothing in this module calls a model. The judge is invoked through ``gates.sol_check`` /
-``gates.sol_plan`` and records its verdict here.
+Nothing in this module calls a model. The judge is invoked through ``gates.judge_check`` /
+``gates.judge_plan`` and records its verdict here.
 """
 
 from __future__ import annotations
@@ -196,7 +196,7 @@ it. A green test suite is not evidence that a request shipped.
 **Judge approval.** The judge reviews this file for quality: are the requirements concrete, testable
 and complete, and are the statuses honest? Its approval is bound to a sha256 fingerprint of the
 entries below, so ANY edit to an entry after approval makes the approval STALE — and an unapproved,
-stale, or missing plan blocks `git commit` in the high-risk lane. Re-run `sol_check` after editing.
+stale, or missing plan blocks `git commit` in the high-risk lane. Re-run `judge_check` after editing.
 
 ---
 
@@ -624,7 +624,7 @@ def plan_review_payload(
 
     Reading these separately was a real defect. The text was captured, the judge was called, and the
     FINGERPRINT came from a SECOND read — so a plan edited in between could bind an approval to content
-    nobody reviewed. Worse, the truncation flag was not carried at all on the `sol_plan` path, so a
+    nobody reviewed. Worse, the truncation flag was not carried at all on the `judge_plan` path, so a
     plan longer than the review budget could be approved on the strength of a prefix. That matters
     because the plan IS the instruction the work follows: approving the first N characters of it is
     approving a document that was never read.
@@ -784,7 +784,7 @@ def plan_gate_problem(
 
     def _next_step() -> str:
         return (
-            "Next step: run sol_check(...) with the current proof output — the judge reviews the plan "
+            "Next step: run judge_check(...) with the current proof output — the judge reviews the plan "
             "file together with the diff and records a plan verdict bound to its content. To record a "
             "newly arrived request first, call orchestrate_plan(action='append', title=..., body=...)."
         )
@@ -794,7 +794,7 @@ def plan_gate_problem(
             f"Blocked by orchestrate plan gate: this project is plan-governed but its plan file is "
             f"missing at {path}. Deleting the ledger is not a way to release without an approved "
             f"plan. Next step: call orchestrate_plan(action='ensure') to recreate it, record the "
-            f"outstanding requests, then run sol_check."
+            f"outstanding requests, then run judge_check."
         )
     if kind == "never_submitted":
         return (

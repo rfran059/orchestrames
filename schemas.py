@@ -8,10 +8,11 @@ from typing import Any
 # retyped so the schema the model reads can never advertise a status the gate would refuse.
 from .planfile import STATUSES as _PLAN_STATUSES
 
-SOL_PLAN_TOOL_SCHEMA: dict[str, Any] = {
-    "name": "sol_plan",
+JUDGE_PLAN_TOOL_SCHEMA: dict[str, Any] = {
+    "name": "judge_plan",
     "description": (
-        "Single-shot judge call to GPT 6.2 Sol (falls back to DeepSeek if daily/weekly budget is spent). "
+        "Single-shot judge call to the configured judge alias (falls back to DeepSeek if daily/weekly "
+        "budget is spent; the judge alias is delegation.backends.orchestrate.judge_alias). "
         "gate='plan' is an OPTIONAL advisory plan review — it blocks nothing — or gate='deadlock' after "
         "repeated specialist failures on the same fault. Note that calling gate='plan' voids an "
         "outstanding release verdict. Returns a structured verdict (run/change/ask_user) and findings."
@@ -53,10 +54,11 @@ SOL_PLAN_TOOL_SCHEMA: dict[str, Any] = {
     },
 }
 
-SOL_CHECK_TOOL_SCHEMA: dict[str, Any] = {
-    "name": "sol_check",
+JUDGE_CHECK_TOOL_SCHEMA: dict[str, Any] = {
+    "name": "judge_check",
     "description": (
-        "Single-shot release gate call to GPT 6.2 Sol (falls back to DeepSeek if budget is spent). "
+        "Single-shot release gate call to the configured judge alias (falls back to DeepSeek if budget "
+        "is spent). "
         "Collects the current git diff and hashes the repo state. A 'release' verdict unlocks git commit "
         "and git push in the high-risk lane until any further file change voids the fingerprint."
     ),
@@ -123,7 +125,7 @@ ORCHESTRATE_PLAN_TOOL_SCHEMA: dict[str, Any] = {
         "existing entries, so a request that arrives mid-work is never lost; 'status' moves ONE entry "
         "between TODO/BUILD/DONE/? and refuses a transition that would manufacture a claim (TODO -> "
         "DONE needs evidence); 'show' returns the parsed entries and their content fingerprint. The "
-        "plan must be APPROVED BY THE JUDGE (sol_check reviews it alongside the diff); an unapproved, "
+        "plan must be APPROVED BY THE JUDGE (judge_check reviews it alongside the diff); an unapproved, "
         "stale or missing plan blocks git commit in the high-risk lane."
     ),
     "parameters": {
@@ -170,7 +172,7 @@ ORCHESTRATE_STATUS_TOOL_SCHEMA: dict[str, Any] = {
     },
 }
 
-SOL_PLAN_VERDICT_SCHEMA: dict[str, Any] = {
+JUDGE_PLAN_VERDICT_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
         "verdict": {
@@ -224,7 +226,7 @@ SOL_PLAN_VERDICT_SCHEMA: dict[str, Any] = {
     "required": ["verdict", "summary", "findings"],
 }
 
-SOL_CHECK_VERDICT_SCHEMA: dict[str, Any] = {
+JUDGE_CHECK_VERDICT_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
         "verdict": {
@@ -279,3 +281,17 @@ SOL_CHECK_VERDICT_SCHEMA: dict[str, Any] = {
     },
     "required": ["verdict", "summary", "findings"],
 }
+
+
+# ---------------------------------------------------------------------------- deprecated schemas
+# The tools `sol_plan` / `sol_check` are deprecated in favour of `judge_plan` / `judge_check`, but are
+# still registered and forward to the new handlers. Their TOOL schemas therefore carry the old tool
+# name (the host rejects a handler whose schema name does not match the registration) while sharing
+# the exact same parameter contract. The VERDICT schemas are identical objects.
+SOL_PLAN_TOOL_SCHEMA: dict[str, Any] = {**JUDGE_PLAN_TOOL_SCHEMA, "name": "sol_plan"}
+SOL_CHECK_TOOL_SCHEMA: dict[str, Any] = {**JUDGE_CHECK_TOOL_SCHEMA, "name": "sol_check"}
+SOL_PLAN_TOOL_SCHEMA["description"] = "DEPRECATED — use judge_plan. " + str(JUDGE_PLAN_TOOL_SCHEMA["description"])
+SOL_CHECK_TOOL_SCHEMA["description"] = "DEPRECATED — use judge_check. " + str(JUDGE_CHECK_TOOL_SCHEMA["description"])
+
+SOL_PLAN_VERDICT_SCHEMA = JUDGE_PLAN_VERDICT_SCHEMA
+SOL_CHECK_VERDICT_SCHEMA = JUDGE_CHECK_VERDICT_SCHEMA

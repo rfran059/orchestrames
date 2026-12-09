@@ -1,13 +1,15 @@
-"""Single-shot GPT 6.2 Sol plan/deadlock and release gates with budget & DeepSeek fallback."""
+"""Single-shot model-agnostic plan/deadlock and release judge gates with budget & fallback."""
 
 from __future__ import annotations
 
 import json
+import logging
+import threading
 from typing import Any, Callable
 
 from . import gitstate, planfile
-from .schemas import SOL_CHECK_VERDICT_SCHEMA, SOL_PLAN_VERDICT_SCHEMA
-from .settings import OrchestrateSettings
+from .schemas import JUDGE_CHECK_VERDICT_SCHEMA, JUDGE_PLAN_VERDICT_SCHEMA
+from .settings import DEFAULT_JUDGE_ALIAS, OrchestrateSettings, canonical_alias
 from .store import OrchestrateStore
 
 _PLAN_INSTRUCTIONS = """You are the high-stakes engineering judge for a software task.
@@ -134,7 +136,7 @@ def _split_guidance(snap: Any) -> str:
         "cross-layer invariants."
     )
     parts.append(
-        "Release each slice separately: commit and sol_check it, then start the next. "
+        "Release each slice separately: commit and judge_check it, then start the next. "
         "The cap is intentional; do not raise it to make one large draft fit."
     )
     return " ".join(parts)
@@ -148,12 +150,14 @@ def _truncate(text: str | None, limit: int) -> str:
 
 
 def _answered_by(model: str | None, patterns: list[str] | tuple[str, ...]) -> bool:
-    """Whether a response model id is one of the configured Sol ids.
+    """Whether a response model id is one of the configured judge ids.
 
     The auxiliary ladder answers on the main provider when the requested one is exhausted, so the
-    response model — not the request — is what proves which judge actually ruled. Matching is on
-    model-id SEGMENTS rather than a bare substring: the old ``"sol"`` pattern also matched
-    ``upstage/solar-mini4:free``, so a SolarMini verdict was reported as a genuine Sol ruling.
+    response model — not the request — is what proves which judge actually ruled. Patterns default
+    to the resolved judge alias's own model id (see `settings.judge_model_patterns`), so this stays
+    correct when the judge is pointed at a non-Sol alias. Matching is on model-id SEGMENTS rather
+    than a bare substring: the old ``"sol"`` pattern also matched ``upstage/solar-mini4:free``, so a
+    SolarMini verdict was reported as a genuine Sol ruling.
     """
     if not model:
         return False
@@ -172,6 +176,41 @@ def _answered_by(model: str | None, patterns: list[str] | tuple[str, ...]) -> bo
     return False
 
 
+def _deprecation_warned_once(key: str, message: str) -> None:
+    """Emit a deprecation notice ONCE per process.
+
+    The deprecated `sol_plan`/`sol_check` tools forward to their `judge_*` replacements so an old
+    prompt, cron entry or skill keeps working. Warning on every call would flood a long session and
+    could be turned into an error by a strict test runner, so the notice is a single log line.
+    """
+    with _DEPRECATION_LOCK:
+        if key in _DEPRECATION_WARNED:
+            return
+        _DEPRECATION_WARNED.add(key)
+    logging.getLogger(__name__).warning("orchestrate: %s", message)
+
+
+_DEPRECATION_LOCK = threading.Lock()
+_DEPRECATION_WARNED: set[str] = set()
+
+
+class _JudgeConfigError(RuntimeError):
+    """A judge call cannot be made as CONFIGURED (not a transient model failure).
+
+    Raised instead of silently falling through to the fallback judge: a judge alias the operator
+    selected but the host will not let the plugin address is a configuration error they must fix,
+    not something to paper over with a different model.
+    """
+
+
+def _is_llm_override_trust_error(exc: BaseException) -> bool:
+    """True when *exc* is the host refusing a provider/model override on trust grounds.
+
+    Matched by class NAME so this module does not hard-import the host's private exception type.
+    """
+    return type(exc).__name__ in {"PluginLlmTrustError", "LlmTrustError"}
+
+
 def _call_structured_judge(
     ctx: Any,
     store: OrchestrateStore,
@@ -182,25 +221,73 @@ def _call_structured_judge(
     json_schema: dict[str, Any],
     purpose: str,
 ) -> dict[str, Any]:
-    budget = store.budget_status(settings.sol_budget_per_day, settings.sol_budget_per_week)
-    use_sol = bool(budget["allowed"])
-    fallback_reason = "" if use_sol else "sol_budget_exhausted"
+    """Call the configured JUDGE in one shot, then the fallback judge if it cannot answer.
 
-    if use_sol:
+    The judge is an alias, resolved THROUGH THE ALIAS TABLE at call time, so the operator can point
+    it at a local Basalt model or another provider without touching code. This is a direct model
+    call in the judge role: it deliberately does NOT go through the subagent spawner, which is what
+    lets an alias that cannot be delegated (Sol) still judge.
+    """
+    # RESOLVE FIRST. An unknown judge alias is a configuration error that must be reported, not
+    # papered over by calling Sol ("rather than silently falling back").
+    route = settings.judge_route()
+    judge_alias = str(route.get("name") or settings.judge_alias)
+    judge_provider = str(route.get("provider") or "").strip() or None
+    judge_model = str(route.get("model") or "").strip() or None
+    patterns = settings.judge_model_patterns(route)
+
+    budget = store.budget_status(settings.sol_budget_per_day, settings.sol_budget_per_week)
+    use_judge = bool(budget["allowed"])
+    fallback_reason = "" if use_judge else "sol_budget_exhausted"
+
+    if use_judge:
         try:
-            res = ctx.llm.complete_structured(
+            call_kwargs: dict[str, Any] = dict(
                 instructions=instructions,
                 input=[{"type": "text", "text": prompt_text}],
                 json_schema=json_schema,
                 task=settings.sol_task,
                 purpose=purpose,
             )
+            # The alias's own route is passed explicitly so the call follows `judge_alias`, not the
+            # aux task's stored pair. Omitted when the alias does not declare one.
+            if judge_provider:
+                call_kwargs["provider"] = judge_provider
+            if judge_model:
+                call_kwargs["model"] = judge_model
+            try:
+                res = ctx.llm.complete_structured(**call_kwargs)
+            except Exception as exc:
+                if not _is_llm_override_trust_error(exc):
+                    raise
+                if canonical_alias(judge_alias) != canonical_alias(DEFAULT_JUDGE_ALIAS):
+                    # The host refuses the override AND this is a non-default judge, so the aux
+                    # task's route is NOT the operator's choice. Fail loudly rather than review
+                    # with an alias they did not pick.
+                    raise _JudgeConfigError(
+                        f"judge_alias={judge_alias!r} resolves to "
+                        f"{judge_provider or '?'}/{judge_model or '?'}, but the host refuses that "
+                        "provider/model override. Grant llm.provider_override and "
+                        "llm.model_override to the orchestrate plugin (hermes plugins capabilities), "
+                        "or point judge_alias at the default judge alias "
+                        f"{DEFAULT_JUDGE_ALIAS!r}."
+                    ) from exc
+                # DEFAULT judge alias: the plugin-owned aux task already routes there, so the
+                # task-only call is the exact legacy path. This keeps an install that has not
+                # granted override consent working unchanged.
+                res = ctx.llm.complete_structured(
+                    instructions=instructions,
+                    input=[{"type": "text", "text": prompt_text}],
+                    json_schema=json_schema,
+                    task=settings.sol_task,
+                    purpose=purpose,
+                )
             model = getattr(res, "model", None)
             provider = getattr(res, "provider", None)
-            # The auxiliary ladder silently falls back to the main provider when Sol is rate
-            # limited (HTTP 429 on a used-up plan). A call that never reached Sol must not be
-            # reported as a Sol verdict: the gate's whole value is knowing which judge ruled.
-            if not _answered_by(model, settings.sol_model_patterns):
+            # The auxiliary ladder silently falls back to the main provider when the judge is rate
+            # limited (HTTP 429 on a used-up plan). A call that never reached the judge must not be
+            # reported as a judge verdict: the gate's whole value is knowing which judge ruled.
+            if not _answered_by(model, patterns):
                 return {
                     "parsed": res.parsed,
                     "model": model,
@@ -209,24 +296,26 @@ def _call_structured_judge(
                     "judge_alias": "fallback_quota",
                     "fallback_used": True,
                     "fallback_reason": (
-                        f"sol_unavailable: {settings.sol_task} answered by {provider or '?'}"
-                        f"/{model or '?'} instead of Sol"
+                        f"{judge_alias}_unavailable: {settings.sol_task} answered by "
+                        f"{provider or '?'}/{model or '?'} instead of {judge_alias}"
                     ),
                 }
-            # Spend is billed only once Sol is proven to have answered; the old code counted here
-            # unconditionally, inflating the counters for every quota fallback.
+            # Spend is billed only once the judge is proven to have answered; the old code counted
+            # here unconditionally, inflating the counters for every quota fallback.
             store.record_sol_spend(1)
             return {
                 "parsed": res.parsed,
                 "model": model,
                 "provider": provider,
                 "usage": getattr(res, "usage", None),
-                "judge_alias": "sol",
+                "judge_alias": judge_alias,
                 "fallback_used": False,
                 "fallback_reason": "",
             }
+        except _JudgeConfigError:
+            raise
         except Exception as exc:
-            fallback_reason = f"sol_call_failed: {type(exc).__name__}: {exc}"
+            fallback_reason = f"{judge_alias}_call_failed: {type(exc).__name__}: {exc}"
 
     try:
         res = ctx.llm.complete_structured(
@@ -247,7 +336,8 @@ def _call_structured_judge(
         }
     except Exception as exc:
         raise RuntimeError(
-            f"Both Sol ({fallback_reason}) and the fallback judge ({settings.fallback_task}) failed: {exc}"
+            f"The judge alias {judge_alias!r} ({fallback_reason}) and the fallback judge "
+            f"({settings.fallback_task}) both failed: {exc}"
         ) from exc
 
 
@@ -296,7 +386,7 @@ class GateHandlers:
         prompt_parts.append(f"Diff:\n{snap.diff_text}")
         if snap.truncated:
             prompt_parts.append(
-                f"INCOMPLETE DIFF: Sol is shown {snap.diff_seen_chars:,} of "
+                f"INCOMPLETE DIFF: the judge is shown {snap.diff_seen_chars:,} of "
                 f"{snap.diff_total_chars:,} characters. The diff was truncated before it was sent, "
                 "so the change is only partly visible. Do not claim the whole change was reviewed: "
                 "report the unseen remainder and treat any release verdict as advisory for it."
@@ -319,8 +409,8 @@ class GateHandlers:
         proof executed against (that observation would have to precede execution), so it passes
         `allow_release=False` and its findings are reported without unlocking a commit.
 
-        `defer_release=True` is different and is used by `sol_check` itself: the verdict still resolves
-        to `release`, but the fingerprint is NOT written here. `sol_check` applies further vetoes after
+        `defer_release=True` is different and is used by `judge_check` itself: the verdict still resolves
+        to `release`, but the fingerprint is NOT written here. `judge_check` applies further vetoes after
         this returns (the plan gate), and writing the release first left a window in which a concurrent
         commit check could observe a permission that was about to be withdrawn — and an exception in
         the later gate left the provisional release in place for good.
@@ -365,7 +455,7 @@ class GateHandlers:
                 summary = (
                     f"Release verdict rejected by the gate: the review was incomplete "
                     f"({snap.diff_seen_chars:,} of {snap.diff_total_chars:,} diff characters seen, "
-                    f"{snap.diff_total_chars - snap.diff_seen_chars:,} never shown), so Sol could not "
+                    f"{snap.diff_total_chars - snap.diff_seen_chars:,} never shown), so the judge could not "
                     f"have reviewed the whole change. {_split_guidance(snap)} "
                     f"Judge summary was: {summary}"
                 )[:1600]
@@ -390,7 +480,7 @@ class GateHandlers:
             # The judge found nothing blocking, but this caller may not grant a commit. Record the
             # outcome as a CLEAN REVIEW rather than a release: it still clears the stop count so the
             # next turn is not nagged about defects that no longer exist, but no fingerprint is written
-            # and `git commit` stays gated until an explicit sol_check releases.
+            # and `git commit` stays gated until an explicit judge_check releases.
             self.store.update_conv(
                 conv_id,
                 release_verdict="reviewed_clean",
@@ -402,14 +492,14 @@ class GateHandlers:
             stop_count = 0
             summary = (
                 f"{summary} [advisory review: no blocking findings, but this automatic check cannot "
-                f"authorize a commit — call sol_check to release]"
+                f"authorize a commit — call judge_check to release]"
             ).strip()
             # Return the EFFECTIVE verdict. Returning "release" here made the ledger record a
             # permission the commit gate does not honour — an audit trail that disagrees with the gate
             # is worse than no trail.
             verdict = "reviewed_clean"
         elif verdict == "release" and defer_release:
-            # RESOLVED to release, but NOT persisted: `sol_check` still has the plan gate to apply.
+            # RESOLVED to release, but NOT persisted: `judge_check` still has the plan gate to apply.
             # Writing the fingerprint here and revoking it later left a window where a concurrent
             # commit check saw a permission about to be withdrawn, and any exception in the later
             # gate left the provisional release in place permanently. The caller records it once the
@@ -444,7 +534,7 @@ class GateHandlers:
             )
         return verdict, stop_count, summary, review_incomplete
 
-    def sol_plan(self, params: dict[str, Any], **kwargs: Any) -> str:
+    def judge_plan(self, params: dict[str, Any], **kwargs: Any) -> str:
         settings = self.get_settings()
         conv_id = self.store.resolve_conv_id(
             conversation_id=kwargs.get("conversation_id"),
@@ -459,7 +549,7 @@ class GateHandlers:
         excerpts = _truncate(params.get("excerpts"), settings.max_diff_chars)
 
         if not goal or not plan:
-            return json.dumps({"ok": False, "error": "sol_plan requires non-empty 'goal' and 'plan'."})
+            return json.dumps({"ok": False, "error": "judge_plan requires non-empty 'goal' and 'plan'."})
 
         prompt_parts = [
             f"Gate: {gate}",
@@ -505,11 +595,11 @@ class GateHandlers:
                 settings,
                 instructions=_PLAN_INSTRUCTIONS,
                 prompt_text="\n\n".join(prompt_parts),
-                json_schema=SOL_PLAN_VERDICT_SCHEMA,
-                purpose=f"orchestrate_sol_{gate}",
+                json_schema=JUDGE_PLAN_VERDICT_SCHEMA,
+                purpose=f"orchestrate_judge_{gate}",
             )
         except Exception as exc:
-            self.store.append_ledger("gate_error", gate=f"sol_{gate}", conv_id=conv_id, error=str(exc))
+            self.store.append_ledger("gate_error", gate=f"judge_{gate}", conv_id=conv_id, error=str(exc))
             return json.dumps({"ok": False, "error": str(exc)})
 
         parsed = outcome["parsed"] or {}
@@ -591,7 +681,7 @@ class GateHandlers:
         budget_after = self.store.budget_status(settings.sol_budget_per_day, settings.sol_budget_per_week)
         self.store.append_ledger(
             "gate",
-            gate=f"sol_{gate}",
+            gate=f"judge_{gate}",
             conv_id=conv_id,
             verdict=effective_verdict,
             summary=summary[:1200],
@@ -628,7 +718,7 @@ class GateHandlers:
                 "judge_alias": outcome["judge_alias"],
                 "fallback_used": outcome["fallback_used"],
                 "fallback_reason": outcome["fallback_reason"],
-                "sol_unavailable": outcome["judge_alias"] != "sol",
+                "sol_unavailable": bool(outcome["fallback_used"]),
                 "model": outcome["model"],
                 "provider": outcome["provider"],
                 "budget": {
@@ -636,14 +726,14 @@ class GateHandlers:
                     "remaining_week": budget_after["remaining_week"],
                 },
                 **({"revision_missing": True, "warning": (
-                    "sol_plan returned verdict='change' but the judge supplied no revised_plan; "
+                    "judge_plan returned verdict='change' but the judge supplied no revised_plan; "
                     "re-ask the judge (or revise manually) rather than guessing."
                 )} if (verdict == "change" and not revised_plan) else {}),
             },
             ensure_ascii=False,
         )
 
-    def sol_check(self, params: dict[str, Any], **kwargs: Any) -> str:
+    def judge_check(self, params: dict[str, Any], **kwargs: Any) -> str:
         settings = self.get_settings()
         conv_id = self.store.resolve_conv_id(
             conversation_id=kwargs.get("conversation_id"),
@@ -674,7 +764,7 @@ class GateHandlers:
             return json.dumps(
                 {
                     "ok": False,
-                    "error": "No uncommitted git changes found to review. Make and test your changes before calling sol_check.",
+                    "error": "No uncommitted git changes found to review. Make and test your changes before calling judge_check.",
                     "repo_root": snap.repo_root,
                 }
             )
@@ -695,7 +785,7 @@ class GateHandlers:
         # A GOVERNED PLAN THAT VANISHES IS A VETO, NOT A SKIP.
         #
         # This previously gated on `plan_path is not None`, so when the ledger was DELETED the whole
-        # plan block was skipped, nothing revoked the diff verdict, and sol_check persisted a release
+        # plan block was skipped, nothing revoked the diff verdict, and judge_check persisted a release
         # with `commit_unblocked=true` — while the commit hook, which reads `plan_required` off the
         # conversation, still refused the commit. An audit trail that promises a permission the gate
         # will not honour is worse than no trail at all.
@@ -737,11 +827,11 @@ class GateHandlers:
                 settings,
                 instructions=_CHECK_INSTRUCTIONS,
                 prompt_text=prompt_text,
-                json_schema=SOL_CHECK_VERDICT_SCHEMA,
-                purpose="orchestrate_sol_check",
+                json_schema=JUDGE_CHECK_VERDICT_SCHEMA,
+                purpose="orchestrate_judge_check",
             )
         except Exception as exc:
-            self.store.append_ledger("gate_error", gate="sol_check", conv_id=conv_id, error=str(exc))
+            self.store.append_ledger("gate_error", gate="judge_check", conv_id=conv_id, error=str(exc))
             return json.dumps({"ok": False, "error": str(exc)})
 
         parsed = outcome["parsed"] or {}
@@ -864,7 +954,7 @@ class GateHandlers:
                     f"Release rejected by the plan gate: the plan at {plan_path} was not approved "
                     f"({state}"
                     + (f"; blocking plan findings {', '.join(blocking_plan)}" if blocking_plan else "")
-                    + "). Fix the plan, then call sol_check again. Judge summary was: " + summary
+                    + "). Fix the plan, then call judge_check again. Judge summary was: " + summary
                 )[:1200]
                 self.store.update_conv(
                     conv_id, release_verdict="stop", release_fingerprint=None,
@@ -896,7 +986,7 @@ class GateHandlers:
         budget_after = self.store.budget_status(settings.sol_budget_per_day, settings.sol_budget_per_week)
         self.store.append_ledger(
             "gate",
-            gate="sol_check",
+            gate="judge_check",
             conv_id=conv_id,
             verdict=verdict,
             # The verdict alone is not actionable. A "stop" with no reason forces a re-run just to
@@ -949,7 +1039,7 @@ class GateHandlers:
             "review_incomplete": review_incomplete,
             "release_rejected_incomplete": review_incomplete and str(parsed.get("verdict") or "").lower() == "release",
             "warning": (
-                f"sol_check did not see the whole change: only {snap.diff_seen_chars:,} of "
+                f"judge_check did not see the whole change: only {snap.diff_seen_chars:,} of "
                 f"{snap.diff_total_chars:,} diff characters were provided, so this verdict cannot "
                 f"unblock a commit. {_split_guidance(snap)}"
                 if snap.truncated
@@ -960,7 +1050,7 @@ class GateHandlers:
             "judge_alias": outcome["judge_alias"],
             "fallback_used": outcome["fallback_used"],
             "fallback_reason": outcome["fallback_reason"],
-            "sol_unavailable": outcome["judge_alias"] != "sol",
+            "sol_unavailable": bool(outcome["fallback_used"]),
             "model": outcome["model"],
             "provider": outcome["provider"],
             "budget": {
@@ -970,6 +1060,27 @@ class GateHandlers:
         }
         if stop_count >= 2:
             resp["ask_user_required"] = (
-                "sol_check returned 'stop' twice on this change. Escalate to the user before retrying."
+                "judge_check returned 'stop' twice on this change. Escalate to the user before retrying."
             )
         return json.dumps(resp, ensure_ascii=False)
+
+    # ---- DEPRECATED ALIASES ---------------------------------------------------------------
+    # Kept so an old prompt, cron entry or skill does not break on the rename. Identical
+    # parameters, identical return shape, and each warns ONCE per process rather than per call.
+    def sol_plan(self, params: dict[str, Any], **kwargs: Any) -> str:
+        """Deprecated alias for `judge_plan`. Forwards unchanged; use `judge_plan`."""
+        _deprecation_warned_once(
+            "sol_plan",
+            "sol_plan is deprecated and will be removed in a future release; use judge_plan. "
+            "Forwarding this call to judge_plan.",
+        )
+        return self.judge_plan(params, **kwargs)
+
+    def sol_check(self, params: dict[str, Any], **kwargs: Any) -> str:
+        """Deprecated alias for `judge_check`. Forwards unchanged; use `judge_check`."""
+        _deprecation_warned_once(
+            "sol_check",
+            "sol_check is deprecated and will be removed in a future release; use judge_check. "
+            "Forwarding this call to judge_check.",
+        )
+        return self.judge_check(params, **kwargs)

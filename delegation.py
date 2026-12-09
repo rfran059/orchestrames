@@ -21,6 +21,7 @@ from .settings import (
     BUSY_POLICIES,
     DEFAULT_BILLING,
     DEFAULT_FREE_ALIAS_CAP_PERIOD,
+    DEFAULT_JUDGE_ALIAS,
     EXCLUSIVE_LOCAL_ALIASES,
     FREE_HOSTED_ALIASES,
     LOCAL_PREFERENCE_ORDER,
@@ -120,6 +121,37 @@ def _is_approval_task(agent_role: Any) -> bool:
     predicate, so the table and the guard can never disagree about which tasks are approvals.
     """
     return str(agent_role or "").strip().lower() in APPROVAL_ROLES
+
+
+def _refuse_judge_alias_as_subagent(alias: str, settings: Any = None) -> None:
+    """Refuse a SINGLE-SHOT alias on the SUBAGENT dispatch path.
+
+    Keyed to the alias's own declared capability — `single_shot`, or the Codex OAuth route that
+    serves the judge — NOT to `judge_alias`. This is a fact about the alias as a SUBAGENT: it is
+    single-shot and is never spawned. It must NOT be read as a restriction on judging.
+    judge_plan/judge_check reach the configured judge directly through ctx.llm and never call
+    route_task, so any alias in the table (local Basalt, another provider, or Sol) can serve as the
+    judge regardless of this guard.
+    """
+    key = canonical_alias(alias)
+    single_shot = key == canonical_alias(DEFAULT_JUDGE_ALIAS)
+    if settings is not None:
+        try:
+            cfg = (settings.alias_map() or {}).get(key) or {}
+        except Exception:
+            cfg = {}
+        single_shot = (
+            single_shot
+            or bool(cfg.get("single_shot"))
+            or str(cfg.get("provider") or "").strip().lower() == "openai-codex"
+        )
+    if not single_shot:
+        return
+    raise DelegationRouteError(
+        f"Alias {alias!r} is judge-only (single-shot) and cannot be spawned as a delegated "
+        "subagent. Call judge_plan/judge_check (which run the configured judge directly), or "
+        "delegate to another alias."
+    )
 
 
 _BASE_ROUTE_KEYS = (
@@ -243,7 +275,7 @@ class OrchestrateDelegationProvider(DelegationProvider):
                         if cap_desc
                         else ""
                     )
-                    + "Sol is only callable via sol_plan/sol_check."
+                    + "Sol is only callable via judge_plan/judge_check."
                 ),
             },
             "vision_required": {
@@ -410,7 +442,7 @@ class OrchestrateDelegationProvider(DelegationProvider):
             _hint = (
                 f" Disabled: {', '.join(sorted(disabled_approved))}."
                 " Turn one back on in Config, or set a non-Sol alias for approvals: Sol is"
-                " single-shot (sol_plan/sol_check) and cannot run as a delegated subagent."
+                " single-shot (judge_plan/judge_check) and cannot run as a delegated subagent."
             )
         raise DelegationRouteError(
             f"Task for approval role {agent_role!r} has no allowlisted alias that can run as a"
@@ -1173,11 +1205,6 @@ class OrchestrateDelegationProvider(DelegationProvider):
         agent_role = task.get("agent_role")
         explicit_alias = task.get("alias")
 
-        if explicit_alias is not None and str(explicit_alias).strip().lower() == "sol":
-            raise DelegationRouteError(
-                "GPT 6.2 Sol cannot run as a delegated subagent. Use single-shot sol_plan or sol_check instead."
-            )
-
         role_alias_missing = ""
         # Set when the routing table for approval roles refused a disallowed alias.
         approval_table_refused: str | None = None
@@ -1238,6 +1265,12 @@ class OrchestrateDelegationProvider(DelegationProvider):
         else:
             requested_alias = settings.default_alias
 
+        # THE SUBAGENT ROLE GUARD, applied before any alias lookup so the message names the real
+        # reason. The judge-only alias (Sol by default) is single-shot and is never spawned. This
+        # does NOT restrict judging: judge_plan/judge_check call the configured alias directly and
+        # never route through here, so any alias in the table can still serve as the judge.
+        _refuse_judge_alias_as_subagent(requested_alias, settings)
+
         # THE ROUTING TABLE FOR APPROVAL ROLES. An approval task may only be routed to an
         # allowlisted alias, whatever the config, the role map, or an explicit alias asked
         # for. This is the table layer: it refuses a disallowed choice up front; the
@@ -1287,7 +1320,7 @@ class OrchestrateDelegationProvider(DelegationProvider):
                             f" can run as a subagent"
                             f" ({', '.join(sorted(APPROVAL_DISPATCHABLE_ALIASES))}): disabled"
                             f" {', '.join(disabled_approved)}. Turn one back on in Config — Sol is"
-                            f" single-shot (sol_plan/sol_check) and cannot be dispatched as a"
+                            f" single-shot (judge_plan/judge_check) and cannot be dispatched as a"
                             f" subagent. Configured aliases: {', '.join(aliases) or '(none)'}."
                         )
                 else:
@@ -1310,14 +1343,6 @@ class OrchestrateDelegationProvider(DelegationProvider):
                     f"Unknown alias {requested_alias!r}. Configured aliases: {', '.join(aliases)}."
                 )
 
-        # Sol is a single-shot judge, never a subagent, no matter HOW the alias was chosen. Only the
-        # explicit `alias="sol"` path used to be refused, so a `role_default_aliases` map or a
-        # `default_alias: sol` could reach gpt-6.2-sol through a role — contradicting the class
-        # docstring and the guard the escalation and overflow paths already implement.
-        if requested_alias == "sol":
-            raise DelegationRouteError(
-                "GPT 6.2 Sol cannot run as a delegated subagent. Use single-shot sol_plan or sol_check instead."
-            )
 
         # -- image routing ------------------------------------------------------
         # Flint and Beam are text-only APIs: an image forwarded to either is dropped, so a task that

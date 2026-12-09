@@ -1835,7 +1835,7 @@ class TestDashboardAggregate(unittest.TestCase):
         """
         agg = self._agg()
         ledger = [
-            {"ts": "2026-12-06T09:00:00Z", "event": "gate", "gate": "sol_check",
+            {"ts": "2026-12-06T09:00:00Z", "event": "gate", "gate": "judge_check",
              "verdict": "stop", "judge_alias": "sol", "model": "gpt-6.2-sol",
              "blocking_reason": "the fix is not portable to Windows",
              "findings": [{"severity": "A", "file": "dashboard/_aggregate.py",
@@ -2513,7 +2513,7 @@ class TestDashboardAggregate(unittest.TestCase):
         """A single pair of brackets switched the release gate off entirely.
 
         `(git commit -m x)`, `{ git commit -m x; }` and `if true; then git commit -m x; fi` were not
-        recognised as commits at all, so a high-lane commit could be made with no sol_check verdict
+        recognised as commits at all, so a high-lane commit could be made with no judge_check verdict
         and no fingerprint — by wrapping it in syntax every shell accepts. Likewise `(git push --all)`
         was *detected* as a push but authorized, because only the detector stripped the grouping.
 
@@ -3428,7 +3428,7 @@ class TestOrchestratePluginV2(unittest.TestCase):
             )
 
             res1 = json.loads(
-                gates.sol_plan({"gate": "plan", "goal": "Fix auth", "plan": "1. Edit auth.py"}, conversation_id="c1")
+                gates.judge_plan({"gate": "plan", "goal": "Fix auth", "plan": "1. Edit auth.py"}, conversation_id="c1")
             )
             self.assertEqual(res1["verdict"], "change")
             self.assertFalse(res1["edits_unblocked"])
@@ -3440,7 +3440,7 @@ class TestOrchestratePluginV2(unittest.TestCase):
             )
 
             res2 = json.loads(
-                gates.sol_plan(
+                gates.judge_plan(
                     {"gate": "plan", "goal": "Fix auth", "plan": "1. Use hmac.compare_digest"},
                     conversation_id="c1",
                 )
@@ -3470,7 +3470,7 @@ class TestOrchestratePluginV2(unittest.TestCase):
             self.assertEqual(blk_commit["action"], "block")
 
             res3 = json.loads(
-                gates.sol_check(
+                gates.judge_check(
                     {
                         "repo_path": str(repo),
                         "goal": "Constant-time auth check",
@@ -3505,7 +3505,7 @@ class TestOrchestratePluginV2(unittest.TestCase):
                 "staging a byte-identical change must not change the fingerprint",
             )
 
-            # And the commit is therefore allowed WITHOUT any second sol_check call.
+            # And the commit is therefore allowed WITHOUT any second judge_check call.
             self.assertIsNone(
                 runtime.on_pre_tool_call(
                     conversation_id="c1",
@@ -3563,7 +3563,7 @@ class TestOrchestratePluginV2(unittest.TestCase):
             )
         ctx_4 = runtime.on_pre_llm_call(conversation_id="c2", user_message="still failing")["context"]
         self.assertIn("DEADLOCK ESCALATION (4 consecutive", ctx_4)
-        self.assertIn("sol_plan(gate='deadlock')", ctx_4)
+        self.assertIn("judge_plan(gate='deadlock')", ctx_4)
 
         runtime.on_post_tool_call(
             conversation_id="c2",
@@ -4173,12 +4173,12 @@ class TestAskUserRelay(unittest.TestCase):
         }
         ctx = self._ctx(conv)
 
-        # The banner wording is "THE JUDGE (sol_plan/sol_check) ASKED YOU A QUESTION…". Assert on the
+        # The banner wording is "THE JUDGE (judge_plan/judge_check) ASKED YOU A QUESTION…". Assert on the
         # load-bearing words and the structure, not a capitalisation that a wording polish changed:
         # the guarantee is that the questions are relayed verbatim, via clarify, and that the model
         # is NOT told to keep building.
         self.assertIn("ASKED YOU A QUESTION", ctx)
-        self.assertIn("sol_plan/sol_check", ctx)
+        self.assertIn("judge_plan/judge_check", ctx)
         self.assertIn("clarify tool", ctx)
         self.assertIn("drop the legacy", ctx)
         self.assertIn("maintenance window", ctx)
@@ -4241,7 +4241,7 @@ class TestSolGateQuotaReporting(unittest.TestCase):
             )
         ])
         gates = GateHandlers(ctx=FakeCtx(llm=llm), store=store, get_settings=lambda: settings)
-        out = json.loads(gates.sol_plan(
+        out = json.loads(gates.judge_plan(
             {"gate": "plan", "goal": "g", "plan": "p", "files": [], "risks": "", "excerpts": ""}
         ))
         self.assertTrue(out["ok"])
@@ -4265,7 +4265,7 @@ class TestSolGateQuotaReporting(unittest.TestCase):
             store=OrchestrateStore(data_dir=self.tmp / "quota_gate2"),
             get_settings=lambda: settings,
         )
-        out2 = json.loads(gates2.sol_plan(
+        out2 = json.loads(gates2.judge_plan(
             {"gate": "plan", "goal": "g", "plan": "p", "files": [], "risks": "", "excerpts": ""}
         ))
         self.assertEqual(out2["judge_alias"], "sol")
@@ -4326,7 +4326,7 @@ class TestSolBudgetUncapped(unittest.TestCase):
         for _ in range(3):  # burn past the old hardcoded 6/day? no — just prove no pre-refusal
             store.record_sol_spend(1)
         gates = GateHandlers(ctx=FakeCtx(llm=llm), store=store, get_settings=lambda: settings)
-        out = json.loads(gates.sol_plan(
+        out = json.loads(gates.judge_plan(
             {"gate": "plan", "goal": "g", "plan": "p", "files": [], "risks": "", "excerpts": ""}
         ))
         self.assertEqual(out["judge_alias"], "sol", "uncapped gate must actually call Sol")
@@ -4579,7 +4579,7 @@ class TestGateScope(unittest.TestCase):
         # Retired wording must be ABSENT, not merely outnumbered.
         self.assertNotIn("read-only allowlist", ctx)
         self.assertNotIn("gate=plan BEFORE edits", ctx)
-        self.assertNotIn("sol_plan gate=plan", ctx)
+        self.assertNotIn("judge_plan gate=plan", ctx)
         # The replacement wording must be on the Lanes line itself.
         lanes_line = next((ln for ln in ctx.splitlines() if ln.startswith("Lanes:")), "")
         self.assertTrue(lanes_line, "turn context must carry a Lanes line")
@@ -4589,11 +4589,11 @@ class TestGateScope(unittest.TestCase):
         self.assertIn("workflow control, not a boundary", ctx)
 
     def test_tool_schema_does_not_advertise_a_blocking_plan_gate(self) -> None:
-        """The sol_plan tool description is shown to the model every turn; it must not lie either."""
-        from orchestrate.schemas import SOL_PLAN_TOOL_SCHEMA
+        """The judge_plan tool description is shown to the model every turn; it must not lie either."""
+        from orchestrate.schemas import JUDGE_PLAN_TOOL_SCHEMA
 
-        desc = SOL_PLAN_TOOL_SCHEMA["description"]
-        gate_desc = SOL_PLAN_TOOL_SCHEMA["parameters"]["properties"]["gate"]["description"]
+        desc = JUDGE_PLAN_TOOL_SCHEMA["description"]
+        gate_desc = JUDGE_PLAN_TOOL_SCHEMA["parameters"]["properties"]["gate"]["description"]
         for text in (desc, gate_desc):
             self.assertNotIn("before editing files", text.lower())
             self.assertNotIn("pre-edit approval", text.lower())

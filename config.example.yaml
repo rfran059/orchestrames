@@ -30,6 +30,10 @@ delegation:
   backends:
     orchestrate:
       default_alias: qwen4
+      # Which alias the single-shot judge (judge_plan / judge_check) runs on. Resolved through the
+      # alias table at call time, so it may name any alias above — local Basalt, another provider,
+      # or the built-in `sol`. Defaults to `sol`; an unknown name fails loudly (never falls back).
+      judge_alias: sol
       max_parallel_subagents: 8
       local_context_window: 262144
       # Live Basalt health probe (checked before local dispatch and once per turn, cached 15s)

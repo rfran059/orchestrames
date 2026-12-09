@@ -270,7 +270,7 @@ class OrchestrateRuntime:
                 "message": (
                     f"Blocked by orchestrate: `{tool_name}` executes arbitrary code, which cannot be "
                     "inspected before it runs. In the high lane use the file tools, then run "
-                    "sol_check before committing."
+                    "judge_check before committing."
                 ),
             }
 
@@ -321,7 +321,7 @@ class OrchestrateRuntime:
             if not approved_sha:
                 msg = (
                     "Blocked by orchestrate release gate: no committed change has been released. "
-                    "Run sol_check(...) on the staged change, commit it, then push."
+                    "Run judge_check(...) on the staged change, commit it, then push."
                 )
                 self.store.append_ledger(
                     "block", reason="push_not_approved", tool="terminal", command=cmd[:160], conv_id=conv_id
@@ -351,7 +351,7 @@ class OrchestrateRuntime:
                     msg = (
                         "Blocked by orchestrate release gate: the working tree changed AFTER the "
                         "released commit, so what would be pushed is not what was reviewed. Commit "
-                        "the change and release it with sol_check."
+                        "the change and release it with judge_check."
                     )
                     self.store.append_ledger(
                         "block", reason="push_tree_changed", tool="terminal",
@@ -380,7 +380,7 @@ class OrchestrateRuntime:
         release_fp = conv.get("release_fingerprint")
         if conv.get("release_verdict") != "release" or not release_fp:
             msg = (
-                "Blocked by orchestrate high-risk release gate: call sol_check(...) and obtain "
+                "Blocked by orchestrate high-risk release gate: call judge_check(...) and obtain "
                 "verdict='release' before running git commit or git push. (This gate reads the "
                 "terminal command string; a commit launched from a script bypasses it — it is a "
                 "workflow control, not a security boundary.)"
@@ -442,8 +442,8 @@ class OrchestrateRuntime:
         if not live_fp or live_fp != release_fp:
             self.store.update_conv(conv_id, release_verdict=None, release_fingerprint=None)
             msg = (
-                "Blocked by orchestrate release gate: repository contents changed after sol_check "
-                "issued its 'release' verdict (diff fingerprint mismatch). Re-run proof and sol_check."
+                "Blocked by orchestrate release gate: repository contents changed after judge_check "
+                "issued its 'release' verdict (diff fingerprint mismatch). Re-run proof and judge_check."
             )
             self.store.append_ledger(
                 "block", reason="release_fingerprint_voided", tool="terminal", command=cmd[:160], conv_id=conv_id
@@ -624,10 +624,10 @@ class OrchestrateRuntime:
                 return
             try:
                 from . import gates as _gates_mod
-                from .schemas import SOL_CHECK_VERDICT_SCHEMA
+                from .schemas import JUDGE_CHECK_VERDICT_SCHEMA
             except Exception:
                 from orchestrate import gates as _gates_mod
-                from orchestrate.schemas import SOL_CHECK_VERDICT_SCHEMA
+                from orchestrate.schemas import JUDGE_CHECK_VERDICT_SCHEMA
             # BIND THE PROOF TO THE CODE IT PROVED.
             #
             # The "before" fingerprint comes from the PRE-tool hook, captured before the command ran. An
@@ -709,7 +709,7 @@ class OrchestrateRuntime:
                     settings,
                     instructions=_CHECK_INSTRUCTIONS,
                     prompt_text=prompt_text,
-                    json_schema=SOL_CHECK_VERDICT_SCHEMA,
+                    json_schema=JUDGE_CHECK_VERDICT_SCHEMA,
                     purpose="orchestrate_auto_release",
                 )
             except Exception as exc:
@@ -729,7 +729,7 @@ class OrchestrateRuntime:
             # So the automation keeps what actually helped and drops the claim it cannot honour. It still
             # spends the judge call and REPORTS the defects (the measured win: 17 of 17 reviews found
             # real problems, surfaced at the checkpoint where they are cheap to fix), but approval
-            # continues to come from an explicit `sol_check` whose provenance the agent asserted itself.
+            # continues to come from an explicit `judge_check` whose provenance the agent asserted itself.
             # A release granted on unprovable evidence is worse than no automation.
             verdict, stop_count, summary, review_incomplete = gates._apply_verdict(
                 conv_id, snap, parsed, outcome, allow_release=False
@@ -753,9 +753,9 @@ class OrchestrateRuntime:
                 files=files,
                 lines=lines,
                 next_step=(
-                    "call sol_check to release a commit"
+                    "call judge_check to release a commit"
                     if verdict in ("release", "reviewed_clean")
-                    else "fix the findings, then call sol_check"
+                    else "fix the findings, then call judge_check"
                 ),
                 reason=(
                     ""
@@ -913,7 +913,7 @@ class OrchestrateRuntime:
                         "entries": len(parsed["entries"]),
                         "fingerprint": parsed["fingerprint"][:16],
                         # An append changes the content, so a previous approval no longer covers it.
-                        "plan_approval": "stale — re-run sol_check before committing",
+                        "plan_approval": "stale — re-run judge_check before committing",
                     },
                     ensure_ascii=False,
                 )
@@ -957,7 +957,7 @@ class OrchestrateRuntime:
                         "ok": True, "action": action, "entry": entry_id,
                         "was": existing["status"], "now": want.upper(),
                         "fingerprint": parsed_after["fingerprint"][:16],
-                        "plan_approval": "stale — re-run sol_check before committing",
+                        "plan_approval": "stale — re-run judge_check before committing",
                     },
                     ensure_ascii=False,
                 )

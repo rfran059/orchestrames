@@ -282,25 +282,25 @@ class OrchestrateCommand:
         return max(1, int(eff))
 
     def _format_budget(self, settings: OrchestrateSettings) -> str:
-        """Sol spend plus the monthly free-alias allowances and where overflow goes."""
+        """Judge-alias spend plus the monthly free-alias allowances and where overflow goes."""
         b = self.store.budget_status(settings.sol_budget_per_day, settings.sol_budget_per_week)
         if b.get("unlimited"):
             budget_block = (
-                f"GPT 6.2 Sol spend (no plugin cap — the provider quota is the only limit):\n"
+                f"Judge `{settings.judge_alias}` spend (no plugin cap — the provider quota is the only limit):\n"
                 f"  Today ({b['day']}): {b['used_today']} calls\n"
                 f"  Week  ({b['week']}): {b['used_week']} calls\n"
-                f"  All-time Sol calls: {b['total_all_time']}\n"
-                f"  Every sol_plan/sol_check call tries Sol directly. If the plan is rate\n"
+                f"  All-time judge calls: {b['total_all_time']}\n"
+                f"  Every judge_plan/judge_check call tries `{settings.judge_alias}` directly. If it is rate\n"
                 f"  limited, the result is marked fallback_quota / sol_unavailable."
             )
         else:
             budget_block = (
-                f"GPT 6.2 Sol budget (plugin cap active):\n"
+                f"Judge `{settings.judge_alias}` budget (plugin cap active):\n"
                 f"  Today ({b['day']}): {b['used_today']}/{b['limit_day']} used "
                 f"({b['remaining_today']} remaining)\n"
                 f"  Week  ({b['week']}): {b['used_week']}/{b['limit_week']} used "
                 f"({b['remaining_week']} remaining)\n"
-                f"  All-time Sol calls: {b['total_all_time']} | "
+                f"  All-time judge calls: {b['total_all_time']} | "
                 f"{'AVAILABLE' if b['allowed'] else 'EXHAUSTED (DeepSeek fallback)'}\n"
                 f"  Set sol_budget.per_day / .per_week to 0 to remove the cap."
             )
@@ -481,7 +481,7 @@ class OrchestrateCommand:
                 f"  release_verdict={conv['release_verdict']} (fp={fp}) | "
                 f"push_approved={conv.get('push_approved_sha') or 'none'}",
                 f"  consecutive_failures={conv['consecutive_failures']} | stop_count={conv['stop_count']}",
-                f"Sol: {b.get('summary') or 'uncapped'} | "
+                f"Judge ({settings.judge_alias}): {b.get('summary') or 'uncapped'} | "
                 f"Dispatches (lifetime): {self._alias_dispatch_summary(settings, tc)}",
             ]
             offline_map = self._format_offline_routes(settings) if not p.online else ""
@@ -507,9 +507,9 @@ class OrchestrateCommand:
             include_aliases = rest[0].lower() == "reset-all"
             reset_budget(self.store, include_aliases)
             return (
-                "Sol budget, alias dispatch counters and monthly allowances reset to 0."
+                "Judge budget, alias dispatch counters and monthly allowances reset to 0."
                 if include_aliases
-                else "Sol budget counters reset to 0."
+                else "Judge budget counters reset to 0."
             )
         return self._format_budget(settings)
 
@@ -536,7 +536,7 @@ class OrchestrateCommand:
             f"  release_verdict={conv['release_verdict']} (fp={fp}) | "
             f"push_approved={conv.get('push_approved_sha') or 'none'}",
             f"  consecutive_failures={conv['consecutive_failures']} | stop_count={conv['stop_count']}",
-            f"Sol: {b.get('summary') or 'uncapped'} | "
+            f"Judge ({settings.judge_alias}): {b.get('summary') or 'uncapped'} | "
             f"Dispatches (lifetime): {self._alias_dispatch_summary(settings, tc)}",
         ]
         offline_map = self._format_offline_routes(settings) if not p.online else ""
