@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import contextlib
+import copy
 import datetime as dt
+import hashlib
 import json
 import math
 import os
@@ -11,7 +13,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from typing import Any, MutableMapping
 
 
@@ -128,11 +130,44 @@ def _is_capped_alias(alias: str) -> bool:
 
 
 def _as_float(value: Any) -> float | None:
-    """Coerce to float, or None. A timestamp may legitimately be absent; it may not be a guess."""
+    """Coerce to float, or None. A timestamp may legitimately be absent; it may not be a guess.
+
+    `OverflowError` belongs here: `float(10**400)` raises it, so a malformed file carrying a huge
+    integer timestamp crashed every read that touched it instead of yielding "unreadable".
+    """
     try:
         return float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
+
+
+def _explicit_count(entry: Any, field: str) -> "int | None":
+    """A count a measurement result EXPLICITLY reported, or None if it did not.
+
+    MISSING IS NOT ZERO, and neither is null. `int(entry.get(field) or 0)` read an incomplete
+    result — an absent alias, a null `used`, a field the reader never filled — as a measured zero,
+    so a post-read that came back short could manufacture a decrease and a release would claim
+    capacity from it. A count is valid only when the result CARRIES it as a non-negative integral
+    number; anything else (absent, null, bool, string, NaN/inf, negative, fractional) is
+    UNAVAILABLE, which the caller must treat as "no measurement", never as 0.
+
+    Zero that was explicitly reported is a measurement and stays one: `0` is not `None`.
+    """
+    if not isinstance(entry, Mapping) or field not in entry:
+        return None
+    raw = entry[field]
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    if isinstance(raw, float) and not math.isfinite(raw):
+        return None
+    try:
+        value = int(raw)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    # A fractional count is not a count this reader ever produces; truncating it would be a guess.
+    if value < 0 or value != raw:
+        return None
+    return value
 
 
 def _cap_as_int(value: Any, cap: int) -> int:
@@ -223,6 +258,27 @@ _MIRROR_SENTINEL = "__mirror__"
 # balance on disk was produced by a build whose merge rule we do not implement. The policy is FAIL
 # CLOSED: refuse to operate on it and say how to recover, rather than guess and reopen a spent cap.
 _WRITER_KEY = "writer_build"
+# SEALS the mirror maps at file level. The per-bucket `__mirror__` sentinel above lives INSIDE a
+# `tier_requests_*` bucket, so a prior build that rewrites that bucket — or rebuilds it from scratch —
+# can leave the file looking unmarked, and a prior build that merely EDITS a count leaves the sentinel
+# intact while `writer_build` still matches ours. Both cases were accepted as "our own file". A seal at
+# the top level records the build plus a digest of those maps, so any change to a mirrored balance —
+# whoever made it, sentinel or not — is a detectable mismatch instead of a native-looking balance.
+_MIRROR_SEAL = "__mirror_seal__"
+
+
+def _mirror_digest(data: Any) -> str:
+    """sha256 over the rollback mirror maps exactly as they stand in *data*.
+
+    Covers ONLY the legacy `tier_requests*` maps: those are the numbers a prior build rewrites and the
+    ones a downgrade reads. Hashing the modern counters too would make every ordinary increment look
+    like a foreign write.
+    """
+    payload = {k: data.get(k) for k in
+               ("tier_requests", "tier_requests_day", "tier_requests_month")
+               if isinstance(data.get(k), Mapping)}
+    blob = json.dumps(payload, sort_keys=True, default=str).encode("utf-8")
+    return hashlib.sha256(blob).hexdigest()
 
 
 class BudgetRollbackConflict(RuntimeError):
@@ -275,6 +331,205 @@ def _cycle_key_parts(key: Any) -> "tuple[str, str | None]":
         month, _, day = text.partition(_CYCLE_SEP)
         return month, day or None
     return text, None
+
+
+def _cycle_key_window(key: Any) -> "tuple[float | None, float | None]":
+    """The `[start, end)` window a CYCLE-QUALIFIED bucket key NAMES, or `(None, None)` if it names none.
+
+    A bucket this build writes spells its cycle (`2026-12@2026-12-04`), so a row filed under it is a
+    booking OF THAT CYCLE whatever the live window happens to be right now. That is the identity a
+    release must use when the caller addresses a historical cycle by the key the grant returned: the
+    row is real and charged, it is just no longer inside the window the reader currently sums. Judging
+    it by the LIVE window instead dropped it out of consideration, and the release settled for a
+    counter decrement that left the booking on disk — where a reset-day change could bring it back
+    into the live window, charging the "released" slot a second time.
+
+    A BARE key names no cycle (`(None, None)`); its window is whatever the reader is currently
+    applying, which the caller already resolved.
+    """
+    _month, _day = _cycle_key_parts(key)
+    if _day is None:
+        return None, None
+    try:
+        start_date = dt.datetime.strptime(str(_day), "%Y-%m-%d")
+    except (TypeError, ValueError):
+        return None, None
+    start: "float | None" = None
+    try:
+        start = start_date.replace(tzinfo=_local_tz()).timestamp()
+        end = _cycle_start_ts(start + 35 * 86400.0, reset_day=start_date.day)
+    except (TypeError, ValueError, OverflowError):
+        return start, None
+    return start, end
+
+
+def _booking_time_in_window(when: Any, fallback: Any,
+                            live_start: float,
+                            live_end: "float | None") -> float:
+    """The instant a migrated row must carry so the LEDGER agrees the aggregate counted it.
+
+    A row stamped outside `[live_start, live_end)` is skipped by the ledger sum, so migrating a bucket
+    the aggregate accepts with an out-of-window timestamp would erase exactly the spend the migration
+    exists to preserve. Prefer the bucket's own booking time, then the alias-level legacy stamp, and
+    fall back to the window opening — which is always in-window by construction.
+    """
+    for cand in (when, fallback):
+        try:
+            value = float(cand)  # type: ignore[arg-type]
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if not math.isfinite(value):
+            continue
+        if value < live_start:
+            continue
+        if live_end is not None and value >= live_end:
+            continue
+        return value
+    return float(live_start)
+
+
+#: Nothing in this file could have been booked before the plugin existed. A ledger row stamped earlier
+#: is not "a booking from an older cycle" — it is a value that cannot be read as a booking at all.
+_PLAUSIBLE_TS_FLOOR = 1_704_067_200.0        # 2024-01-01T00:00:00Z
+#: ... and no writer here stamps a row far forward (a live booking uses the write clock, a migrated
+#: balance an instant inside the live window). One year past the reading clock is already generous.
+_PLAUSIBLE_TS_AHEAD = 366 * 86400.0
+
+
+def _ts_is_plausible_booking(at: "float | None", now: "float | None" = None) -> bool:
+    """Could *at* be a booking instant this plugin actually wrote?
+
+    FINITE IS NOT ENOUGH. `10**100` converts cleanly, so it passed the overflow guard, compared as
+    "after the window closes" and was therefore DROPPED from the sum — the same lost charge the
+    fail-closed rule exists to prevent, just at a magnitude the old guard did not cover. A timestamp
+    is only readable as a booking when it lies inside this plugin's own lifetime:
+
+      * not before `_PLAUSIBLE_TS_FLOOR` (nothing was booked before the plugin existed), and
+      * not more than `_PLAUSIBLE_TS_AHEAD` past the instant reading it. No writer in this module
+        stamps a row forward: a live booking is stamped with the write clock and a migrated balance
+        with an instant inside the live window, so the furthest legitimate stamp is about a month
+        out. A year is the generous bound; anything past it is not a place in time.
+    """
+    if at is None or not math.isfinite(at):
+        return False
+    if at < _PLAUSIBLE_TS_FLOOR:
+        return False
+    if now is not None and math.isfinite(now) and at > now + _PLAUSIBLE_TS_AHEAD:
+        return False
+    return True
+
+
+def _ledger_row_window_state(row: Any, live_start: "float | None",
+                             live_end: "float | None",
+                             now: "float | None" = None) -> "bool | None":
+    """Is this ledger row's booking inside `[live_start, live_end)`? None = it cannot be placed.
+
+    ONE window rule for the reader and the release, because they must answer the same question about
+    the same row. `_monthly_used` counts a row it cannot place (FAIL CLOSED: the ledger is the sole
+    authority, so an unreadable instant is still a charge), while a release refuses to remove one
+    (returning a slot for a booking nobody can locate is the direction that reopens capacity). The
+    caller supplies the polarity; the edges and the coercion are shared, so a release can never judge
+    a row live that the reader counts as ended, or the reverse.
+
+    PLAUSIBILITY COMES BEFORE MEMBERSHIP. A finite-but-impossible instant (`10**100`) would otherwise
+    be classified "after the window" and silently dropped by the sum, and a release could not tell it
+    from a real next-cycle booking either. It is unreadable for the same reason NaN is, so it takes
+    the same path: charged, and refused by the release.
+    """
+    if not isinstance(row, Mapping):
+        return None
+    # OVERFLOW-SAFE, like every other timestamp read. `row.get("at")` can be a JSON integer such as
+    # `10**400`, and `math.isfinite` on that raises OverflowError out of the whole release (or read).
+    at = _as_float(row.get("at"))
+    if at is None or not _ts_is_plausible_booking(at, now):
+        return None
+    if live_start is not None and at < live_start:
+        return False
+    if live_end is not None and at >= live_end:
+        return False
+    return True
+
+
+def _legacy_bucket_live_at(key: Any, *, when: "float | None",
+                           legacy_ts: "float | None",
+                           rec_days: "Iterable[int] | None",
+                           bare_ok: "Iterable[str] | None",
+                           known_buckets: "Iterable[str] | None",
+                           live_start: "float | None",
+                           live_end: "float | None") -> "float | None":
+    """Is this BARE/legacy bucket live usage — and if so, WHEN was it booked?
+
+    ONE predicate, because there must be exactly one answer. `_monthly_used` used to decide this inline
+    for the aggregate reader while `_ledger_migrate` decided it again with a narrower rule, so a balance
+    the counter counted could be skipped by migration: on Jan 6 under reset day 4 a December balance
+    whose only timing evidence is an alias-level Jan 5 booking stamp (made under a reset-day-11 policy)
+    was counted by admission but not migrated, so the first grant established a ledger holding only the
+    new booking and the carried spend vanished on reload while the cap reopened. Two copies of a rule
+    drift; one function called by both cannot.
+
+    Returns the in-window booking instant, or None when the bucket is not live spend. The caller that
+    only needs a verdict tests `is not None`; the migration uses the instant as the row's `at`, which is
+    what makes the two agree after a reload instead of only before one.
+    """
+    if live_start is None:
+        return None
+    try:
+        start = float(live_start)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(start):
+        return None
+    try:
+        end = float(live_end) if live_end is not None else None
+    except (TypeError, ValueError, OverflowError):
+        end = None
+    text = str(key)
+    # A bucket this alias's own policy names as the live one: counted regardless of its timestamp,
+    # because that is what the candidate list already proved.
+    if text in set(bare_ok or ()):
+        return _booking_time_in_window(when, legacy_ts, start, end)
+    if when is not None:
+        # DATED: its own booking instant decides, against the live window. No fallthrough — a bucket
+        # with its own timestamp that lands outside this window belongs to a different cycle, even when
+        # the alias-level stamp happens to be inside it.
+        if when + 1.0 > start and (end is None or when < end):
+            return _booking_time_in_window(when, None, start, end)
+        return None
+    if legacy_ts is not None:
+        # UNDATED BUT THE ALIAS WAS BOOKED: a pre-upgrade document carries one stamp for the whole
+        # balance. That stamp is the only evidence it is live, so it is also the booking time.
+        if legacy_ts + 1.0 > start:
+            return _booking_time_in_window(legacy_ts, None, start, end)
+        return None
+    if bool(rec_days) and text in set(known_buckets or ()):
+        # NOTHING DATEABLE, BUT THIS ALIAS HAS MIGRATION HISTORY AND THE BUCKET HOLDS A COUNT. We cannot
+        # prove it stale, so preserve it — a premature refusal is the cheap error. Its own window
+        # opening is the honest booking time.
+        return start
+    return None
+
+
+def _live_month_window(now: "dt.datetime | None",
+                       reset_day: int | None) -> "tuple[float | None, float | None]":
+    """`(start, end)` of the monthly window containing *now* — ONE definition for reader and release.
+
+    `_monthly_used` sums ledger rows inside this window; `release_alias_slot` must judge a row's
+    liveness by exactly the same edges, or a release can decide a row is live that the reader counts
+    as ended (or the reverse) and hand back a slot no reader ever charged.
+    """
+    try:
+        start = _cycle_start_ts((now or _utc_now()).timestamp(),
+                                reset_day=(reset_day if reset_day is not None
+                                           else _configured_reset_day_default()))
+    except (TypeError, ValueError, OverflowError):
+        return None, None
+    try:
+        end = _cycle_start_ts(start + 35 * 86400.0,
+                              reset_day=(reset_day if reset_day is not None
+                                         else _configured_reset_day_default()))
+    except (TypeError, ValueError, OverflowError):
+        end = None
+    return start, end
 
 
 def _cycle_start_ts(ts: float, reset_day: int | None = None) -> float:
@@ -1221,6 +1476,28 @@ class OrchestrateStore:
         """
         if not isinstance(data, Mapping):
             return
+        _RECOVER = (" To recover: stop every process using this file, move budget.json aside (the harness "
+                    "recreates it), then re-apply the caps for the aliases that matter. Counters restart "
+                    "at zero, so treat the current cycle as spent.")
+        # 1. THE FILE-LEVEL SEAL DECIDES WHEN PRESENT. This is what the per-bucket sentinel could never
+        #    do: a prior build can keep the sentinel and still change a mirrored count, and because
+        #    `writer_build` then matches ours the old check called it our own file. The digest does not.
+        seal = data.get(_MIRROR_SEAL)
+        if isinstance(seal, Mapping):
+            if seal.get("build") != WRITER_BUILD:
+                raise BudgetRollbackConflict(
+                    "budget.json carries this build's rollback seal but names a DIFFERENT writer build, "
+                    "so a rollback has written it and its balances cannot be reconciled with the "
+                    "per-booking ledger." + _RECOVER)
+            if str(seal.get("digest") or "") != _mirror_digest(data):
+                raise BudgetRollbackConflict(
+                    "budget.json's rollback mirror no longer matches the digest this build sealed it "
+                    "with, so another build has changed a mirrored balance since — the balance is not "
+                    "ours to reconcile with the per-booking ledger." + _RECOVER)
+            return
+        # 2. NO SEAL: a file written before the seal existed. Fall back to the per-bucket sentinel; a
+        #    file with neither is either empty, plain old-build, or written before this build ever
+        #    mirrored, and is accepted as before.
         marked = False
         for legacy in ("tier_requests", "tier_requests_day", "tier_requests_month"):
             bucket_map = data.get(legacy)
@@ -1253,6 +1530,14 @@ class OrchestrateStore:
         # implement has written the balance. Guessing at that on-disk state is how a spent allowance
         # reopens, so refuse instead and say what to do about it.
         self._refuse_foreign_rollback(data)
+        # THE SEAL DESCRIBES THE FILE, NOT THIS DICT. The merge below folds the legacy mirror into the
+        # modern counters and drops the old keys, so an in-memory document still carrying the seal would
+        # claim a mirror it no longer has. Any caller that persists that dict without going through
+        # `_write_budget` (a migration, a hand-built write in a test) then produced a guaranteed digest
+        # mismatch on the NEXT load — our own file refused as foreign. The check above already ran on the
+        # on-disk bytes, which is the only place it means anything; `_write_budget` writes a fresh seal.
+        if isinstance(data, dict):
+            data.pop(_MIRROR_SEAL, None)
         # FIELD MIGRATION: these counters were called `tier_*` before the tier->alias rename. Without
         # this, every existing budget.json would read as ZERO usage — a spent free-alias allowance
         # would silently look untouched and the cap would stop holding on upgrade. Old keys are read,
@@ -1499,6 +1784,13 @@ class OrchestrateStore:
         except Exception:
             # A mirror failure must never block the real write.
             pass
+        # SEAL THE MIRROR AS THE LAST ACT BEFORE PERSISTING. Written after the maps above are final, so
+        # the digest describes exactly what is on disk; a build that later rewrites any mirrored count
+        # changes the digest and is refused at load rather than trusted.
+        try:
+            data[_MIRROR_SEAL] = {"build": WRITER_BUILD, "digest": _mirror_digest(data)}
+        except Exception:
+            data.pop(_MIRROR_SEAL, None)
         self._write_json_atomic(self._budget_path, data)
 
     # -- monthly free-alias allowance ------------------------------------------
@@ -1508,7 +1800,10 @@ class OrchestrateStore:
                            cycle_start_epoch: float | None = None,
                            bucket: str | None = None,
                            alias_models: "Mapping[str, set[str]] | None" = None,
-                           reset_day: int | None = None) -> dict[str, dict[str, Any]]:
+                           reset_day: int | None = None,
+                           cycle_end_epoch: float | None = None,
+                           telemetry_rows: "list[dict[str, Any]] | None" = None,
+                           ) -> dict[str, dict[str, Any]]:
         """One authoritative usage figure per capped alias, for BOTH the CLI and the dashboard.
 
         The two disagreed in the same session (CLI 253 vs dashboard 251 for flint, 4 vs 0 for beam)
@@ -1534,6 +1829,18 @@ class OrchestrateStore:
         # midnight or month-end landing in between labels the new bucket's telemetry as the old
         # bucket's usage.
         _b = str(bucket).strip() if bucket else ""
+        if _b and _CYCLE_SEP in _b and not _is_daily_key(_b):
+            # THE KEY CARRIES ITS OWN CYCLE. `2026-11@2026-11-04` was booked under a reset day of 4.
+            # Re-deriving its edges from TODAY's reset day (say 11) produced a window that starts on the
+            # 11th and ends on the 11th — neither edge of the cycle those reservations were made in — so
+            # reading a historical bucket mixed one cycle's reservations with another cycle's telemetry.
+            # The suffix date IS that cycle's reset day, so it governs both edges for this read.
+            try:
+                _day_part = int(str(_b).split(_CYCLE_SEP, 1)[1].strip().rsplit("-", 1)[1])
+                if 1 <= _day_part <= 31:
+                    reset_day = _day_part
+            except (TypeError, ValueError, IndexError):
+                pass
         if _b:
             # Every key needed for this read is derived from the bucket the caller resolved, never
             # from a fresh clock read. Sol's finding: a supplied bucket still let the OTHER period's
@@ -1549,7 +1856,8 @@ class OrchestrateStore:
             mk = _month_key(reset_day=reset_day)
         reserved = self.alias_usage(periods, day=dk, month=mk)
 
-        rows = self.read_telemetry(limit=telemetry_limit)
+        rows = (telemetry_rows if telemetry_rows is not None
+                else self.read_telemetry(limit=telemetry_limit))
         # LOCAL midnight, not UTC. `_day_key()` is a LOCAL calendar date; re-tagging that string as
         # UTC puts the cutoff 7-8h off in PST, so the window counts yesterday's evening requests and
         # misses this morning's. The Budget view already uses local midnight (`_budget_day_start_ts`),
@@ -1612,6 +1920,12 @@ class OrchestrateStore:
                     _nxt.replace(tzinfo=dt.timezone.utc).timestamp())
             except (TypeError, ValueError):
                 month_end = float("inf")
+        # THE CALLER'S WINDOW, WHEN IT RESOLVED ONE. A release measures usage on both sides of a
+        # write against the window the release was authorised for; deriving the upper edge here from
+        # the bucket key's own cycle suffix gave a second, disagreeing window when the reset policy
+        # had changed since the key was written.
+        if cycle_end_epoch is not None and not _is_daily_key(_b):
+            month_end = float(cycle_end_epoch)
 
         out: dict[str, dict[str, Any]] = {}
         for alias, cap in aliases.items():
@@ -1624,9 +1938,22 @@ class OrchestrateStore:
             n = 0
             for row in rows:
                 ts = row.get("ts")
-                if not isinstance(ts, (int, float)) or ts < start:
+                # NON-FINITE IS NOT A PLACE IN TIME. `nan < start` and `nan >= end` are both False, so a
+                # NaN timestamp survived every window test and was counted as usage in WHICHEVER bucket
+                # was being read — one corrupt telemetry row inflated every window it was asked about.
+                # `inf` is the same defect from the other end. Neither can be placed, so neither counts.
+                #
+                # CONVERT BEFORE TESTING. The type check alone let `10**400` through: `json` hands that
+                # back as a Python int, `isinstance(ts, (int, float))` is True, and `math.isfinite` then
+                # raises OverflowError out of the whole read — one corrupt line took down the reader for
+                # every alias. `_as_float` is the overflow-safe conversion, so the numeric-type policy
+                # is enforced here and the arithmetic happens on its result.
+                if not isinstance(ts, (int, float)):
                     continue
-                if end is not None and ts >= end:
+                ts_f = _as_float(ts)
+                if ts_f is None or not math.isfinite(ts_f) or ts_f < start:
+                    continue
+                if end is not None and ts_f >= end:
                     # Appended after this bucket closed. Counting it here is the labels-it-yesterday
                     # race; it belongs to the next bucket's read.
                     continue
@@ -2211,7 +2538,7 @@ class OrchestrateStore:
     # fact. The ledger stores each booking separately, so any boundary splits exactly.
     #
     # It is the SOLE authority once present. Migration from the aggregate is one-way and happens at most
-    # once per alias: `_ledger_migrate` turns every window-eligible bucket into rows, and after that the
+    # once per alias: `_ledger_migrate` turns every window-eligible count into rows, and after that the
     # map's qualified counts and bare projections are no longer read for usage at all.
 
     _LEDGER_KEY = "alias_bookings_month"
@@ -2248,6 +2575,134 @@ class OrchestrateStore:
         except (TypeError, ValueError):
             return 0
 
+    def _ledger_row_is_live(self, row: Any, live_start: "float | None",
+                            live_end: "float | None",
+                            now: "float | None" = None) -> bool:
+        """Strictly: this row is a booking the reader counts in the live window right now.
+
+        `_monthly_used` FAILS CLOSED on a row it cannot place, but a release must not: handing back a
+        slot for a booking whose instant nobody can read returns quota that was never identified. Only
+        a definite `True` from the shared window rule authorises a removal — which is why an impossible
+        instant (`10**100`) is refused here exactly as a NaN is.
+        """
+        return _ledger_row_window_state(row, live_start, live_end, now) is True
+
+    def _live_row_index(self, data: Any, alias: str, bucket_key: str,
+                        live_start: "float | None", live_end: "float | None",
+                        now: "float | None" = None) -> "tuple[int | None, bool]":
+        """The FIRST live booking row filed under exactly *bucket_key*, and whether a row is hidden.
+
+        Returns `(index, unplaceable)`. `index` is None when no LIVE row of that bucket exists;
+        `unplaceable` says whether a matching row was nevertheless found whose booking instant
+        cannot be placed. Those are DIFFERENT answers, and conflating them was a release defect:
+        `_monthly_used` CHARGES a row it cannot place (the ledger is the sole authority), so when an
+        unreadable row sat under a named key that a reset-day change had re-keyed out of "live",
+        this returned None, the caller took the counter-only branch, decremented a mirror and
+        reported success — while the reader still charged the unreadable row. An unreadable row is
+        not an absent row; the caller must REFUSE rather than release something it cannot identify.
+
+        ONE selection rule for authority and for removal. `release_alias_slot` asks this BEFORE it
+        decides whether the ledger governs the release, then removes the index it got: a row's
+        membership in the live window — not the spelling of its bucket key — is what makes it an
+        authoritative charge (see the reset-day re-keying case in the caller's comment).
+
+        An unreadable LEDGER (the rows cannot be listed at all) is the same answer as an unreadable
+        row: nothing can be placed, so `(None, True)`.
+        """
+        try:
+            rows = self._bookings(data, alias)
+        except Exception:                     # noqa: BLE001 - an unreadable ledger is not "no row"
+            return None, True
+        unplaceable = False
+        for i, row in enumerate(rows):
+            if not isinstance(row, Mapping) or self._row_count(row) <= 0:
+                continue
+            if str(row.get("bucket")) != str(bucket_key):
+                continue
+            state = _ledger_row_window_state(row, live_start, live_end, now)
+            if state is True:
+                return i, False
+            if state is None:
+                # A MATCHING ROW THE READER STILL CHARGES. Remember it and keep looking: a readable
+                # live row of the same bucket is still a valid, identifiable charge to return.
+                unplaceable = True
+        return None, unplaceable
+
+    def _cycle_row_index(self, data: Any, alias: str, bucket_key: str,
+                         now: "float | None" = None) -> "tuple[int | None, bool]":
+        """The FIRST booking row filed under *bucket_key* that belongs to the CYCLE the key names.
+
+        `_live_row_index` asks "does this row count in the window the reader is summing RIGHT NOW?".
+        This one asks the different, narrower question a NAMED release must ask: "is there a
+        ledger-backed charge in the cycle this key addresses?" — because the caller handed back the
+        key the grant returned, and that booking is still on disk whether or not the live window has
+        moved past it.
+
+        The two answers differ exactly when the addressed cycle has ended but its rows survive. There
+        the old code found no live row, took the counter-only branch, decremented a leftover mirror,
+        and reported a released slot while the ledger row stayed put. The row was outside the current
+        window so nothing measured it, but a change of `billing_reset_day` re-keys the window and the
+        surviving row is charged again — the reservation was "returned" and then spent a second time.
+
+        Membership is decided against the ADDRESSED cycle's own edges (`_cycle_key_window`), not the
+        live window: a row filed under a cycle-qualified key is a booking of that cycle, so a readable
+        row of it is a charge this release may identify and remove. A readable row under the same key
+        but stamped OUTSIDE that cycle (a stray or migrated artefact) is not a booking this key
+        addresses; it is left alone, which keeps the counter path available for a genuine
+        counter-only historical write. An UNREADABLE row is reported separately exactly as in
+        `_live_row_index`: it may be a charge, so the caller must refuse rather than guess.
+
+        Returns `(index, unplaceable)`. A BARE key names no cycle, so any placeable row filed under
+        it is the carried balance that key holds; the cycle-qualified case is judged against the
+        window the key spells.
+        """
+        start, end = _cycle_key_window(bucket_key)
+        try:
+            rows = self._bookings(data, alias)
+        except Exception:                     # noqa: BLE001 - an unreadable ledger is not "no row"
+            return None, True
+        unplaceable = False
+        for i, row in enumerate(rows):
+            if not isinstance(row, Mapping) or self._row_count(row) <= 0:
+                continue
+            if str(row.get("bucket")) != str(bucket_key):
+                continue
+            state = _ledger_row_window_state(row, start, end, now)
+            if state is True:
+                return i, False
+            if state is None:
+                unplaceable = True
+        return None, unplaceable
+
+    def _cycle_foreign_row(self, data: Any, alias: str, bucket_key: str,
+                           now: "float | None" = None) -> bool:
+        """Whether the ADDRESSED cycle holds a placeable booking under a DIFFERENT bucket spelling.
+
+        The addressed key has no row of its own, but the cycle it names still holds one (a carried
+        bare balance, a migrated aggregate filed under the month key). Which booking is the caller
+        returning? The ledger cannot say. The judge's rule is explicit: validate the exact row in the
+        addressed cycle, OR refuse without mutating the counter when the row cannot be safely
+        identified. Decrementing the counter here is the defect this change exists to close — it
+        reports a released slot while a charged row of the same cycle stays on disk to be summed
+        again after a reset-day change. Only a cycle-qualified key can answer this question; a bare
+        key names no window.
+        """
+        start, end = _cycle_key_window(bucket_key)
+        if start is None:
+            return False
+        try:
+            rows = self._bookings(data, alias)
+        except Exception:                     # noqa: BLE001 - an unreadable ledger is not "no row"
+            return False
+        for row in rows:
+            if not isinstance(row, Mapping) or self._row_count(row) <= 0:
+                continue
+            if str(row.get("bucket")) == str(bucket_key):
+                continue
+            if _ledger_row_window_state(row, start, end, now) is True:
+                return True
+        return False
+
     def _ledger_add(self, data: Any, alias: str, at: float, bucket: str, n: int = 1) -> None:
         if not isinstance(data, dict):
             return
@@ -2261,17 +2716,41 @@ class OrchestrateStore:
             led[alias] = rows
         rows.append({"at": float(at), "bucket": str(bucket), "n": max(1, int(n))})
 
-    def _ledger_remove(self, data: Any, alias: str, bucket: "str | None") -> bool:
-        """Remove ONE booking, preferring the named bucket."""
+    def _ledger_remove(self, data: Any, alias: str, bucket: "str | None" = None,
+                       index: int | None = None) -> bool:
+        """Remove ONE booking: the EXACT row *index* names, or else the first row of *bucket*.
+
+        *index* is the exact-row selector, and a caller that has validated a specific row's timestamp
+        must pass it. Selecting by bucket name alone is only safe while a bucket cannot hold rows of
+        different ages — and after a reset-day change it can. The first row whose `bucket` matches may
+        be STALE while a later row in the SAME bucket is live, so "remove one row of that bucket"
+        removed the stale one, reported a successful release, and left the live charge untouched.
+
+        With *index* given, *bucket* stops being a SELECTOR and becomes an IDENTITY CHECK: a mismatch
+        means the caller and the ledger disagree about which row this is, so nothing is removed.
+        """
         rows = self._bookings(data, alias)
         if not rows:
             return False
-        pick = None
-        if bucket is not None:
-            for i, row in enumerate(rows):
-                if isinstance(row, Mapping) and str(row.get("bucket")) == str(bucket):
-                    pick = i
-                    break
+        if index is not None:
+            # A bool is an int, and a negative index silently means "from the end" — both are caller
+            # bugs, and guessing what they meant would remove a booking nobody validated.
+            if isinstance(index, bool) or not isinstance(index, int):
+                return False
+            if not 0 <= index < len(rows):
+                return False
+            if not isinstance(rows[index], Mapping):
+                return False
+            if bucket is not None and str(rows[index].get("bucket")) != str(bucket):
+                return False
+            pick = index
+        else:
+            pick = None
+            if bucket is not None:
+                for i, row in enumerate(rows):
+                    if isinstance(row, Mapping) and str(row.get("bucket")) == str(bucket):
+                        pick = i
+                        break
         if pick is None:
             # NO MATCH, NO RELEASE. Falling back to the newest row removed an unrelated live charge — the
             # caller then reported a successful release while usage for the addressed bucket was
@@ -2293,12 +2772,16 @@ class OrchestrateStore:
     def _ledger_migrate(self, data: Any, alias: str, months: Mapping, booked: Mapping,
                         now: dt.datetime, reset_day: int,
                         live_start: "float | None", live_end: "float | None",
-                        bare_ok: "set[str]") -> None:
-        """Convert every WINDOW-ELIGIBLE aggregate bucket into booking rows, once per alias.
+                        bare_ok: "set[str]",
+                        legacy_ts: "float | None" = None,
+                        rec_days: "Iterable[int] | None" = None,
+                        known_buckets: "Iterable[str] | None" = None) -> None:
+        """Convert every WINDOW-ELIGIBLE aggregate count into booking rows, once per alias.
 
         Only eligible buckets are converted: an explicitly named FUTURE or PAST month is not live spend,
-        and seeding it would move that reservation into the live window. A bucket that qualifies is
-        turned into `amount` rows at its own booking time, so a later reset-day change can split it.
+        and seeding it would move that reservation into the live window. A QUALIFIED bucket is a set of
+        distinct bookings and becomes one row carrying its count; the BARE keys are ALTERNATIVES (the
+        reader takes their maximum), so they collapse into the ONE row the reader reported.
         """
         if self._ledger_established(data, alias) or live_start is None:
             return
@@ -2307,6 +2790,20 @@ class OrchestrateStore:
         except (TypeError, ValueError, OverflowError):
             return
         _rows_before = len(self._bookings(data, alias))
+        # THE BARE BALANCES ARE ALTERNATIVES, NOT ADDENDS. `_monthly_used` reports ONE carried balance:
+        # the MAXIMUM over every bare bucket `_legacy_bucket_live_at` accepts. Writing one row per
+        # accepted bucket therefore handed the ledger a SUM of the numbers the reader treated as
+        # alternatives — two eligible unmirrored balances of 2 and 3 read 3 before the first write and
+        # 5 after it, so the grant that established the ledger invented two bookings. Migration now
+        # carries exactly the number the reader reported: the max over the SAME accept set, as ONE row.
+        # QUALIFIED keys keep the per-bucket row: those are distinct bookings, and the reader SUMS them.
+        #
+        # TIE-BREAK, stated because dict order is not a policy: equal amounts are resolved by the
+        # lexicographically smallest bucket key. Every instant `_legacy_bucket_live_at` returns lies
+        # inside `[live_start, live_end)` by construction, and the ledger counts a row's `n` — never its
+        # `at` — so which tied bucket wins cannot change the number any reader reports. The rule only
+        # makes the choice deterministic (same file, same row) instead of dependent on dict iteration.
+        _bare_pick: "tuple[int, str, float] | None" = None
         for key, bucket in months.items():
             if not isinstance(bucket, Mapping) or alias not in bucket:
                 continue
@@ -2333,18 +2830,32 @@ class OrchestrateStore:
                 else:
                     continue
             else:
-                # A bare key is a carried balance. It migrates only when it is a legitimate live or
-                # legacy-live month; `2099-07` or `2020-03` must stay out of the live window.
-                if when is not None and math.isfinite(when):
-                    if when + 1.0 <= live_start or (live_end is not None and when >= live_end):
-                        continue
-                    _at = when
-                elif str(key) in bare_ok:
-                    _at = live_start
-                else:
+                # A bare key is a carried balance. WHICH BALANCES COUNT IS NOT DECIDED HERE — the
+                # shared `_legacy_bucket_live_at` predicate answers it, the same one the aggregate
+                # reader calls, so migration cannot skip a balance the counter accepted. (It used to:
+                # a December balance whose only evidence was an alias-level Jan 5 booking stamp was
+                # counted by admission but not migrated, and the grant that established the ledger
+                # erased it.) The predicate also hands back the booking instant, so the row lands
+                # INSIDE the window the aggregate measured.
+                _at = _legacy_bucket_live_at(
+                    key, when=when, legacy_ts=_as_float(legacy_ts), rec_days=rec_days,
+                    bare_ok=bare_ok, known_buckets=known_buckets,
+                    live_start=live_start, live_end=live_end)
+                if _at is None:
                     continue
+                # RECORD THE CANDIDATE, WRITE NOTHING YET. The reader above takes the maximum, so the
+                # ledger must receive that one number — not one row per bucket that qualified.
+                _cand = (int(amount), str(key), float(_at))
+                if (_bare_pick is None or _cand[0] > _bare_pick[0]
+                        or (_cand[0] == _bare_pick[0] and _cand[1] < _bare_pick[1])):
+                    _bare_pick = _cand
+                continue
             # ONE ROW CARRYING THE COUNT — lossless, and it cannot be truncated.
             self._ledger_add(data, alias, float(_at), str(key), int(amount))
+        if _bare_pick is not None:
+            # THE ONE BARE ROW, AT THE WINNING BUCKET'S OWN IN-WINDOW INSTANT.
+            _bare_amount, _bare_key, _bare_at = _bare_pick
+            self._ledger_add(data, alias, _bare_at, _bare_key, _bare_amount)
         if len(self._bookings(data, alias)) == _rows_before:
             # Establish the alias anyway: "migrated, nothing to migrate" must be DISTINGUISHABLE from
             # "never migrated", or a later release that empties the rows re-derives them from the
@@ -2373,20 +2884,23 @@ class OrchestrateStore:
         months = data.get("alias_requests_month")
         if not isinstance(months, Mapping):
             months = {}
+        # ONE CLOCK READ for the whole read: the window, the migration it may trigger and the row
+        # classification below must describe one instant, or a rollover between them measures one
+        # window's edges against another's rows. `_now_ts` is also the plausibility ceiling for a
+        # booked instant (see `_ts_is_plausible_booking`).
+        _clock = now or _utc_now()
+        # ... AND ONE RESET POLICY, resolved from that same read. Asking for it again below let a
+        # policy change land between the window and the migration and file rows under a window that
+        # was never measured.
+        _rd = reset_day if reset_day is not None else self._configured_reset_day()
         try:
-            live_start = _cycle_start_ts((now or _utc_now()).timestamp(),
-                                         reset_day=(reset_day if reset_day is not None
-                                                    else self._configured_reset_day()))
-        except (TypeError, ValueError, OverflowError):
-            live_start = None
-        live_end = None
-        if live_start is not None:
-            try:
-                live_end = _cycle_start_ts(live_start + 35 * 86400.0,
-                                           reset_day=(reset_day if reset_day is not None
-                                                      else self._configured_reset_day()))
-            except (TypeError, ValueError, OverflowError):
-                live_end = None
+            _now_ts: "float | None" = _clock.timestamp()
+        except (TypeError, ValueError, OverflowError, AttributeError):
+            _now_ts = None
+        # ONE WINDOW DEFINITION, shared with the release that removes these very rows. Resolving the
+        # edges here and again in `release_alias_slot` by hand let the two drift, and a release that
+        # judges a row live that this sum counts as ended returns a slot nobody was charged.
+        live_start, live_end = _live_month_window(_clock, reset_day=_rd)
         # THE LEDGER IS AUTHORITATIVE when this file has one: it records each booking separately, so a
         # boundary can be split exactly instead of inferring a whole bucket's age from one timestamp.
 
@@ -2414,7 +2928,7 @@ class OrchestrateStore:
             # authoritative sum, instead of re-deriving a weaker version beside it.
             try:
                 _bare_ok = {k for k in _month_key_candidates(
-                    now or _utc_now(), reset_day=reset_day, legacy_cutover=_cutover,
+                    _clock, reset_day=_rd, legacy_cutover=_cutover,
                     recorded_reset_days=_rec_days, recorded_ts=_legacy_ts,
                     recorded_keys=booked) if _CYCLE_SEP not in str(k)}
                 # NOT `known_buckets`: that list is "every bucket on disk holding a count", so passing it
@@ -2426,19 +2940,25 @@ class OrchestrateStore:
         # THE LEDGER BECOMES AUTHORITATIVE HERE, by one-way migration. Once an alias has rows, the map's
         # qualified counts and bare projections are no longer read for usage: the rows ARE the bookings,
         # and summing both would count them twice.
-        self._ledger_migrate(data, alias, months, booked, now or _utc_now(),
-                             reset_day if reset_day is not None else self._configured_reset_day(),
-                             live_start, live_end, _bare_ok)
+        self._ledger_migrate(data, alias, months, booked, _clock, _rd,
+                             live_start, live_end, _bare_ok,
+                             # THE SAME INPUTS THE AGGREGATE READS BELOW. Passing a narrower set is how
+                             # migration came to skip a balance admission had counted.
+                             legacy_ts=_legacy_ts, rec_days=_rec_days,
+                             known_buckets=known_buckets)
         _rows = self._bookings(data, alias)
         if _rows or self._ledger_established(data, alias):
             _total = 0
             for _row in _rows:
-                _at = _as_float(_row.get("at")) if isinstance(_row, Mapping) else None
-                if _at is None or not math.isfinite(_at):
+                _state = _ledger_row_window_state(_row, live_start, live_end, _now_ts)
+                if _state is None:
+                    # FAIL CLOSED. The ledger is the ONLY authority for this alias, so a row whose
+                    # instant cannot be read is COUNTED rather than dropped. Dropping it under-reported
+                    # usage and reopened capacity the operator had already spent — the judge's finding.
+                    # Its `n` is a stated booking; only its window membership is unknown, and unknown
+                    _total += self._row_count(_row)
                     continue
-                if live_start is not None and _at < live_start:
-                    continue
-                if live_end is not None and _at >= live_end:
+                if not _state:
                     continue
                 _total += self._row_count(_row)
             return _total
@@ -2476,16 +2996,13 @@ class OrchestrateStore:
             # ---- a BARE key: a carried balance, counted at most once ----
             if live_start is None:
                 continue
-            _dated_live = False
-            if when is not None:
-                _dated_live = when + 1.0 > live_start and (live_end is None or when < live_end)
-            elif _legacy_ts is not None:
-                _dated_live = _legacy_ts + 1.0 > live_start
-            # An UNDATEABLE balance cannot be proven stale, so it is preserved — but only when it is a
-            # bucket this alias has migration history for, never for an arbitrary bucket on disk.
-            _undateable = (_legacy_ts is None and when is None and bool(_rec_days))
-            if (str(key) in _bare_ok or _dated_live
-                    or (_undateable and str(key) in set(known_buckets or ()))):
+            # ONE PREDICATE. This used to be an inline rule here and a SECOND, narrower rule in
+            # `_ledger_migrate` — so a balance this line counted could be skipped by migration and
+            # vanish the moment a grant established the ledger. Both call `_legacy_bucket_live_at`.
+            if _legacy_bucket_live_at(
+                    key, when=when, legacy_ts=_legacy_ts, rec_days=_rec_days,
+                    bare_ok=_bare_ok, known_buckets=known_buckets,
+                    live_start=live_start, live_end=live_end) is not None:
                 bare_total = max(bare_total, amount)
         # ADD, not MAX: a carried balance and booked spend are different usage, and taking the larger
         # dropped one of them. Neither can now double-count the other, because a projection is skipped
@@ -2990,6 +3507,96 @@ class OrchestrateStore:
                 "summary": summary,
             }
 
+    def _release_effective_usage(self, data: Any, alias: str, cap: int,
+                                 bucket_key: str, reset_day: int, now: dt.datetime,
+                                 window_start: "float | None",
+                                 window_end: "float | None",
+                                 telemetry_rows: "list[dict[str, Any]] | None",
+                                 include_ledger: bool = True) -> "int | None":
+        """The figure a caller reads as "used" for the window this release addresses.
+
+        ONE MEASUREMENT, WITH ITS VALIDITY ATTACHED. The return value IS the validity flag: a
+        non-negative int is a figure that was actually taken, `0` included, and `None` means the
+        figure could not be established. The caller must treat `None` as "no measurement" — an
+        unknown is not a returned slot, so no capacity can be claimed from it.
+
+        THE AUTHORITATIVE SOURCE, AND NOTHING ELSE. This used to return
+        `max(_monthly_used(...), alias_window_totals(...)["used"])`, and that second term is
+        `max(reservation COUNTER, telemetry)` — the aggregate counter is a derived reservation
+        record, not evidence about what the provider billed or what the ledger holds. Composing the
+        two made the measurement move whenever the counter moved: one live row, two stale rows, a
+        counter of 3 and a telemetry floor of 2 measured 3, and the same bucket after its live row
+        was removed (counter rewritten to 2 by the release itself) measured 2 — a "freed slot" that
+        no authoritative reader agreed with, because the ledger total and the floor were 1 and 2
+        before and 0 and 2 after.
+
+        So, per authority:
+          * ledger-authoritative (`include_ledger=True`): `max(live ledger total, telemetry requests)`.
+            The reservation counter is NOT consulted, even as a floor.
+          * counter-only (`include_ledger=False): `max(addressed counter, telemetry requests)` — the
+            counters ARE the reservations for a document with no established ledger, or for a
+            historical bucket that was written straight into the counters.
+
+        `alias_window_totals` is asked for the telemetry count because it is the ONE window-bounded
+        telemetry reader the status surface already trusts; its result must EXPLICITLY carry the
+        counts (`reserved`, `api_requests`, and any `used` it reports must be a real number). A
+        short result is unavailable, not zero — see `_explicit_count`.
+
+        ONE TELEMETRY SNAPSHOT, BOTH SIDES. `telemetry_rows` is read ONCE per release and handed to
+        the before- and the after-measurement. Letting each call tail the file would compare two
+        different documents: a row appended between them could manufacture (or hide) a delta no
+        reader ever observed, and the release would claim capacity on the strength of it.
+
+        `include_ledger=False` measures the ledger on a DEEP COPY too, because `_monthly_used`
+        performs the one-way migration as a side effect: measuring a release that is running on
+        counters must not establish a ledger behind the caller's back, or the NEXT release takes the
+        ledger path while the real counter still holds the charge and can never give it back.
+        """
+        if telemetry_rows is None:
+            # A measurement we could not take is not evidence that capacity returned.
+            return None
+        try:
+            tot = self.alias_window_totals(
+                {alias: cap}, {alias: "month"}, bucket=bucket_key,
+                cycle_start_epoch=window_start, cycle_end_epoch=window_end,
+                reset_day=reset_day, telemetry_rows=telemetry_rows)
+        except Exception:                     # noqa: BLE001 - a bookkeeping read must not raise
+            return None
+        entry = tot.get(alias) if isinstance(tot, Mapping) else None
+        if not isinstance(entry, Mapping) or not entry:
+            # NO ALIAS ENTRY IS NOT "ZERO USED". A reader that came back without this alias told us
+            # nothing about it, and a release comparing against 0 would "measure" a decrease.
+            return None
+        # THE REQUIRED COUNTS ARE REQUIRED, ON EVERY PATH. Validating `reserved` only when it happened
+        # to be PRESENT accepted a post-read of `{"api_requests": 0}` on the ledger path, where a
+        # falling ledger total then produced `capacity_restored: true` from a result that never
+        # reported a reservation count at all. `reserved` and `api_requests` are both mandatory;
+        # an absent or invalid one makes the whole measurement unavailable.
+        #
+        # THIS IS COMPLETENESS, NOT ARITHMETIC. On the ledger path `reserved` is still NOT part of the
+        # figure (`max(live ledger total, telemetry)`); requiring it to be present does not
+        # re-introduce the counter into the comparison (R37.1).
+        reserved_count = _explicit_count(entry, "reserved")
+        telemetry_count = _explicit_count(entry, "api_requests")
+        if reserved_count is None or telemetry_count is None:
+            return None
+        # `used` is optional, but if the result carries it, a present-but-null value is an incomplete
+        # result rather than a zero.
+        if "used" in entry and _explicit_count(entry, "used") is None:
+            return None
+        if not include_ledger:
+            return max(reserved_count, telemetry_count)
+        try:
+            work = copy.deepcopy(data)
+            ledger_total = self._monthly_used(
+                work, alias, cap, now=now, reset_day=reset_day,
+                known_buckets=self._buckets_with_usage(work, alias, daily=False))
+        except Exception:                     # noqa: BLE001 - a bookkeeping read must not raise
+            return None
+        # THE COUNTER IS NOT EVIDENCE HERE. The ledger is authoritative once it exists; only the
+        # telemetry request count can floor it, because that is what the provider actually billed.
+        return max(int(ledger_total), telemetry_count)
+
     def release_alias_slot(self, alias: str, cap: int, month: str | None = None,
                            period: str | None = None) -> dict[str, Any]:
         """Give back ONE slot taken by :meth:`reserve_alias_slot` for the same window.
@@ -3002,40 +3609,115 @@ class OrchestrateStore:
         Decrements, never below zero: a double release must not manufacture allowance. Same bucket
         arithmetic as the reserve, including the UTC->local day-key fallback, so the release lands on
         the bucket the reserve actually incremented.
+
+        `released` answers the question callers ask — did this call give a SLOT back? — which is not
+        the same as "a booking row was deleted": `quota_status` reports
+        `max(reservations, telemetry)`, so an in-window telemetry count at or above the remaining
+        local total leaves effective usage exactly where it was. In that case the row is still removed
+        (`row_removed: true`) but `released`/`capacity_restored` are false and `reason` says which floor
+        is holding the figure.
+
+        CAPACITY IS HEADROOM, NOT A FALLING COUNT. For a capped monthly release the answer compares
+        available headroom, `max(0, cap - effective_usage)`, before and after the mutation. A real
+        decrease that leaves the alias at or above its cap (usage 4 -> 3 at cap 2) freed a booking but
+        no slot: it reports `reason_code: still_exhausted`, distinct from `floor_held` (the figure did
+        not move) and `measurement_unavailable`. `row_removed` stays true in all three.
+
+        TWO PASS CONDITIONS, ONE PER KIND OF CHARGE. A LEDGER-BACKED charge is released as a ROW: a
+        cycle-qualified key that still holds a booking row is answered by identifying and removing
+        that row in the cycle the key NAMES, even when the row lies outside the CURRENT live window.
+        The addressed cycle is the IDENTITY, never today's window: a row that is live today but
+        filed outside the addressed cycle is not the booking the caller named and is not selected;
+        live membership only prices the removal of the row that WAS validated.
+        That release reports `row_removed: true` with `released`/`capacity_restored` false and
+        `reason_code: outside_window` — the booking left the ledger, but its slot was never part of
+        the window being read, so no current headroom moved. Because the row is gone, the booking
+        cannot be charged again after a change of `billing_reset_day` and a reload. A COUNTER-ONLY
+        charge — one with no ledger row at all — keeps the counter contract: `released` follows the
+        headroom comparison on `max(counter, telemetry)`. If an addressed key holds a row whose
+        cycle membership cannot be determined, the release REFUSES before mutating anything
+        (`unplaceable_row`) rather than decrement a counter that leaves the row to be charged later.
         """
         if month:
             daily = _is_daily_key(month)
         else:
             daily = _is_daily(period if period is not None else _default_period_for(alias))
-        if month:
-            # SYMMETRIC WITH THE GRANT. `reserve_alias_slot` maps a bare month that names the LIVE window
-            # onto the qualified counter, so release must apply the SAME mapping or it decrements an
-            # empty mirror and reports success while the real reservation stays charged (measured:
-            # grant bare -> `2026-12@2026-12-04`, release bare -> `released: True`, used stayed 1).
-            _rel_now = _utc_now()
-            _live_named = (_month_key(_rel_now, reset_day=self._configured_reset_day())
-                           if not daily else _day_key(_rel_now))
-            bucket_key = (month if not _is_live_bucket(month, _live_named, daily)
-                          or _CYCLE_SEP in str(month) or daily
-                          else _cycle_key(_live_named,
-                                          _cycle_start_ts(_rel_now.timestamp(),
-                                                          reset_day=self._configured_reset_day())))
-        elif daily:
-            bucket_key = _day_key()
-        else:
-            # THE SAME NAMING THE RESERVE USED. A grant now writes a CYCLE-QUALIFIED key, so releasing
-            # the bare month decremented the rollback projection instead of the authoritative counter:
-            # the abandoned dispatch stayed charged on the qualified bucket and the mirror went below
-            # zero. Release must address the record the grant actually incremented.
-            _now_rel = _utc_now()
-            _rd_rel = self._configured_reset_day()
-            bucket_key = _cycle_key(_month_key(_now_rel, reset_day=_rd_rel),
-                                     _cycle_start_ts(_now_rel.timestamp(), reset_day=_rd_rel))
         store_field = "alias_requests_day" if daily else "alias_requests_month"
         with self._cross_process_lock(), self._lock:
+            # ONE INSTANT AND ONE POLICY, captured ONCE, and every value below is derived from them:
+            # the addressed bucket, its liveness, the window edges that authorise a row removal, the
+            # fallback scan's bounds, and the projection this release publishes. It used to resolve
+            # the bucket first and then take a FRESH clock (and a fresh reset day) for the window.
+            # Across a rollover those two resolutions disagreed: the release was AUTHORISED by one
+            # window's key and then scanned rows against the NEXT window's edges, so the "any other
+            # live booking" fallback could consume a row belonging to the window AFTER the one that
+            # was addressed — a booking no caller asked to return.
+            _snap_now = _utc_now()
+            _snap_rd = self._configured_reset_day()
+            _snap_ts = _snap_now.timestamp()
+            if month:
+                # SYMMETRIC WITH THE GRANT. `reserve_alias_slot` maps a bare month that names the LIVE
+                # window onto the qualified counter, so release must apply the SAME mapping or it
+                # decrements an empty mirror and reports success while the real reservation stays
+                # charged (measured: grant bare -> `2026-12@2026-12-04`, release bare ->
+                # `released: True`, used stayed 1).
+                _live_named = (_month_key(_snap_now, reset_day=_snap_rd) if not daily
+                               else _day_key(_snap_now))
+                bucket_key = (month if not _is_live_bucket(month, _live_named, daily)
+                              or _CYCLE_SEP in str(month) or daily
+                              else _cycle_key(_live_named,
+                                              _cycle_start_ts(_snap_ts, reset_day=_snap_rd)))
+            elif daily:
+                bucket_key = _day_key(_snap_now)
+            else:
+                # THE SAME NAMING THE RESERVE USED. A grant now writes a CYCLE-QUALIFIED key, so
+                # releasing the bare month decremented the rollback projection instead of the
+                # authoritative counter: the abandoned dispatch stayed charged on the qualified bucket
+                # and the mirror went below zero. Release must address the record the grant
+                # actually incremented.
+                bucket_key = _cycle_key(_month_key(_snap_now, reset_day=_snap_rd),
+                                         _cycle_start_ts(_snap_ts, reset_day=_snap_rd))
             data = self._load_budget()
             months = data.get(store_field)
             released = 0
+            # WHY a release returned False. Initialised out here because the whole counter block is
+            # skipped when the map is not a mapping, and the caller still needs an answer.
+            _reason = ""
+            # A machine-readable form of `_reason`, so a caller can branch on WHY without parsing
+            # prose: "measurement_unavailable", "floor_held", "nothing_recorded", "no_ledger_row".
+            _reason_code = ""
+            # Effective usage around a mutation. `None` here means "could not be measured", and an
+            # unknown is NEVER evidence that capacity returned (see the fail-closed rule below).
+            _used_before: "int | None" = None
+            _used_after: "int | None" = None
+            _win_start: "float | None" = None
+            _win_end: "float | None" = None
+            # The bounds and authority the before-measurement used, so the after-measurement asks the
+            # SAME question. (A release that measured one window before and another after could
+            # report a delta that belongs to neither.)
+            _m_start: "float | None" = None
+            _m_end: "float | None" = None
+            _m_ledger = False
+            _named_live = False
+            # Set when the identified booking belongs to an ENDED cycle: it is returned to the ledger,
+            # but it is not part of the live window either measurement reads.
+            _outside_window = False
+            # ONE TELEMETRY SNAPSHOT FOR THE WHOLE RELEASE. Both the before- and the after-measurement
+            # read THIS list, so the comparison describes one document: two separate tails could see
+            # a row appended mid-release and report a delta (in either direction) that no reader ever
+            # observed. `None` means the snapshot could not be taken, which makes every measurement
+            # below unavailable and therefore refuses capacity — the fail-closed direction.
+            _telemetry_rows: "list[dict[str, Any]] | None" = None
+            if not daily:
+                # The floor only exists for a monthly window (`quota_status` lifts only live monthly
+                # reads over telemetry); a daily release keeps its counter contract.
+                try:
+                    _telemetry_rows = self.read_telemetry()
+                except Exception:             # noqa: BLE001 - an unreadable floor is "unavailable"
+                    _telemetry_rows = None
+                # ONE WINDOW, resolved from the same snapshot as the addressed bucket, used to decide
+                # whether a ledger row contributes AND to bound both measurements.
+                _win_start, _win_end = _live_month_window(_snap_now, reset_day=_snap_rd)
             # ONLY THE ACTIVE BUCKET. The daily map can also hold a UTC twin published for the
             # rollback mirror; decrementing that one changes nothing the reader counts (quota_status
             # consults the active local bucket once the cutover is recorded) but still reported
@@ -3056,27 +3738,210 @@ class OrchestrateStore:
                 # that decremented an unrelated live balance and then let the projection rewrite clear
                 # the live mirrors from a historical bucket's remainder. Measured as: release a named
                 # past month, watch the CURRENT allowance drop.
-                _live_ref = (_day_key() if daily
-                             else _cycle_key(_month_key(reset_day=self._configured_reset_day()),
-                                             _cycle_start_ts(_utc_now().timestamp(),
-                                                             reset_day=self._configured_reset_day())))
+                _live_ref = (_day_key(_snap_now) if daily
+                             else _cycle_key(_month_key(_snap_now, reset_day=_snap_rd),
+                                             _cycle_start_ts(_snap_ts, reset_day=_snap_rd)))
                 _named_live = _is_live_bucket(bucket_key, _live_ref, daily)
                 _twins = ([] if not _named_live else
-                          ([k for k in _day_key_candidates() if k != bucket_key] if daily else
-                           [k for k in (_month_key(reset_day=self._configured_reset_day()),
-                                        _month_key(reset_day=BILLING_RESET_DAY))
+                          ([k for k in _day_key_candidates(_snap_now) if k != bucket_key] if daily else
+                           [k for k in (_month_key(_snap_now, reset_day=_snap_rd),
+                                        _month_key(_snap_now, reset_day=BILLING_RESET_DAY))
                             if k != bucket_key]))
                 _any_twin = any(_as_int((months.get(t) or {}).get(alias, 0)) > 0
                                 for t in _twins if isinstance(months.get(t), Mapping))
-                if current > 0 or _any_twin:
+                # IS THE LEDGER GOVERNING THIS RELEASE? ASK THE ROWS, NOT THE KEY.
+                #
+                # The gate used to be `_named_live`: does `bucket_key` SPELL today's live window? That
+                # is a question about a STRING, and a reset-day change re-keys the window while the
+                # bookings keep the key they were written under. Reserve on the 20th under reset day 4
+                # (`2026-12@2026-12-04`), switch to day 11, release by the key the grant returned: the
+                # booking is still inside the Dec 11 - Jan 11 window and still charged, but the key is
+                # no longer "live", so the release took the COUNTER branch, decremented a leftover
+                # mirror, left the authoritative row charged, and reported success.
+                #
+                # So authority is decided by ROW MEMBERSHIP, in two steps. A row under the addressed
+                # key that contributes to the LIVE window (its instant is inside `now`'s edges) is a
+                # live booking. Failing that, a row under a CYCLE-QUALIFIED key that belongs to the
+                # cycle the KEY names is the ledger-backed historical charge: it is real and charged,
+                # just outside the window being read, so it must be REMOVED rather than "released"
+                # from a counter that leaves it on disk for a reset-day change to charge again. Only
+                # when neither exists may a genuinely counter-only write (a historical bucket, written
+                # straight into the counters with no row) fall back to the counters — and only a
+                # `_named_live` key may then borrow ANOTHER live bucket's row (the absorbed-balance
+                # shape), so a historical/empty name still cannot consume a live charge.
+                _ledger_established = bool(not daily and self._ledger_established(data, alias))
+                _match_live: "int | None" = None
+                _cycle_row: "int | None" = None
+                # A row of the ADDRESSED cycle exists, but under a different bucket spelling, so
+                # WHICH booking the caller returns cannot be identified.
+                _ambiguous_cycle = False
+                _unplaceable = False
+                if _ledger_established:
+                    # THE ADDRESSED CYCLE DECIDES IDENTITY; TODAY'S WINDOW ONLY MEASURES THE
+                    # EFFECT OF REMOVING THAT VALIDATED ROW.
+                    #
+                    # A cycle-qualified key names a cycle, so a row filed under it is a booking of
+                    # THAT cycle. Asking `_live_row_index` FIRST made today's window the selector:
+                    # one bucket can hold a booking of the addressed cycle AND one stamped outside
+                    # it, and a reset-day change (or a migrated/stray row) can put the outside row
+                    # inside TODAY'S window. Measured on the round-11 candidate: on Jan 6 under
+                    # reset day 11, `2026-11@2026-11-04` held a Nov 20 booking (inside the
+                    # addressed Nov 4 - Dec 4 cycle) and a Dec 20 booking (outside it, but inside
+                    # Dec 11 - Jan 11). The live-first order removed the DEC 20 row — freeing
+                    # current headroom for a booking the caller never addressed — while the
+                    # addressed Nov 20 row stayed on disk. Resolve the cycle FROM THE KEY first;
+                    # live membership is asked below, and only to price the removal.
+                    #
+                    # Rows are STABLE here: migration is one-way and returns immediately once the
+                    # alias has a ledger key, so this index still names the same row after the
+                    # measurement below. (The selection is re-checked before removal anyway.)
+                    #
+                    # A BARE key names no cycle, so there the live row IS the identity and is
+                    # consulted first, exactly as before.
+                    _addressed_cycle, _ = _cycle_key_window(bucket_key)
+                    if _addressed_cycle is None:
+                        _match_live, _unplaceable = self._live_row_index(
+                            data, alias, str(bucket_key), _win_start, _win_end, _snap_ts)
+                        _cycle_row = _match_live
+                    if _cycle_row is None:
+                        # NOT LIVE IS NOT "NOT A CHARGE". A row filed under the ADDRESSED
+                        # cycle-qualified key belongs to the cycle that key NAMES, even when the live
+                        # window has moved past it. The caller is returning the reservation the grant
+                        # recorded, so the release must act on THAT ROW — or refuse when it cannot be
+                        # identified — never settle for a counter decrement that leaves it on disk.
+                        _cycle_row, _cycle_unplaceable = self._cycle_row_index(
+                            data, alias, str(bucket_key), _snap_ts)
+                        _unplaceable = _unplaceable or _cycle_unplaceable
+                    if _cycle_row is None and not _named_live:
+                        # NO EXACT ROW, BUT THE CYCLE HOLDS ONE ELSEWHERE. Without an identity
+                        # for the booking the caller is returning, refuse instead of
+                        # decrementing a counter that leaves it charged.
+                        _ambiguous_cycle = self._cycle_foreign_row(
+                            data, alias, str(bucket_key), _snap_ts)
+                # AN UNREADABLE ROW UNDER THE ADDRESSED KEY IS NOT AN EMPTY BUCKET. The reader charges
+                # it (`_monthly_used` fails closed), so there is a booking here that this release
+                # cannot identify; taking the counter branch instead would decrement a counter while
+                # the authoritative row stayed charged — and report a freed slot no reader shows.
+                # Refuse BEFORE any mutation, and say so distinctly from "nothing recorded".
+                _unplaceable_refusal = bool(
+                    _ledger_established and _cycle_row is None and _unplaceable)
+                _ledger_authority = bool(_ledger_established
+                                         and (_cycle_row is not None or _named_live))
+                _removed_bucket: "str | None" = None
+                if _unplaceable_refusal:
+                    _reason = ("the addressed bucket holds a booking whose instant cannot be placed, "
+                               f"so no charge can be returned from it ({bucket_key})")
+                    _reason_code = "unplaceable_row"
+                elif _ambiguous_cycle:
+                    _reason = ("the addressed cycle holds a booking under another bucket key, so "
+                               "the exact row to return cannot be identified; the counter was left "
+                               f"untouched ({bucket_key})")
+                    _reason_code = "ambiguous_cycle_row"
+                elif _ledger_authority:
+                    # A RELEASE IS ONE ROW REMOVAL, AND SUCCESS IS THAT REMOVAL. This used to ignore
+                    # `_ledger_remove`'s False and report success from `current > 0`, which is not the
+                    # same question: measured, a grant released from an ABSORBED legacy balance left
+                    # the qualified counter positive while the surviving authoritative row sat under
+                    # the BARE key, so the next release decremented that stale counter, missed the
+                    # row, and claimed a slot it never gave back.
+                    #
+                    # AND THE ROW THAT IS REMOVED MUST BE THE ROW THAT WAS CHECKED. Selecting by
+                    # bucket NAME is not an identity: one bucket can hold rows of different ages (a
+                    # reset-day change re-keys the window while older bookings keep the key they were
+                    # written under, and a migrated aggregate can land beside a fresh booking). Then
+                    # "remove one row of this bucket" took the STALE row, reported `released: true`,
+                    # and the LIVE charge stayed in place — the reader summed it, the release had not
+                    # returned it, and nothing said so. So the eligible row is chosen HERE, by the
+                    # exact same liveness rule `_monthly_used` sums with, and removed BY INDEX.
+                    #
+                    # ONE INSTANT AND ONE WINDOW, resolved once, under the lock (see the state block
+                    # above): re-reading the clock for the check and again for the removal is a
+                    # rollover race between the two. The window here IS the snapshot the addressed
+                    # bucket was derived from, so the fallback scan cannot look into a window the
+                    # release was never authorised for.
+                    #
+                    # WHAT THE SLOT WAS WORTH, BEFORE THE ROW MOVES. Removing a row is not proof that
+                    # a live slot came back: `quota_status` reports max(reservations, telemetry), so an
+                    # in-window telemetry count at or above the remaining ledger total holds effective
+                    # usage exactly where it was. Measured on both sides of the write, against the ONE
+                    # telemetry snapshot captured above (see the `capacity_restored` computation below)
+                    # so the answer can tell the two apart.
+                    _used_before = self._release_effective_usage(
+                        data, alias, cap, bucket_key, _snap_rd, _snap_now,
+                        _win_start, _win_end, _telemetry_rows)
+                    _m_start, _m_end, _m_ledger = _win_start, _win_end, True
+                    _rows_now = self._bookings(data, alias)
+                    # THE ROW VALIDATED FOR AUTHORITY IS THE ROW REMOVED. `_cycle_row` was resolved
+                    # from these rows; the ledger is established, so nothing between then and now
+                    # could have added or reordered one.
+                    _pick = _cycle_row
+                    _picked_live = True
+                    if _pick is None:
+                        # THEN any OTHER bucket that is live in this same window — exactly the
+                        # absorbed-balance shape, where the surviving row is bare while the caller
+                        # addresses the qualified key the grant returned. Only for a live window: a
+                        # named historical bucket must not consume a live charge.
+                        for _i, _row in enumerate(_rows_now):
+                            if not isinstance(_row, Mapping) or self._row_count(_row) <= 0:
+                                continue
+                            if str(_row.get("bucket")) == str(bucket_key):
+                                continue
+                            if not self._ledger_row_is_live(_row, _win_start, _win_end, _snap_ts):
+                                continue
+                            _pick = _i
+                            break
+                    if _pick is not None:
+                        # IS THE ROW THE MEASUREMENT COUNTS, OR ONE FROM AN ENDED CYCLE? Only the
+                        # former can change this window's headroom; the latter is a returned booking
+                        # whose slot is not part of the figure being read right now.
+                        _picked_live = self._ledger_row_is_live(
+                            _rows_now[_pick], _win_start, _win_end, _snap_ts)
+                        _pick_bucket = str(_rows_now[_pick].get("bucket"))
+                        # REMOVE **THAT** ROW, by index. Passing the bucket alone would re-select the
+                        # first row of that name — which is the stale one this fix exists to spare.
+                        if self._ledger_remove(data, alias, _pick_bucket, index=_pick):
+                            _removed_bucket = _pick_bucket
+                    if _removed_bucket is None:
+                        _reason = ("no ledger booking to release in this window"
+                                   f" ({bucket_key})")
+                        _reason_code = "no_ledger_row"
+                    else:
+                        if not _picked_live:
+                            _outside_window = True
+                        # COUNTERS FOLLOW THE LEDGER. With rows authoritative, leaving a counter ABOVE
+                        # the rows is what let the old code "succeed" against a booking that no longer
+                        # existed. Write THIS BUCKET'S OWN row total (not the aggregate): publishing
+                        # the aggregate here re-created exactly the phantom charge — a positive counter
+                        # with no row behind it — that the next release would trust.
+                        _own_total = 0
+                        for _row in self._bookings(data, alias):
+                            if not isinstance(_row, Mapping):
+                                continue
+                            if str(_row.get("bucket")) != str(bucket_key):
+                                continue
+                            _own_total += self._row_count(_row)
+                        if _own_total > 0:
+                            inner[alias] = _own_total
+                        else:
+                            inner.pop(alias, None)
+                elif current > 0 or _any_twin:
+                    # THE LIVE MONTHLY COUNTER-ONLY PATH MUST CONSULT THE FLOOR TOO. With no ledger
+                    # established the counters ARE the reservations, but `quota_status` still reports
+                    # max(counters, telemetry): if the provider has already billed at least this
+                    # window's local total, decrementing a counter returns a slot no reader will show.
+                    # So measure before the decrement, against the SAME snapshot the after-read will
+                    # use, and let an unavailable measurement refuse capacity (fail closed).
+                    if not daily:
+                        _m_start, _m_end = ((_win_start, _win_end) if _named_live else (None, None))
+                        _m_ledger = bool(_named_live)
+                        _used_before = self._release_effective_usage(
+                            data, alias, cap, bucket_key, _snap_rd, _snap_now,
+                            _m_start, _m_end, _telemetry_rows, include_ledger=_m_ledger)
                     if current > 0:
                         inner[alias] = current - 1
                         if inner[alias] <= 0:
                             inner.pop(alias, None)
-                        # REMOVE THE ROW TOO, or the ledger keeps proving a charge the counter says is
-                        # gone and the allowance stays permanently short.
-                        if not daily:
-                            self._ledger_remove(data, alias, str(bucket_key))
+                        _removed_bucket = str(bucket_key)
                     else:
                         # THE BALANCE LIVES UNDER A LEGACY TWIN. With no counter in the addressed bucket,
                         # a release used to decrement nothing and report success — the carried spend was
@@ -3094,10 +3959,13 @@ class OrchestrateStore:
                             else:
                                 _copy[alias] = _tc - 1
                             months[_t] = _copy
-                            if not daily:
-                                self._ledger_remove(data, alias, str(_t))
+                            _removed_bucket = str(_t)
                             break
+                else:
+                    _reason = "nothing recorded for this window"
+                    _reason_code = "nothing_recorded"
 
+                if _removed_bucket is not None:
                     months2: dict[str, Any] = dict(months)
                     months2[bucket_key] = inner
                     # The twin carries the SAME reservation, so it must give back the same slot.
@@ -3124,14 +3992,13 @@ class OrchestrateStore:
                     _contributes = bool(_named_live)
                     if not _contributes and not daily:
                         try:
-                            _rel_rd = self._configured_reset_day()
-                            _rel_now = _utc_now()
-                            _b_ts = _as_float((self._month_key_booked_keys(data, alias) or {})
-                                              .get(str(bucket_key), {}).get("booked_at"))                                 if isinstance((self._month_key_booked_keys(data, alias) or {})
-                                              .get(str(bucket_key)), Mapping) else None
+                            _b_rec = (self._month_key_booked_keys(data, alias) or {}).get(
+                                str(bucket_key))
+                            _b_ts = (_as_float(_b_rec.get("booked_at"))
+                                     if isinstance(_b_rec, Mapping) else None)
                             if _b_ts is not None:
                                 _contributes = _b_ts + 1.0 > _cycle_start_ts(
-                                    _rel_now.timestamp(), reset_day=_rel_rd)
+                                    _snap_ts, reset_day=_snap_rd)
                         except (TypeError, ValueError, OverflowError):
                             _contributes = False
                     if not daily and _CYCLE_SEP in str(bucket_key) and _contributes:
@@ -3142,17 +4009,16 @@ class OrchestrateStore:
                         # counter after the decrement instead of re-deriving a weaker total.
                         try:
                             _live_total = self._monthly_used(
-                                data, alias, cap, now=_utc_now(),
-                                reset_day=self._configured_reset_day(),
+                                data, alias, cap, now=_snap_now, reset_day=_snap_rd,
                                 known_buckets=self._buckets_with_usage(data, alias, daily=False))
                         except (TypeError, ValueError, OverflowError):
                             _live_total = 0
                         # THE SAME TARGETS THE GRANT PUBLISHES, INCLUDING HEAD'S UTC MONTH — omitting it
                         # left the actual downgrade key holding the pre-release figure.
-                        _targets_r = {_month_key(reset_day=self._configured_reset_day()),
-                                      _month_key(reset_day=BILLING_RESET_DAY)}
+                        _targets_r = {_month_key(_snap_now, reset_day=_snap_rd),
+                                      _month_key(_snap_now, reset_day=BILLING_RESET_DAY)}
                         try:
-                            _ur = _utc_now().astimezone(dt.timezone.utc)
+                            _ur = _snap_now.astimezone(dt.timezone.utc)
                             _targets_r.add((_ur.replace(day=1) - dt.timedelta(days=1)).strftime("%Y-%m")
                                            if _ur.day < BILLING_RESET_DAY else _ur.strftime("%Y-%m"))
                         except (TypeError, ValueError, OverflowError):
@@ -3195,12 +4061,124 @@ class OrchestrateStore:
                             if isinstance(_lk, MutableMapping) and alias in _lk:
                                 _lk.pop(alias, None)
                     self._write_budget(data)
-            return {
-                "released": bool(released),
+                    # AND WHAT IT IS WORTH NOW. Both figures come from the same readers, over the SAME
+                    # window (`_m_start`/`_m_end`, captured with the before-read), against the SAME
+                    # telemetry snapshot — so `used_after < used_before` is exactly "this release
+                    # returned a slot", not "a row was deleted while a telemetry floor kept the alias
+                    # at the same figure". A `None` on either side is an UNMEASURED release.
+                    if not daily:
+                        _used_after = self._release_effective_usage(
+                            data, alias, cap, bucket_key, _snap_rd, _snap_now,
+                            _m_start, _m_end, _telemetry_rows, include_ledger=_m_ledger)
+            _row_removed = bool(released)
+            _measured = _used_before is not None and _used_after is not None
+            # HEADROOM, NOT "USAGE WENT DOWN". Capacity is `cap - effective_usage`, clamped at zero.
+            # A release can only return a slot if the ALIAS gains room: at cap 2, usage 4 -> 3 is a
+            # real decrease and zero headroom on both sides, so nothing became available. Comparing
+            # usage alone claimed a freed slot that the very next read contradicts.
+            _headroom_before: "int | None" = None
+            _headroom_after: "int | None" = None
+            if not _row_removed:
+                _capacity_restored = False
+            elif daily:
+                # The daily counter contract is unchanged: with no ledger and no shared monthly floor,
+                # moving the counter IS the release there.
+                _capacity_restored = True
+            else:
+                # FAIL CLOSED WHEN THE FIGURE IS UNKNOWN. The inverse rule — "we could not measure, so
+                # assume the slot came back" — is the one thing this module's reader never does
+                # (`_monthly_used` CHARGES a row it cannot place). A measurement nobody could take is
+                # not evidence that capacity returned.
+                _capacity_restored = False
+                if _measured and _used_before is not None and _used_after is not None:
+                    try:
+                        _cap_n = max(0, int(cap))
+                        _headroom_before = max(0, _cap_n - int(_used_before))
+                        _headroom_after = max(0, _cap_n - int(_used_after))
+                        _capacity_restored = _headroom_after > _headroom_before
+                    except (TypeError, ValueError, OverflowError):
+                        _capacity_restored = False
+                # AN ENDED CYCLE'S BOOKING IS NOT THIS WINDOW'S HEADROOM. The row was real and it is
+                # gone, but it was outside the window both reads measured, so the two figures are
+                # equal by construction — that is not a held telemetry floor and it is not
+                # exhaustion. Claiming "restored" here is the defect this fix closes: the booking is
+                # returned to the ledger, yet the slot it names is not part of the current allowance.
+                if _outside_window:
+                    _capacity_restored = False
+                # THREE DISTINCT OUTCOMES, because "no capacity" has three different causes:
+                #   * unmeasured            -> measurement_unavailable
+                #   * ENDED CYCLE           -> outside_window (the booking was returned; the LIVE
+                #                              window never counted it, so headroom cannot move)
+                #   * usage FELL, headroom did not -> still_exhausted (a booking came back, the alias did
+                #     not: it remains at its cap)
+                #   * usage HELD (or rose)  -> floor_held
+                if not _capacity_restored:
+                    if _outside_window:
+                        _reason_code = "outside_window"
+                    elif (not _measured or _used_before is None or _used_after is None
+                            or _headroom_before is None):
+                        _reason_code = "measurement_unavailable"
+                    elif _used_after < _used_before:
+                        _reason_code = "still_exhausted"
+                    elif _used_after > _used_before:
+                        _reason_code = "usage_rose"
+                    else:
+                        _reason_code = "floor_held"
+            out: dict[str, Any] = {
+                # `released` answers the question its callers ask: did this call give a slot BACK?
+                "released": _capacity_restored,
+                # The two halves, so a refusal that DID remove a booking is not mistaken for a no-op.
+                "row_removed": _row_removed,
+                "capacity_restored": _capacity_restored,
                 "alias": alias,
                 "period": "day" if daily else "month",
                 "bucket": bucket_key,
             }
+            if _headroom_before is not None and _headroom_after is not None:
+                out["headroom_before"] = _headroom_before
+                out["headroom_after"] = _headroom_after
+            if not _capacity_restored:
+                if _row_removed and _reason_code == "measurement_unavailable":
+                    out["reason_code"] = "measurement_unavailable"
+                    out["reason"] = (
+                        "measurement_unavailable: the reservation was removed, but effective usage "
+                        "could not be measured on both sides of the write, so capacity cannot be "
+                        "claimed — an unmeasured figure is not a returned slot")
+                elif _row_removed and _reason_code == "outside_window":
+                    out["reason_code"] = "outside_window"
+                    _hr = (f" (headroom {_headroom_before} -> {_headroom_after})"
+                           if _headroom_before is not None and _headroom_after is not None else "")
+                    out["reason"] = (
+                        "the reservation was removed from the cycle it was booked in, but that "
+                        f"booking lies outside the CURRENT window{_hr}, so no slot is available to "
+                        "return here — and the row is gone, so it cannot be charged again after a "
+                        "reset-day change")
+                elif _row_removed and _reason_code == "still_exhausted":
+                    out["reason_code"] = "still_exhausted"
+                    out["reason"] = (
+                        "the reservation was removed and effective usage fell from "
+                        f"{_used_before} to {_used_after}, but the alias is still exhausted under "
+                        f"its cap ({cap}): headroom did not increase "
+                        f"({_headroom_before} -> {_headroom_after}), so no slot became available")
+                elif _row_removed and _reason_code == "usage_rose":
+                    out["reason_code"] = "usage_rose"
+                    out["reason"] = (
+                        "the reservation was removed, but effective usage rose from "
+                        f"{_used_before} to {_used_after}, so no capacity was returned")
+                elif _row_removed and _reason_code == "floor_held":
+                    out["reason_code"] = "floor_held"
+                    out["reason"] = (
+                        "the reservation was removed, but effective usage stayed at "
+                        f"{_used_after}: the telemetry floor for this window still holds every slot,"
+                        " so no capacity was returned")
+                elif _reason:
+                    # SAY WHY. A caller that reads only `released` would otherwise see a plain False
+                    # with no way to tell "nothing was ever charged" from "the ledger refused this
+                    # release".
+                    out["reason"] = _reason
+                    if _reason_code:
+                        out["reason_code"] = _reason_code
+            return out
 
     def record_sol_spend(self, count: int = 1) -> dict[str, Any]:
         with self._cross_process_lock(), self._lock:

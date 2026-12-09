@@ -103,7 +103,7 @@ which is why this is stated as a git-pinned baseline rather than claimed as byte
 | R28 | More health checks | `BUILD` — see the check contract below |
 | R29 | Routes must show current routes only | `VERIFIED-MARKUP` |
 | R30a | A draft over the diff cap is REFUSED | `VERIFIED-TEST` — threshold `DEFAULT_MAX_DIFF_CHARS = 500_000` (minimum 40_000), enforced in the release gate; an oversized draft is refused with an instruction to split by subsystem. Test: the release-gate size test asserts refusal at the threshold |
-| R30b | The work is DELIVERED as several smaller reviewed commits | `TODO` — NOT delivered. SLICE 1 (this candidate): `Ran 741 tests, OK`; tree id and patch digest are carried by the submission, since writing them here would change the tree they identify. SLICE 2: dashboard/commands/desktop-UI + cross-layer tests + README |
+| R30b | The work is DELIVERED as several smaller reviewed commits | `TODO` — NOT delivered. Every `Ran ...` figure this row ever described is HISTORICAL and bound to its own tree; NONE of them is the current candidate: SLICE 1 ran `Ran 741 tests, OK` on the round-5 tree; the round-8 tree ran 823 and the round-9 tree ran 881. The 881 tree still contained the Config-page rework, which is NOT in this candidate (those tests were shelved before the accounting-only tree was measured), so 881 is not comparable with it. The CURRENT candidate is the round-11 accounting-only tree recorded in **R40**: `Ran 835 tests ... OK (skipped=3)`, tree id and diff fingerprint in the tree-bound proof record R40 names. SLICE 2 remains dashboard/commands/desktop-UI + cross-layer tests + README, and no commit has been made |
 
 **Required checks — the ACTUAL 23 registered ids** (read from `dashboard/_aggregate.py`, so this list is
 verifiable rather than asserted). Pass/fail uses one rule everywhere: **pass = the invariant is
@@ -259,7 +259,7 @@ Scope marker, because earlier rounds mixed present tense with slice labels: ever
 | Release publishes the live aggregate | `VERIFIED-TEST` — releasing one of two live bookings leaves the other intact and reaches the downgrade target set including HEAD's UTC month |
 | Daily legacy balance before the cutover | `VERIFIED-TEST` — carried whenever the legacy contributes (`used > _own`), not only when the local counter is empty |
 
-**NOT implemented in this slice, and NOT claimed:**
+**Status of the remaining monthly-accounting gaps** (an item below is a claim only when it says so):
 
 1. **Per-booking ledger — IMPLEMENTED in this slice.** `alias_bookings_month` records each booking as
    `{at, bucket}`, and it is the SOLE authority for monthly usage once present: `_ledger_migrate` turns
@@ -283,19 +283,64 @@ Scope marker, because earlier rounds mixed present tense with slice labels: ever
      distinctly from "never migrated", because re-migrating after a release re-derived the row from the
      counter it had just decremented and the released slot never returned. Proven: with the marker forced
      off, four release tests fail.
-   - **Release identity is fixed but NOT proven.** `_ledger_remove` no longer falls back to the newest
-     row when the addressed bucket has no booking, so a release cannot consume an unrelated charge —
-     but the regression I wrote exits before reaching that path, so the mutation survives it. Treat this
-     as a code fix with partial coverage, not a verified guard.
+   - **Release identity is fixed AND proven.** `_ledger_remove` takes an optional `index` that names the
+     exact row, and a caller that has validated a row's timestamp passes it: with `index`, the bucket
+     argument becomes an identity check, and a `bool`, negative, or out-of-range index is refused. The
+     ledger-authoritative release resolves ONE instant and ONE window under the lock, picks the eligible
+     row by index — addressed bucket first, then any other bucket live in that same window — and removes
+     THAT row. It never re-selects by bucket name, which is what allowed a bucket holding both a stale and
+     a live row to give up the stale one while reporting success.
+     - Proof: `tests/test_release_identity_and_oversized_ts.py` books a stale row FIRST in the same bucket
+       as two live rows; release must move usage 2->1 and leave the stale row in place, and a second test
+       drives two releases to 0, then requires a third (stale-only) release to return `released: false`
+       with usage unmoved. Dropping `index=_pick` reproduces the defect exactly (`AssertionError: 2 != 1`,
+       stale row gone, live usage unmoved).
+     - `_ledger_row_is_live` is strict on purpose: `_monthly_used` FAILS CLOSED on a row it cannot place,
+       but a release must not — returning a slot for a booking whose instant nobody can read hands back
+       quota that was never identified. Only a definite `True` authorises removal. Reader and release
+       share `_live_month_window`, so the edges cannot drift.
    - Corrected with it: `test_a_DECEMBER_spend_falls_out_of_the_January_window_exactly` previously
      asserted that a Dec 20 booking must exhaust a window opening Jan 4. It cannot — that cycle has
      ended — so the test pinned the defect. It now asserts exact attribution, and a companion test
      (`..._under_the_same_policy_is_still_refused`) keeps the guard itself covered.
-2. **Non-finite timestamps.** `NaN` compares false against both window bounds and can be counted in any window; `±inf`/overflow are not rejected centrally.
+2. **Non-finite timestamps — IMPLEMENTED in this slice.** `_as_float` and `_booking_instant` catch
+   `OverflowError` as well as `TypeError`/`ValueError`, so a JSON value such as `10**400` cannot crash a
+   reader. `_monthly_used` fails CLOSED on a ledger row whose instant is unreadable or non-finite — it
+   charges the row and continues rather than skipping it — and `alias_window_totals` converts with
+   `_as_float` BEFORE any `math.isfinite`/window test, because `math.isfinite(10**400)` itself raises
+   `OverflowError` and would otherwise bypass the guard entirely. A non-finite telemetry timestamp is not
+   counted.
+   - Proof: `tests/test_nonfinite_and_historical_window.py` (a huge-int instant does not crash; a NaN/inf
+     ledger row is still charged; a non-finite telemetry timestamp is not counted) and
+     `tests/test_release_identity_and_oversized_ts.py` (an on-disk `10**400` alongside a valid row: the
+     read succeeds and counts exactly 1). Reverting to raw `math.isfinite(ts)` fails with
+     `OverflowError: int too large to convert to float` at the old call site.
 3. **Undateable legacy records.** A balance with no booking metadata and no migration history cannot be proven stale, so it is counted conservatively rather than dropped — the safe direction, but it can hold a spent allowance open.
-4. **Budget / health / remedy integrations** described elsewhere in this document are **Slice 2** and are not verified by this tree.
+4. **Budget / health / remedy integrations** described elsewhere are **Slice 2** and are not verified by
+   this tree. One part is materially worse than "unverified": the R33 remedy/attribution path is NOT in
+   this tree at all. `apply_remedy` takes no settings, no grace resolver exists anywhere, and an
+   acknowledgement is a blind count subtraction (`_aggregate.py`) that can close gaps the panel never
+   reported. The implementation and its 70-test specification exist only in dangling tree `8192e970`
+   (`dashboard/_aggregate.py` 5112 lines vs this tree's 3802; `dashboard/plugin_api.py`;
+   `tests/test_invariant_checks_are_honest.py`, 1816 lines) and were extracted to
+   `cache/scratch/recover/`. Restoring them is a merge, not a copy, and is now ported on branch
+   `remedy-r33` (worktree `C:/tmp/remedy-r33`): the 70 recovered tests pass (parent re-ran them
+   independently), the whole suite there is 825 with zero regressions against its 755 baseline, and it is
+   **not merged into this tree** — it lands as its own change after this one. Two judged conflicts are
+   carried with it: R33's `_budget_view` shared-authoritative usage read stays at HEAD (R33's version
+   turns `test_free_alias_usage_is_counted_in_api_requests_not_dispatches` red), and R33's local-midnight
+   cycle opening stays at UTC in the dashboard until `store.py` and `commands.py` move together — which is
+   exactly what this tree's pending `store.py` change starts, so that pair needs a coordinated bump.
 
 ## R33 — Judge review round 4: four "two readers, one question" defects (2026-12-08)
+
+**STATUS, 2026-12-09 — read this before the table below.** This section describes behaviour that is
+implemented in dangling tree `8192e970`, **not in the candidate under review**. Its `VERIFIED-TEST`
+markers are that tree's own suite, re-run on branch `remedy-r33` (70/70 pass, whole suite 825). They are
+evidence about the recovered implementation, **not current-candidate evidence**. The shipped tree still
+has the naive pre-R33 remedy path (no settings, no grace, count-only acknowledgement), as R35 item 4
+states. Judge round 5 flagged this section for reading in the present tense with a blanket status; this
+paragraph is the correction, and the table below stands as a record of the recovered tree only.
 
 **Context.** The operator reported that after restarting the desktop app and reloading desktop
 plugins, "lots of stuff still isn't correct". Screenshotting the Orchestrate tab and then querying the
@@ -635,3 +680,364 @@ than `BUILD` even with no restart.
 
 Live gateway reads count as real evidence for a *number* (they exercise the deployed process), but not
 for a *rule*, because a rule needs an observed attempt to break it.
+
+## R35 — Judge review round 5: the five blocking findings (2026-12-08)
+
+**Candidate (HISTORICAL — round 5; superseded twice over).** Working tree on top of `41f0e05`, plus every test named below. Suite at the time: `Ran 789 tests
+... OK (skipped=3)`. **Every test file named here is TRACKED in the diff this entry
+describes** — finding 5 was that the regression files were untracked and supplied only as hashes, which
+made them invisible to the review; the candidate is staged with `git add -A` so the gate reads the
+fixtures and assertions themselves. A row marked `BUILD` is a source change with no named test and is
+**not** a behaviour claim.
+
+| ID | Criterion | Evidence (named, tracked) | Status |
+|---|---|---|---|
+| R35.1 | Migration preserves every balance the usage reader accepts | `tests/test_legacy_balance_migrates_with_the_counter.py` (3). One shared predicate `_legacy_bucket_live_at` now serves both the reader's bare branch and `_ledger_migrate`; `_booking_time_in_window` forces the migrated row inside the window. Mutation: passing the old narrow rule fails 3/3 with `carried 2 + 1 granted = 3` | `VERIFIED-TEST` — round-6 item 1 FIXED: `tests/test_bare_balances_migrate_as_the_reader_max.py` (2). Migration now carries the number the reader reports — the MAX over the same accept set, as ONE row at the winning bucket's in-window instant (tie-break: smallest key, which cannot move the number because the ledger counts `n`, not `at`). Two balances of 2 and 3 read 3 before the write, 3 after the reload, 2 after one release. Mutation (restore the per-bucket `_ledger_add`): `5 != 3` |
+| R35.2 | The rollback guard catches a PRIOR build rewriting a mirrored balance | `tests/test_prior_writer_rollback_rejected.py` (6). It materialises commit `03844e6` — the build before the sealed candidate, whose `store.py` has no `__mirror_seal__`/`writer_build` — with `git archive`, imports that tree's store by path, and runs ITS OWN persist path (`reserve_alias_slot(period="month")`) against a copy of a dir the candidate populated. Observed: mirror `solar` 1 -> 2, `__mirror__` sentinel survived, `writer_build` survived, candidate seal now stale -> `BudgetRollbackConflict`; the untouched control dir loads; disabling only the seal lookup makes the prior-written file load, and restoring it refuses again. No skip guard. A bare prior `_write_budget` re-write is idempotent over the candidate file (mirror unchanged, still accepted), which is exactly why the old "simulated edit" test proved less than claimed — a balance only moves when the prior build BOOKS usage | `VERIFIED-TEST` plus `tests/test_rollback_seal_detects_foreign_write.py` for the JSON-edit shape |
+| R35.3 | Release removes the row it validated | **Narrowed (round 8) to the removal identity these fixtures actually demonstrate.** `tests/test_release_requires_a_ledger_row.py` (4) + `tests/test_release_identity_and_oversized_ts.py` (3). DEMONSTRATED, and no further: (i) removal is bound to the row whose timestamp was validated, via `_ledger_remove(..., index=)`; (ii) in a bucket holding a stale row FIRST, the LIVE row is the one removed (`2 -> 1`, the stale row retained); (iii) a stale-only release returns `released: false` with usage unmoved; (iv) an absorbed legacy balance is released through its surviving BARE-key row. Mutations: dropping `index=_pick` reproduces `2 != 1`; selecting by bucket NAME releases the stale row and leaves the live charge. | `VERIFIED-TEST` for the removal-identity scope above, and no further. **NOT claimed here:** that a release can never report more capacity than it returned. That needs a measurement, and rounds 6–8 each broke a different part of it — `tests/test_release_capacity_and_snapshot.py` (3, floor), `tests/test_release_fails_closed_and_follows_the_row.py` (7, unavailable / snapshot / reset-day), `tests/test_release_measurement_is_authoritative.py` (28 in the round-11 candidate; 13 when this row was written), `tests/test_release_capacity_is_headroom.py` (4, headroom not any decrease). Those files, not this row, carry the capacity claim |
+| R35.4 | A malformed or absurd timestamp cannot crash or corrupt a read | `tests/test_nonfinite_and_historical_window.py` (5) + `tests/test_release_identity_and_oversized_ts.py` (3). `_as_float`/`_booking_instant` catch `OverflowError`; telemetry converts through `_as_float` BEFORE `math.isfinite`, because `math.isfinite(10**400)` itself raises; a NaN/inf ledger row is charged, not skipped; an on-disk `10**400` beside a valid row counts exactly 1 | `VERIFIED-TEST` — round-6 item 4 FIXED: `tests/test_implausible_booking_instants.py` (5). A FINITE-but-impossible `at` (`10**100`, or 1970) is now unplaceable (`None`, not "after the window"), so it is charged by `_monthly_used` and refused by a release; the bound is stated in `store.py` (floor 2024-01-01Z, ceiling one year past the reading clock) and a clock-skewed booking plus a genuine next-window booking still classify normally. Mutation (revert the plausibility guard): `0 != 3`, `0 != 2`, `False is not None`; polarity mutation (`is not False`): `True is not false` on the release case |
+| R35.5 | A historical qualified bucket is bounded by its OWN cycle, both edges | `tests/test_nonfinite_and_historical_window.py`. For `2026-11@2026-11-04` under today's reset day 11 the fixture plants a row immediately before, exactly on, and immediately before/at each edge (Nov 3 23:59:59, Nov 4 00:00:00, Nov 6, Dec 3 23:59:59, Dec 4 00:00:00) and asserts BOTH edge epochs by EQUALITY against the literal UTC instants of Los Angeles local midnight (`08:00Z`; PST is pinned, not inferred). Three rows, so opening-inclusive/closing-exclusive is exercised | `VERIFIED-TEST` — round-6 item 5 FIXED. Mutations on a throwaway copy (baseline `Ran 1 test OK`): opener +1 day -> `1793865600.0 != 1793779200.0`; closer removed (`+inf`) -> `inf != 1796371200.0`. Both land on the equality assertion, so neither edge can be shifted and still pass. **Narrowed (round 9):** the boundary ARITHMETIC now runs under a controlled `America/Los_Angeles` (patched `orchestrate.store._local_tz`), not the host's zone, and the module passes with `TZ=UTC`. Removing that control under `TZ=UTC` fails on `window_start` (`1793750400.0 == 1793750400.0`, i.e. midnight UTC). This row claims the calculation is correct WHEN THE PROCESS ZONE IS LOS ANGELES. It does **not** claim a deployed host resolves to Los Angeles — production-timezone selection is not exercised by any fixture here |
+
+**Superseded by this entry.** R34's "Per-booking ledger — IMPLEMENTED"/"NOT implemented" heading
+contradicted its own item 1 and is retitled; R34's "Release identity is fixed but NOT proven" is replaced
+by R35.3's evidence; R34's "Non-finite timestamps" (listed as not rejected centrally) is replaced by
+R35.4; R34's description of the guard as only the `__mirror__` sentinel plus `writer_build` is superseded
+by the file-level `__mirror_seal__` digest, which is what catches a balance edit that leaves both of those
+intact; R34's "Budget / health / remedy integrations are not verified" is sharpened — the R33 remedy path
+is absent from this tree entirely and is recoverable from dangling tree `8192e970`.
+
+**OUT OF SCOPE / HISTORICAL — the two paragraphs below are NOT part of this candidate.** They describe
+UI and push-flag work on the round-5 tree above. Neither `tests/test_unsafe_push_flags.py` nor
+`tests/test_dispatch_split_and_busy_state.py` (nor `desktop/plugin.js`) exists in the round-11
+accounting-only diff, and none of their tests are counted in this candidate's 835. They are kept as the
+historical record of that revision and are tied to it; their evidence is deliberately EXCLUDED from the
+accounting record (R36–R40). Do not read them as evidence about this tree.
+
+**Push flags, separate from the gate (HISTORICAL — round-5 tree).** `tests/test_unsafe_push_flags.py` was restored from its
+surviving bytecode after a reset destroyed the source — 5 tests: the recovered `-fn` cluster case, an
+enumerated refusal over every entry of `_UNSAFE_PUSH_FLAGS` (that tuple previously had NO assertion for
+`--prune`, `--set-upstream`, `-u`, `--follow-tags`, `-d`, or the `+refspec`), the `+<refspec>` shorthand,
+unambiguous long-flag abbreviations (`--tag`, `--mir`, `--set-up`, `--fol`), and a positive control
+proving ordinary pushes, `--atomic`, `-n`/`--dry-run` and `--no-verify` are still allowed. Dropping
+`--prune` from the tuple fails the table with `flag='--prune'`. The recovered module's claim that
+`--no-verify`/`-n` are refused is deliberately NOT restored: on the push path `-n` is `--dry-run`
+(`git push -h` lists it separately from `--no-verify`), and `--no-verify` skips only a repository
+pre-push hook, which is not what enforces this gate. The old assertion conflated `git commit -n` with
+`git push -n`; the code is right and the test was wrong.
+
+**UI, separate from the gate (HISTORICAL — round-5 tree).** `desktop/plugin.js` restored after a reset had wiped it: the dispatch
+split derives its rows from declared routes plus ledger aliases (no literal alias list, no
+traffic filter, so an uncalled route shows zeros), `setSaving(draftKey || key)` records the token the
+controls compare against, and six compare/draft-key mismatches were aligned (`alias_rename:`->`name:`,
+`alias_model:`->`model:`, `role:`/`offline:`->`prim:`/`off:`, and `aux:` now passed to `save`).
+`tests/test_dispatch_split_and_busy_state.py` (4) pins all of it; each of the four bugs re-injected makes
+its test fail. The deployed copy at `desktop-plugins/orchestrate/plugin.js` is byte-identical to source
+(144278 bytes); it takes effect on the next desktop-plugin reload, not on a gateway restart.
+
+**ROUND 6 — Sol re-reviewed the STAGED diff (`fingerprint a7f57754be8de473`) and returned `stop`.** Four
+`store.py` defects block release, and they invalidate part of the table above. Nothing below is disputed
+or cosmetic:
+
+1. **(A) Migration SUMs what the reader MAXes.** `store.py:2745` computes the bare balance as
+   `bare_total = max(bare_total, amount)`, but `_ledger_migrate` (`store.py:2567-2607`) adds a row for
+   every eligible bare bucket, so the ledger sums alternatives. Two eligible, unmirrored bare balances of
+   2 and 3 read **3** before migration and **5** after. R35.1 is suspended.
+2. **Release can report a freed slot that a telemetry floor still holds.** Removing a ledger row does not
+   necessarily raise effective remaining capacity; R35.3's fixture is ledger-only, so the guarantee is
+   narrower than the row claims. R35.3 suspended.
+3. **Release uses two clocks.** It resolves the target bucket and the `_named_live` decision, then
+   validates rows against a freshly captured clock and reset day; across a rollover the fallback scan can
+   take a row belonging to a different window. R35.3 suspended.
+4. **Finite-but-impossible timestamps.** Conversion overflow and non-finite values are handled, but a
+   value like `10**100` converts to a finite float, falls outside every window, and the charge is dropped
+   instead of being preserved as unreadable. R35.4 suspended.
+5. **The historical test does not pin its boundaries.** It catches the reported reset-day mutations, but
+   its Dec 4 sample is noon rather than the closing instant, and its bound assertions allow shifted
+   windows that produce the same count. R35.5 suspended.
+
+R35.2 is unaffected: the real prior-writer proof stands. All five items are now FIXED with named,
+tracked regressions, and each was re-checked by re-injecting the defect:
+
+- **(A)** `_ledger_migrate` writes ONE row carrying the max over the same accept set (qualified keys keep
+  one row each, because the reader sums them) — `tests/test_bare_balances_migrate_as_the_reader_max.py`.
+  Re-injecting the per-bucket add fails it with `5 != 3`.
+- **(B)** Release measures effective usage on both sides of the removal and returns
+  `released: false` / `row_removed: true` / `capacity_restored: false` plus a reason when a telemetry
+  floor held the figure — `tests/test_release_capacity_and_snapshot.py`. Removing the measurement makes
+  it report a freed slot with usage unmoved.
+- **(C)** One instant and one reset policy, captured under the lock, now derive the addressed bucket,
+  the liveness answer, the window edges and the projection — same file. Restoring a fresh clock for the
+  window makes the fallback scan consume the NEXT window's row
+  (`['2026-11@2026-11-04'] != ['2026-12@2026-12-04']`).
+- **(D)** A finite-but-impossible instant is unreadable: charged by `_monthly_used`, refused by
+  `_ledger_row_is_live` — `tests/test_implausible_booking_instants.py`. Reverting the plausibility guard
+  fails three cases (`0 != 3`, `0 != 2`, `False is not None`); the polarity alone fails the release case.
+- **(E)** The historical test now pins both edge epochs by equality (LA local midnight = `08:00Z`) with
+  rows immediately either side of and exactly on each edge — same file. Opener +1 day and closer removed
+  both fail on the equality assertion.
+
+## R36 — Judge review round 7: two release paths that failed OPEN (2026-12-09)
+
+**Candidate (HISTORICAL — round 6; not this tree).** The staged round-6 tree plus the changes below. Suite at the time: `Ran 806 tests ... OK (skipped=3)`.
+Both findings are in the release path of `store.py`; the regression file is
+`tests/test_release_fails_closed_and_follows_the_row.py` (7 tests) and it is TRACKED in the staged diff.
+
+| ID | Defect | Fix | Evidence | Status |
+|---|---|---|---|---|
+| R36.1 | **Release failed OPEN when the measurement was unavailable.** `_release_effective_usage` returning `None` left `_measured` false and `_capacity_restored` defaulted to `_row_removed` — the exact inverse of `_monthly_used`, which CHARGES a row it cannot place. The two sides of the comparison also re-tailed telemetry independently, so a row appended mid-release could manufacture (or hide) a delta. The live monthly COUNTER-ONLY path never consulted the floor at all: it decremented a counter and reported a freed slot while `quota_status` still showed the telemetry figure. | ONE snapshot per release, read under the lock and handed to both sides; `None` on either side now returns `capacity_restored: false` with `reason_code: measurement_unavailable`; the counter path measures the same `max(counter, telemetry)` over that snapshot and says `floor_held` when the figure did not move; the ledger half is measured on a DEEP COPY so a release running on counters cannot establish a ledger behind the caller's back (which would strand the remaining counter on the next call). `row_removed` stays separate and truthful. | `test_a_pre_read_that_fails_removes_the_row_but_claims_no_capacity`, `test_a_post_read_that_fails_also_refuses_capacity`, `test_a_request_that_lands_mid_release_cannot_manufacture_a_delta`, `test_the_live_counter_path_is_held_by_the_telemetry_floor`, `test_the_live_counter_path_reports_a_release_the_floor_does_not_hold`. Mutations re-injected on a throwaway copy: defaulting an unmeasured release to restored fails BOTH unmeasured cases (`True is not false`); skipping the counter-path floor fails (c) with `'measurement_unavailable' != 'floor_held'` and (d) with `False is not true`; removing the snapshot plumbing fails the mid-release case with `2 != 1` | `VERIFIED-TEST` |
+| R36.2 | **A named-bucket release could bypass a ledger that still charged it.** Authority was gated on `_named_live` — the SPELLING of the addressed key. A reset-day change re-keys the live window while bookings keep the keys they were written under, so a row that still contributed to the CURRENT window under the previously returned qualified key took the counter-only branch: the release decremented a leftover mirror, left the authoritative row charged, and reported success. | For a monthly key with an established ledger, authority comes from a MATCHING ROW's booking instant (`_live_row_index`, window membership under the same single snapshot), not from the key. The removal is bound to that validated index, and both measurements use it. A genuinely counter-only write (no matching contributing row) still takes the counter path; only a `_named_live` key may still borrow ANOTHER live bucket's row (the absorbed-balance shape), so an empty historical/sibling name cannot consume a live charge. | `test_the_original_key_releases_the_still_contributing_row`: reserve under reset day 4 on Dec 20, switch to day 11, release the ORIGINAL `2026-12@2026-12-04` key — the row is removed and usage is 0 after a reload. Control `test_a_counter_only_historical_write_still_uses_the_counter_path` proves the fix is not "always prefer the ledger": the historical counter falls `2 -> 1` and the live row survives. Mutations: restoring the key-based authority fails the regression with the row still charged (`[{'at': 1797768000.0, 'bucket': '2026-12@2026-12-04', 'n': 1}] != []`); making every established ledger authoritative fails the control with `0 != 1` (the historical counter never moved) | `VERIFIED-TEST` |
+
+**Amended by round 8 (R37).** "Failed OPEN" in the two rows above describes the PRE-round-8
+composition: the measurement was a `max()` that included the reservation counter and coerced a
+missing count to zero, so `measurement_unavailable` was only as good as the composition feeding it.
+R37.1 and R37.3 replace it with one explicit measurement taken from the authoritative source.
+
+### R36(a) — Scope exclusions (things this entry does not claim at all)
+
+| # | Exclusion | Why it is outside this entry | Where it is (or is not) covered |
+|---|---|---|---|
+| S1 | **No live verification.** | Every statement in R36/R37 is a unit-test statement. No running gateway or provider was exercised; nothing here claims the flags were watched on a live release. | Nothing. This is intentionally unclaimed. |
+| S2 | **The daily release path.** | The daily counter behaviour is **INTENDED TO REMAIN COMPATIBLE**, not untouched: the daily path shares the revised lock-time clock (one `_snap_now`/`_snap_rd`/`_snap_ts` snapshot) and the shared result construction (`row_removed` / `capacity_restored` / reason block). What it does NOT share is a ledger or a monthly telemetry floor — moving the daily counter is the release there. | `tests/test_release_requires_a_ledger_row.py::TheDailyCounterPathIsUnchanged::test_a_daily_double_release_still_refuses_the_second` pins the counter contract only; the shared clock/result code is exercised incidentally, not asserted per-field. |
+| S3 | **`quota_status`'s counter-only monthly branch.** | This entry fixes what a RELEASE may claim. The status reader's own counter path is not given a telemetry-floor check here. | Not covered by any fixture in this tree; see O3. |
+| S4 | **Dashboard / CLI / desktop surfaces.** | They consume `alias_window_totals` and `quota_status`; their rendering is outside the release measurement. | Round-7 UI fixtures only (`tests/test_dispatch_split_and_busy_state.py`). |
+
+### R36(b) — Measurement limitations (true even when the code is correct)
+
+1. **The snapshot bounds the claim, not the provider.** Telemetry is read ONCE under the lock; a
+   request the provider bills between that snapshot and the write is invisible to the comparison.
+   The release can only speak for the figure it measured.
+2. **Requests are not dispatches.** `telemetry` counts API requests; the ledger counts bookings. A
+   delegated child that greps for a hundred turns spends ~100 requests and 1 booking, so the
+   telemetry floor can legitimately hold usage high with an almost-empty ledger. That is why the
+   floor exists and why `capacity_restored` is often false on a real release.
+3. **A named historical bucket has TWO pass conditions (superseded by R39).** A LEDGER-BACKED
+   historical release is a ROW removal: the booking row of the addressed cycle is identified and
+   removed, and `released` is false with `reason_code: outside_window` because the slot is not part
+   of the current window. A COUNTER-ONLY historical write (no row at all) keeps the counter
+   contract. The older definition here — "`released` means the named bucket's charge fell" — is
+   withdrawn where it contradicts the headroom rule: a decrement that leaves a ledger row on disk
+   is exactly the defect R39.1 fixes.
+4. **Counters can move while nothing is freed.** On a ledger-authoritative release the counter is
+   rewritten to follow the rows (R37.1's fixture shows it falling 3 -> 2 with no capacity returned),
+   and `row_removed` is true for a counter decrement as well as a row removal. `capacity_restored`
+   — never the counter, never `row_removed` — is the capacity claim.
+5. **An unreadable row is refused, not measured.** A matching row whose instant cannot be placed
+   makes the release refuse (`reason_code: unplaceable_row`, R37.2). No figure is published for it;
+   `_monthly_used` keeps charging it, so the reader is conservative while the release is silent.
+
+### R36(c) — OPEN requirements, with a fixture or procedure and an explicit pass condition
+
+| ID | Requirement | Fixture / procedure | Explicit pass condition | Status |
+|---|---|---|---|---|
+| O1 | A release observed on a live gateway against a real provider | Start the gateway with a capped monthly alias, exhaust it, call `release_alias_slot` through the real dispatch path, and read `quota_status` plus the provider's usage page before and after | `capacity_restored` true iff available headroom under the cap INCREASES: headroom is `max(0, cap - effective_usage)`, measured with the same authority on both sides of the write (ledger path `max(live ledger total, telemetry)`; counter-only path `max(counter, telemetry)`), and the claim requires `headroom_after > headroom_before`. A count that falls while the alias is still at its cap (usage 4 -> 3 at cap 2) is `still_exhausted`, NOT capacity; usage held flat by the floor is `floor_held`; an unmeasured side is `measurement_unavailable`; `row_removed` is reported separately in all three. The two surfaces agree on `used`; a refused release leaves usage unchanged | **OPEN** — never attempted |
+| O2 | A HISTORICAL named bucket that also has telemetry rows in its own window | Extend `tests/test_release_measurement_is_authoritative.py` with a `2025-01` bucket holding counter 2, one row-free release, and 2 telemetry rows dated inside Jan 2025; release `month="2025-01"` | The historical counter falls 2 -> 1, `reason_code` is `floor_held` when the Jan-2025 floor is >= 2, and the LIVE figure does not move | **OPEN** — no fixture yet; the current historical fixture has an empty telemetry window |
+| O3 | `quota_status`'s counter-only monthly branch consults the telemetry floor | Point `alias_window_totals` at a counter of 1 with 3 telemetry requests for a live monthly alias with no ledger, then read `quota_status` | `used` is 3 (the floor), not 1; the release path already returns `floor_held` for the same fixture | **OPEN** — reader-side change not made |
+| O4 | A row removed while a telemetry request lands mid-release is not double-counted by the NEXT read | Append a telemetry row between the release's post-read and a fresh `quota_status` | The fresh read reports the appended request once — the release's snapshot does not suppress it | **OPEN** — the mid-release fixture only proves one snapshot is TAKEN, not what the next read sees |
+
+## R37 — Judge review round 8: the release MEASUREMENT was composed of untrustworthy inputs (2026-12-09)
+
+**Candidate (HISTORICAL — round 8; not this tree).** The staged round-7 tree plus the changes below. Suite at the time: `Ran 815 tests ... OK
+(skipped=3)`. Three defects, all in how `release_alias_slot` decides what "usage" was on either side
+of a write. The regression file is `tests/test_release_measurement_is_authoritative.py` (9 tests,
+TRACKED in the staged diff; 7 defect tests + 2 controls).
+
+**The shape of the fix: ONE measurement with its validity attached.** `_release_effective_usage`
+returns a non-negative int that was actually taken — `0` included — or `None` for "no measurement";
+the release claims capacity only from a decrease between two taken measurements, and `None` on
+either side refuses with `measurement_unavailable`. The value is computed from the AUTHORITATIVE
+source for the path and from nothing else: `max(live ledger total, telemetry requests)` for a
+ledger-authoritative release, `max(addressed counter, telemetry requests)` for a counter-only write.
+Every count is read through `_explicit_count`, which accepts only an explicitly reported,
+non-negative integral number; absent, null, boolean, string, NaN/inf, negative or fractional is
+UNAVAILABLE. This replaces three defensive checks layered on the old `max()`.
+
+| ID | Defect | Fix | Evidence (named, tracked) | Status |
+|---|---|---|---|---|
+| R37.1 | **THE MEASUREMENT INCLUDED THE COUNTER IT IS SUPPOSED TO DISTRUST.** The ledger-authoritative path returned `max(_monthly_used(...), alias_window_totals(...)["used"])`, and that second term is `max(reservation counter, telemetry)`. A bucket with one live row, two stale rows, a counter of 3 and a telemetry floor of 2 measured 3; after the live row was removed and the release itself rewrote the counter to 2 (the stale rows), the same bucket measured 2. Judge, verbatim: *"Authoritative effective usage was 2 on both sides, so no capacity returned."* | A ledger-authoritative release compares `max(live ledger total, telemetry request count)` ONLY. The aggregate reservation counter is not consulted, not even as a floor; the counter-only path keeps `max(counter, telemetry)` because there the counter IS the reservation. | `test_a_counter_that_moves_with_no_capacity_returned_claims_nothing`: day-4 key addressed under reset day 11 (not the live key, so its raw counter is what `alias_usage` reports), one live row + two stale rows in that bucket, counter 3, floor 2. Asserts the independently restated authoritative figure is 2 before AND after a reload, `capacity_restored: false`, `reason_code: floor_held`, two stale rows left. Control `test_the_same_fixture_reports_a_release_when_the_figure_really_falls` (same fixture, floor 0) reports the release 1 -> 0, so the flag is not a constant. **Mutation** (add `_explicit_count(entry, "reserved")` back into the ledger return): `True is not false : nothing was freed, so the call must not report a returned slot: {'released': True, 'row_removed': True, 'capacity_restored': True, ...} (counter 3 -> 2)` — the judge's exact shape | `VERIFIED-TEST` |
+| R37.2 | **AN UNREADABLE ROW WAS TREATED AS AN ABSENT ROW.** For a named key that is no longer the live key after a reset-day change, `_live_row_index` returned the same value for "no row" and "a row is here but its instant cannot be placed". The release then took the counter-only branch, decremented the old key's mirror and reported success — while `_monthly_used` still charged the unreadable row (it fails closed). | `_live_row_index` now returns `(index, unplaceable)`: a matching row whose window state is `None` sets the second element, and an unreadable ledger sets it too. `release_alias_slot` refuses BEFORE any mutation when the addressed key has no live pick but does have an unplaceable one, with `reason_code: unplaceable_row` — distinct from `nothing_recorded` and from `no_ledger_row`. | `test_the_release_is_refused_and_the_counter_is_not_touched`: counter 1 + one row stamped `10**100` under the day-4 key, released by that key under reset day 11. Asserts the counter stays 1, no row removed, `released: false`, `reason_code: unplaceable_row`, and `quota_status` still 1 after reload. Control `test_a_readable_stale_row_under_the_same_key_still_allows_the_counter_path` (same shape, row booked Nov 20) still decrements and reports `released: true`, so the fix is "unreadable", not "any row refuses". The R36 control `test_a_counter_only_historical_write_still_uses_the_counter_path` still passes unchanged. **Mutation** (treat `state is None` as `continue`, return `(None, False)`): `0 != 1 : the counter must be UNTOUCHED ... {'released': True, 'row_removed': True, 'capacity_restored': True, ...}` | `VERIFIED-TEST` |
+| R37.3 | **MEASURED ZERO IS NOT UNAVAILABLE.** `int((tot.get(alias) or {}).get("used") or 0)` turned a missing alias or a present-but-null `used` into a measured 0, so a post-read that came back SHORT (rather than raising) could manufacture a decrease. The existing failure test only injected an EXCEPTION, so this shape was never exercised. | The result must be a non-empty mapping that EXPLICITLY CARRIES both required counts: `reserved` and `api_requests` must each be PRESENT and valid (`_explicit_count`) on EVERY path — presence-triggered validation let a ledger-path result of `{api_requests: 0}` through, and a falling ledger total then produced `capacity_restored: true`. `used` is optional, but if present it must be valid. On the ledger path the enforced `reserved` is COMPLETENESS ONLY: it is never part of the figure. A null/absent field, a bare `None` alias entry or an empty result is `None` (unavailable), never 0; an explicitly reported `0` remains a measurement. | Four tests, before- and after-read, on both paths: `test_ledger_before_read_incomplete` (`{}` on the pre-read), `test_ledger_after_read_incomplete_with_a_null_used` (`{"flint": {"used": None}}` on the post-read), `test_counter_only_before_read_incomplete`, `test_counter_only_after_read_incomplete` (same two shapes on the historical-counter path). Each asserts `reason_code: measurement_unavailable`, `capacity_restored: false`, no capacity claim, and the real mutation still reported (`row_removed`, one row left / counter 2 -> 1). Control `test_an_explicit_zero_is_still_a_measurement` (explicit `reserved: 0, api_requests: 0, used: 0`) still reports the release, so "unavailable" did not swallow measured zero. **Mutation** (restore the `int(... or 0)` extraction): 4/4 fail — `True is not false` on three and `'floor_held' != 'measurement_unavailable'` on `test_counter_only_before_read_incomplete`. **Narrowed (round 9):** four more tests — `test_ledger_before_read_omitting_reserved_is_unavailable`, `test_ledger_before_read_omitting_api_requests_is_unavailable`, `test_ledger_after_read_omitting_reserved_is_unavailable`, `test_ledger_after_read_omitting_api_requests_is_unavailable` — pin REQUIRED-PRESENCE on the ledger path (the path that accepted `{api_requests: 0}`), each omitting one required field while the other is valid. Mutation (validate only fields that are present; coerce missing to 0): 4/4 fail with `True is not false ... headroom_before: 8, headroom_after: 9`. Scope: the two release measurement paths (`include_ledger` True/False), not every reader that may call `alias_window_totals`; completeness of third-party or future results beyond these paths is unclaimed | `VERIFIED-TEST` |
+
+**What R37 does not change.** The row-selection identity (R35.3), the reset-day row following
+(R36.2), the single telemetry snapshot and the counter-path floor (R36.1) are untouched. The three
+limits R36(b) still hold, and O1–O4 remain OPEN — R37 is a unit-test statement, not live evidence.
+
+**Documentation debt closed here.** R36's former "Open acceptance criteria" list mixed scope
+exclusions with measurement limitations and one real fixture gap, and described the daily path as
+"untouched" — inaccurate, because it shares the revised lock-time clock and result construction.
+R36(a)/(b)/(c) separate those categories, give every open item a fixture or procedure and an
+explicit pass condition, and state the daily counter behaviour as INTENDED TO REMAIN COMPATIBLE.
+R35.3 is narrowed to the removal identity its fixtures demonstrate.
+
+## R38 — Judge review round 9: the CONTRACT was wrong, not just an edge (2026-12-09)
+
+**Candidate (HISTORICAL — round 9, not this tree).** The staged round-8 tree plus the changes below. Suite on that tree: `Ran 823 tests ... OK
+(skipped=3)` (815 + 8 new: 4 headroom, 4 required-count). No commits; everything staged. Round 9's
+first finding is a contract defect, so the DEFINITION changed rather than adding a fourth guard.
+
+**The corrected capacity contract.** Effective usage is the figure `_release_effective_usage` takes
+(`max(live ledger total, telemetry)` on the ledger path, `max(addressed counter, telemetry)` on the
+counter-only path). Available headroom is `max(0, cap - effective_usage)`. `capacity_restored` is
+true ONLY when `headroom_after > headroom_before`. `released` is an alias for that same answer;
+`row_removed` is a separate fact reported in EVERY outcome. "Usage went down" is not capacity:
+at cap 2, usage 4 -> 3 removes a real booking and leaves zero headroom.
+
+| ID | Defect | Fix | Evidence (named, tracked) | Status |
+|---|---|---|---|---|
+| R38.1 | **"USAGE WENT DOWN" WAS TREATED AS "CAPACITY CAME BACK".** The release compared `used_after < used_before`. At cap 2, a measured decrease from 4 to 3 left zero available slots, yet `released` and `capacity_restored` were both true. The booking mutation was real; the capacity claim was not. | The monthly path compares HEADROOM, `max(0, cap - effective_usage)`, before and after the mutation. Three distinct non-capacity outcomes are reported: `still_exhausted` (usage fell, headroom did not — the alias is still at its cap), `floor_held` (usage was held unchanged by the telemetry floor), `measurement_unavailable` (one side could not be measured). The result also publishes `headroom_before`/`headroom_after`. The daily counter path is intentionally unchanged — no ledger and no shared monthly floor, so moving the counter IS the release there. | `tests/test_release_capacity_is_headroom.py` (4). Over-cap on BOTH paths: ledger `cap=2, usage 4 -> 3` asserts `row_removed: true`, `headroom_before/after == 0`, `capacity_restored: false`, `reason_code: still_exhausted`; counter-only historical bucket `4 -> 3` at cap 2 asserts the same after a real counter decrement. Control `test_cap_two_usage_two_to_one_reports_restored_capacity` (2 -> 1, headroom 0 -> 1) is true; control `test_a_flat_floor_reports_floor_held` (cap 5, floor 3 held) is false with `floor_held`. **Mutation** (revert the comparison to usage): 2/2 over-cap tests fail with `True is not false : ... {'released': True, 'row_removed': True, 'capacity_restored': True, ..., 'headroom_before': 0, 'headroom_after': 0}` | `VERIFIED-TEST` |
+| R38.2 | **PARTIALLY POPULATED MEASUREMENTS WERE ACCEPTED.** R37.3 requires explicit `reserved` and `api_requests` counts, but the ledger path only validated `reserved` if it was PRESENT. A post-read containing only `{api_requests: 0}` was accepted, and a falling ledger total then produced `capacity_restored: true`. | `reserved` and `api_requests` must each be PRESENT and valid on EVERY path; an absent or invalid one makes the measurement unavailable. `used` remains optional-but-valid-if-present. This is COMPLETENESS, not arithmetic: on the ledger path `reserved` is still not part of the figure, so R37.1's exclusion of the counter is untouched. | Four tests in `tests/test_release_measurement_is_authoritative.py`: `test_ledger_before_read_omitting_reserved_is_unavailable`, `test_ledger_before_read_omitting_api_requests_is_unavailable`, `test_ledger_after_read_omitting_reserved_is_unavailable`, `test_ledger_after_read_omitting_api_requests_is_unavailable` — each omits ONE required field while the other is valid; all assert `row_removed: true`, `capacity_restored: false`, `measurement_unavailable`. The explicit-zero control is unchanged. **Mutation** (validate only fields that are present, coerce missing to 0): 4/4 fail with `True is not false ... headroom_before: 8, headroom_after: 9` | `VERIFIED-TEST` |
+| R38.3 | **THE HISTORICAL TEST DID NOT PIN THE TIMEZONE OF THE BOUNDARY CALCULATION.** It built fixture timestamps in Los Angeles and then asserted literal `08:00Z` edges, but `alias_window_totals` resolved the boundary through the HOST's `_local_tz`. Passing `reset_day=11` does not set a timezone. On a UTC host the boundary was `00:00Z` and the test's premise was false. | The real boundary calculation runs under a controlled `America/Los_Angeles`: `tests/test_nonfinite_and_historical_window.py` patches `orchestrate.store._local_tz` for the `alias_window_totals` call, and additionally asserts `window_start != midnight UTC`. The module passes with `TZ=UTC`. | `TZ=UTC python -m unittest tests.test_nonfinite_and_historical_window` -> `Ran 5 tests ... OK`. **Mutation A** (drop the `_local_tz` control, run under `TZ=UTC`): `AssertionError: 1793750400.0 == 1793750400.0 : the boundary must be computed in America/Los_Angeles, not in the host's zone (UTC midnight)`. **Mutation B** (opener +1 day, with the control in place, `TZ=UTC`): `1793865600.0 != 1793779200.0`. **Mutation C** (closer removed, `+inf`, `TZ=UTC`): `inf != 1796371200.0` | `VERIFIED-TEST` |
+
+**Documentation corrections made in this pass.** R36(c) O1's pass condition said capacity is
+restored if EITHER the provider count or the ledger total falls — it now requires an INCREASE in
+available headroom and names the three non-capacity outcomes. R35.5 is narrowed to "the calculation
+is correct when the process zone is Los Angeles"; it does not claim a deployed host's zone. R37.3 is
+narrowed to the two release measurement paths and states that the required `reserved` is
+completeness only. R30b's `Ran 741 tests` run is labelled HISTORICAL and the current candidate is
+identified separately in R40 (the 823-test tree described here is HISTORICAL).
+
+**What R38 does not change.** The daily release path, the row-selection identity (R35.3), the
+single telemetry snapshot (R36.1), reset-day row following (R36.2) and the plausibility/non-finite
+handling (R35.4) are untouched. O1–O4 remain OPEN: this is a unit-test statement, not live
+evidence, and no fixture here observes a deployed host's timezone.
+
+## R39 — Judge review round 10: a named HISTORICAL release left the ledger booking intact (2026-12-09)
+
+**Candidate (HISTORICAL — round 9; NOT this tree).** The staged round-9 tree plus the changes below. Suite on that tree: `Ran 881 tests
+... OK (skipped=3)`; README's quoted count was synced mechanically by
+`scripts/sync-test-count.py` (`--check` passed: "README says 881 tests, suite has 881"). No commits;
+everything staged. Round 10 rejected that candidate on one A defect and one B test-quality defect;
+both were fixed there. The two touched files were
+`tests/test_named_release_removes_the_historical_row.py` (new, 5 tests) and
+`tests/test_release_measurement_is_authoritative.py` (13 -> 24 tests).
+
+**The 881 figure is reconciled, and it is NOT this candidate's count.** 881 = 823 (the round-8 tree) +
+5 (the new historical-release module) + 11 (the measurement module 13 -> 24) + **42 tests belonging to
+the Config-page rework that was still in that tree and is deliberately NOT in this candidate** (it was
+shelved before the accounting-only tree was measured). So the earlier 839 arithmetic was correct for
+the accounting share; the missing 42 were Config work, not accounting tests. The current candidate is
+the accounting-only tree in R40 and has its own measured count (835).
+
+**The corrected release contract, stated separately per kind of charge.**
+
+* A **ledger-backed** charge is released as a ROW. When the addressed key is cycle-qualified and the
+  ledger holds a row in THAT cycle — whether or not the row is inside the CURRENT live window — the
+  release identifies the row (`_cycle_key_window` + `_cycle_row_index`, membership judged against
+  the cycle the KEY names) and removes it BY INDEX, then rewrites that bucket's counter from its
+  remaining rows. It reports `row_removed: true`, `released`/`capacity_restored` false and
+  `reason_code: outside_window`, because an ended cycle's booking was never part of the window being
+  read. Because the ROW is gone, the booking must not revive after a change of `billing_reset_day`
+  and a reload — the assertion the old behaviour failed.
+* A **counter-only** charge — a write the ledger never recorded (an explicitly named historical
+  month, written straight into the counters) — keeps the counter contract: `released` follows the
+  headroom comparison on `max(counter, telemetry)`. This is the control that stops the fix
+  degenerating into "always prefer the ledger".
+* An addressed key whose row cannot be placed (`NaN`, `10**100`, unreadable ledger) still REFUSES
+  before any mutation (`unplaceable_row`), never a counter decrement that leaves the row charged.
+
+| ID | Defect | Fix | Evidence (named, tracked) | Status |
+|---|---|---|---|---|
+| R39.1 | **A NAMED HISTORICAL RELEASE COULD DECREMENT A COUNTER WHILE LEAVING THE LEDGER ROW ON DISK.** Judge, verbatim: *"reserve on Dec 20 under reset day 4, then release the returned Dec 4 key on Jan 6 while still on day 4, with no telemetry floor. The row is outside the current window, so the release can report restored historical headroom from the counter decrement while leaving the row on disk. Switching to reset day 11 on Jan 6 puts Dec 20 back in the live window, where the supposedly released booking is charged again."* Authority was decided by `_live_row_index` alone (LIVE window) plus `_named_live` (key spelling); an ended cycle's row was neither, so the counter branch ran. | `_cycle_key_window` resolves the window a cycle-qualified key NAMES (or `(None, None)` for a bare key); `_cycle_row_index` returns the first placeable row filed under that key within that cycle, and `(None, True)` for an unplaceable one. `release_alias_slot` uses it whenever `_live_row_index` finds no live row, removes THAT index, and sets `_outside_window` so the capacity block reports `outside_window` instead of inventing headroom. When the addressed cycle holds a row only under a DIFFERENT bucket spelling, `_cycle_foreign_row` detects it and the release REFUSES (`ambiguous_cycle_row`) without touching the counter — the alternative is a decrement with a charged row still on disk. A bare key names no cycle window, so the foreign-row guard does not apply to it. | `tests/test_named_release_removes_the_historical_row.py` (5). The judge's exact sequence: REAL `reserve_alias_slot` Dec 20 under reset day 4, advance to Jan 6 still on day 4, release the returned `2026-12@2026-12-04` key, then fresh loads under day 4 AND day 11. Asserts the persisted rows are `[]`, the addressed counter is 0, `row_removed: true`, `released`/`capacity_restored` false, `reason_code: outside_window`, and `used == 0` under BOTH policies — the booking does not revive. A third test pins that the leftover bare projection counter cannot charge the alias; a fourth pins the `ambiguous_cycle_row` refusal (`row_removed: false`, counter untouched, row left). Control `test_a_counter_only_historical_write_releases_through_the_counter` keeps the counter path alive (`2 -> 1`, `released: true`, no row invented). **Mutation** (`_cycle_row_index` returns `(None, False)`, restoring the counter-only branch for a ledger-backed historical key): `AssertionError: 1 != 0 : switching billing_reset_day back over the booking instant must not revive a RELEASED reservation: the row has to be gone from disk, not merely decremented in a counter` | `VERIFIED-TEST` |
+| R39.2 | **THE NULL-USED FIXTURE PROVED TOO LITTLE.** Judge, verbatim: *"The null-used fixture also omits both required counts, so it passes even if validation of a present but invalid used field is removed. The tests cover required-field absence but do not isolate invalid values in otherwise complete measurements, and the single-field omission tests exercise only the ledger path."* `INCOMPLETE_NULL_USED` was `{alias: {used: None}}` — invalid `used` AND both required counts missing — and every omission case ran on the ledger path. | `tests/test_release_measurement_is_authoritative.py` now isolates the `used` field: on BOTH paths, before AND after the read, an otherwise COMPLETE result (`reserved` and `api_requests` valid) supplies one invalid `used` — null, string, `NaN`, negative — and every case asserts `measurement_unavailable`, no capacity claim, and the real mutation (one row left / counter 2 -> 1). One-required-count-missing cases were added for the counter-only path (both sides, both fields). Controls retained and extended: explicit zero on the ledger AND counter paths, and an OMITTED optional `used` on both paths must still be a measurement. | 11 new test methods (`test_ledger_before_read_with_an_invalid_used_is_unavailable`, `..._after_read_...`, the counter-only pair, the four counter-only omission cases, `test_counter_only_explicit_zero_is_still_a_measurement`, and the two `omitting_the_optional_used` controls). **Mutation** (delete the `if "used" in entry and _explicit_count(entry, "used") is None: return None` guard): 4/4 invalid-`used` subcases fail with `True is not false : an unavailable measurement is not a returned slot: {'released': True, 'row_removed': True, 'capacity_restored': True, ... 'headroom_before': 8, 'headroom_after': 9}`. The OLD null fixture still passes under that mutation, which is exactly the judge's point | `VERIFIED-TEST` |
+
+**What R39 does not change.** The headroom contract (R38.1), the exclusion of the aggregate counter
+from an authoritative measurement (R37.1), the single telemetry snapshot and counter-path floor
+(R36.1), the unreadable-row refusal (R37.2), required-count validation (R37.3/R38.2) and the daily
+release path are untouched. O1–O4 remain OPEN: this is a unit-test statement, not live evidence.
+R36(b).3's older "`released` means the named bucket's charge fell" definition is withdrawn where it
+contradicts the headroom rule, replaced by the two pass conditions stated above.
+
+## R40 — Judge review round 11: identification order, evidence reconciliation, required-field validity (2026-12-09)
+
+**Candidate — the ONLY entry in this file that describes the submitted tree.** The accounting-only
+staged tree: `HEAD = 41f0e053ccf5edf689109db6ff57151fe1c95173`; the index tree id and diff fingerprint
+are in the tree-bound proof record named below. Suite, run in an ISOLATED CHECKOUT of that exact tree
+(not the working tree): `python -m unittest discover -s tests -q` -> `Ran 835 tests ... OK
+(skipped=3)`, exit status 0. Judge fingerprint this supersedes: `36ff74c8d9cfb932`. No commits, no
+pushes; 16 paths staged (`store.py`, `README.md`, `docs/REQUEST-LEDGER.md`, 13 accounting test
+modules).
+
+**Tree-bound proof record.** `C:/Users/rbf70/AppData/Local/hermes/cache/proofs/orchestrate-round11-proof.json`.
+It states the command, the output tail, the exit status, `git rev-parse HEAD`, `git write-tree` of the
+index, the sha256 diff fingerprint, the number of test modules, and the superseded judge fingerprint.
+It is written OUTSIDE the candidate on purpose: embedding the tree id in a file THAT IS PART OF the
+tree would change the very tree it identifies. The record is the authority for the two ids; this entry
+quotes its numbers.
+
+**Test inventory — adds up EXACTLY to 835, the measured count of this tree.** 96 test modules.
+- Pre-existing suite (every module outside the accounting change): **755** tests.
+- The 13 staged accounting test modules: **80** tests — `test_bare_balances_migrate_as_the_reader_max.py` 2,
+  `test_implausible_booking_instants.py` 5, `test_legacy_balance_migrates_with_the_counter.py` 3,
+  `test_named_release_removes_the_historical_row.py` 6, `test_nonfinite_and_historical_window.py` 5,
+  `test_prior_writer_rollback_rejected.py` 6, `test_release_capacity_and_snapshot.py` 3,
+  `test_release_capacity_is_headroom.py` 4, `test_release_fails_closed_and_follows_the_row.py` 7,
+  `test_release_identity_and_oversized_ts.py` 3, `test_release_measurement_is_authoritative.py` 28,
+  `test_release_requires_a_ledger_row.py` 4, `test_rollback_seal_detects_foreign_write.py` 4.
+- **755 + 80 = 835.** Round 11 contributes 5 of those 80: 1 mixed-row ordering regression (A1) and 4
+  present-but-invalid required-field methods (B); `unittest` counts a method once, however many
+  parameterized sub-cases it runs.
+
+**History — every other `Ran ...` figure is HISTORICAL and bound to a DIFFERENT tree.** `741` =
+round-5 SLICE 1; `789` = round-5 tree (R35); `806` = round-6 tree (R36); `815` = round-7 tree (R37);
+`823` = round-8 tree (R38); `881` = round-9 tree (R39), which still contained the 42-test Config-page
+rework that is NOT in this candidate. `830` was THIS accounting-only tree at the START of round 11
+(measured here before the two fixes); 830 + 5 = 835. None of the 741/789/806/815/823/881 figures
+describes this tree and none may be quoted as the candidate's count.
+
+### R40.1 (A) — a named historical release selected a LIVE row filed OUTSIDE the addressed cycle
+
+Judge, verbatim: *"For a named historical qualified key, release_alias_slot accepts `_live_row_index`
+before checking the cycle named by the key. On Jan 6 under reset day 11, a release of
+`2026-11@2026-11-04` can remove a Dec 20 row filed under that key instead of a Nov 20 row filed under
+the same key: Dec 20 is live today but outside the addressed Nov 4-Dec 4 cycle. That frees current
+headroom for the wrong booking and leaves the addressed booking on disk."*
+
+**Fix — the order is now:** resolve the addressed cycle FROM THE KEY (`_cycle_key_window`) -> find the
+row that belongs to THAT cycle (`_cycle_row_index`) -> only THEN ask whether that validated row is also
+live today (`_ledger_row_is_live`), to measure what its removal is worth. A row that is live today but
+filed outside the addressed cycle is never selected by a named historical release. A BARE key names no
+cycle, so it keeps the live-first identity.
+
+**Regression:**
+`tests/test_named_release_removes_the_historical_row.py::ANamedHistoricalReleaseSelectsTheAddressedCyclesRowFirst::test_the_addressed_booking_goes_and_the_live_outside_row_survives`.
+BOTH rows are filed under `2026-11@2026-11-04` (counter 2); release on Jan 6 under reset day 11. It
+asserts (a) the EXACT persisted survivor is the Dec 20 row, (b) the addressed counter is 1 (the
+survivor), (c) live usage/headroom after a fresh load is UNCHANGED, and (d) a Nov 25 read under reset
+day 4 (inside the addressed cycle) is 0 — the removed Nov 20 booking does not revive.
+
+**Mutation** (restore live-index-first ordering: `if True:` in place of the addressed-cycle gate):
+the regression FAILS with `AssertionError: Lists differ: [{'at': 1795176000.0, ...}] !=
+[{'at': 1797768000.0, ...}]` — the old code removed the Dec 20 row and left the Nov 20 row, exactly the
+judge's defect.
+
+### R40.2 (A) — the release proof was not reconciled to the candidate
+
+Fixed by the inventory and the tree-bound record above. `881` is reconciled as 823 + 5 + 11 + 42 Config
+tests and is HISTORICAL; the 823/815/806/789/741 runs are HISTORICAL with the tree they came from; this
+entry alone describes the submitted tree. The R35 UI and push-flag notes describe work ABSENT from this
+diff and are labelled OUT OF SCOPE / HISTORICAL, with their evidence excluded from the accounting
+record. The R39.1 row's "uses it whenever `_live_row_index` finds no live row" describes the round-10
+tree; R40.1 replaces that ordering.
+
+### R40.3 (B) — a present-but-INVALID required count was never isolated
+
+Judge, verbatim: *"The staged tests isolate invalid values for optional used and missing values for
+required reserved and api_requests. They do not isolate a present-but-invalid value in either required
+field while the other fields are valid."*
+
+**Fix:** `tests/test_release_measurement_is_authoritative.py` now has four methods that feed an
+otherwise COMPLETE result whose ONLY defect is one REQUIRED field — `reserved` and `api_requests`
+alike, with `null`, string, `NaN`, negative and infinity — on the ledger path and the counter-only
+path, before AND after the write. Each asserts `measurement_unavailable`, no capacity claim, and the
+true persisted mutation (one row left / counter 2 -> 1). `used` and the other required field stay valid,
+so the case isolates exactly the field under test.
+
+**Mutation** (bypass the validity check for one field at a time): bypassing `reserved` yields
+`Ran 4 tests ... FAILED (failures=10, errors=10)` with
+`AssertionError: True is not false : an unavailable measurement is not a returned slot: {'released':
+True, 'row_removed': True, 'capacity_restored': True, ... 'headroom_before': 8, 'headroom_after': 9}`;
+bypassing `api_requests` yields `Ran 4 tests ... FAILED (errors=20)` with
+`TypeError: '>' not supported between instances of 'NoneType' and 'int'` inside
+`_release_effective_usage`. Both fields therefore have their own failing cases.
+
+**Scope.** Unit tests only; O1–O4 remain OPEN and no live gateway was observed. The daily release path,
+the headroom contract (R38.1) and the single-snapshot rule (R36.1) are untouched.
