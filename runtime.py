@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 from typing import Any, Callable
 
-from . import gitstate, planfile, rules
+from . import gates, gitstate, planfile, rules
 from .health import BasaltHealthMonitor
 from .settings import OrchestrateSettings
 from .store import OrchestrateStore
@@ -102,6 +102,11 @@ def _extract_user_message(kwargs: dict[str, Any]) -> str:
 
 
 class OrchestrateRuntime:
+    #: Bound on the per-process record of dispatches already written. Big enough for every child of a
+    #: long session, small enough that the dict cannot grow without limit in a gateway that lives for
+    #: weeks; the ledger, not this set, is the durable record.
+    _DISPATCH_START_SEEN_MAX = 512
+
     def __init__(
         self,
         store: OrchestrateStore,
@@ -121,6 +126,11 @@ class OrchestrateRuntime:
         #: running, so the post-run auto-review can prove the tree did not change DURING the proof.
         #: Holds {conv_id, cmd, cwd, fingerprint, repo_root} or None.
         self._pending_proof: dict[str, Any] | None = None
+        #: Child session ids this process already wrote a `dispatch_start` row for. Insertion-ordered
+        #: and bounded: one dispatch must produce one start row even when the host fires the hook more
+        #: than once (a resumed child) or omits `is_first_turn`, because the accounting's denominator
+        #: counts DISPATCHES and a duplicate start would read as a second child.
+        self._started_sessions: dict[str, None] = {}
 
     def _conv_id(self, kwargs: dict[str, Any]) -> str:
         return self.store.resolve_conv_id(
@@ -141,6 +151,10 @@ class OrchestrateRuntime:
         if not self.store.is_enabled():
             return None
         if _is_subagent(kwargs):
+            # A child's first turn is the DISPATCH beginning. Record it here, from inside the child,
+            # because this is the only place the child's own session id exists before it stops —
+            # and that id is what `on_subagent_stop` will send. See `_record_dispatch_start`.
+            self._record_dispatch_start(kwargs)
             return None
 
         settings = self.get_settings()
@@ -188,6 +202,34 @@ class OrchestrateRuntime:
         return {"context": context}
 
     def on_pre_tool_call(self, **kwargs: Any) -> dict[str, Any] | None:
+        # EGRESS/CREDENTIAL GUARD RUNS FIRST, BEFORE the enabled/lane checks. A subagent that is
+        # about to POST a provider key out of auth.json must be stopped even when orchestrate mode
+        # is off or the conversation is in a low lane. The guard is a command-string deterrent, not
+        # a sandbox (see gates.py); its failure must not brick tools, so it fails open on internal
+        # errors while the host-level credential isolation remains the durable control.
+        _guard_name = str(kwargs.get("tool_name") or kwargs.get("name") or "")
+        if gates.is_egress_sensitive_tool(_guard_name):
+            _guard_args = kwargs.get("tool_args")
+            if _guard_args is None:
+                _guard_args = kwargs.get("args") or kwargs.get("arguments") or {}
+            try:
+                _denial = gates.egress_guard_denial(
+                    _guard_name, _guard_args, self.get_settings()
+                )
+            except Exception:
+                _denial = None
+            if _denial is not None:
+                try:
+                    self.store.append_ledger(
+                        "block",
+                        reason="provider_egress",
+                        tool=_guard_name,
+                        conv_id=self._conv_id(kwargs),
+                    )
+                except Exception:
+                    pass
+                return _denial
+
         if not self.store.is_enabled():
             return None
 
@@ -771,6 +813,73 @@ class OrchestrateRuntime:
             except Exception:
                 pass
 
+    def _record_dispatch_start(self, kwargs: dict[str, Any]) -> None:
+        """Write the ONE row that gives a dispatch the same id its stop will carry.
+
+        THE MEASURED DEFECT THIS CLOSES. `route` rows are written by
+        `OrchestrateDelegationProvider.route_task` BEFORE any child exists, and the host's route
+        payload is `{"goal", "context", "index", **params}` — it carries no per-dispatch id. So
+        `dispatch_id` is null on every live route row (measured 2026-12-09: 176 route rows, 0 with
+        an id), while `subagent_stop` is keyed by the child's own session id, assigned only at
+        spawn. The two sides therefore never wrote a common id, and `dispatch_matches_stop` could
+        only subtract lifetime totals — the "75 routed with no stop" and ~113 unattributable stop
+        rows the operator saw, neither of which was a pairing and both of which counted in-flight
+        children as losses.
+
+        This hook runs INSIDE the child on its first turn: the child's own session id is in
+        `session_id`, and that is exactly the value `subagent_stop` sends as `child_session_id`.
+        One row per child, keyed so it cannot double-count.
+
+        Best effort by construction: accounting must never fail a turn.
+        """
+        try:
+            session_id = str(kwargs.get("session_id") or "").strip()
+            if not session_id:
+                return
+            # Only the child's FIRST turn begins the dispatch. When the host does not say, the
+            # per-process set below still guarantees one row per dispatch.
+            if kwargs.get("is_first_turn") is False:
+                return
+            if session_id in self._started_sessions:
+                return
+            self.store.append_ledger(
+                "dispatch_start",
+                dispatch_id=session_id,
+                parent_session_id=str(kwargs.get("parent_session_id") or "") or None,
+                model=str(kwargs.get("model") or "") or None,
+                turn_id=str(kwargs.get("turn_id") or "") or None,
+                goal_preview=str(_extract_user_message(kwargs) or "")[:160],
+            )
+            self._started_sessions[session_id] = None
+            while len(self._started_sessions) > self._DISPATCH_START_SEEN_MAX:
+                self._started_sessions.pop(next(iter(self._started_sessions)))
+        except Exception:
+            pass
+
+    def dispatch_accounting(self, *, limit: int = 20000, now: float | None = None) -> dict[str, Any]:
+        """Dispatch-to-stop accounting over the ledger on disk, by exact id.
+
+        The implementation lives in `telemetry/dispatch_pairing.py` so the writer, the status
+        surface and any dashboard reader cannot disagree about what "accounted for" means. A
+        ledger nobody could read reports `judged: False`, never "fine".
+        """
+        try:
+            from .telemetry.dispatch_pairing import pair_dispatches
+        except Exception:
+            try:
+                from orchestrate.telemetry.dispatch_pairing import pair_dispatches
+            except Exception:
+                return {"ok": False, "judged": False,
+                        "detail": "dispatch accounting unavailable: pairing module not importable"}
+        try:
+            rows = self.store.read_ledger(limit=limit)
+        except Exception as exc:
+            return {"ok": False, "judged": False, "detail": f"ledger unreadable: {exc}"}
+        try:
+            return pair_dispatches(rows, now=now)
+        except Exception as exc:
+            return {"ok": False, "judged": False, "detail": f"pairing failed: {exc}"}
+
     def on_subagent_stop(self, **kwargs: Any) -> None:
         if not self.store.is_enabled():
             return
@@ -1029,6 +1138,10 @@ class OrchestrateRuntime:
             },
             "sol_budget": budget,
             "alias_dispatches": _compat_counts(self.store),
+            # The dispatch/stop accounting, by exact id, with its denominator stated in `detail`.
+            # This is the surface that used to be absent: the only numbers a caller could see were
+            # lifetime route and stop COUNTS, which is what made "routed with no stop" meaningless.
+            "dispatch_accounting": self.dispatch_accounting(),
             "free_alias_monthly_cap": settings.free_alias_monthly_cap,
             "free_alias_cap_overflow": settings.free_alias_cap_overflow,
             "monthly_usage": {

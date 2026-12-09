@@ -11,6 +11,9 @@ from .bridge import DesktopTelemetryBridge
 from .commands import format_tokens_markdown, handle_tokens_command, register_token_command
 from .compaction import CacheAwareContextEngine
 from .config import TelemetryConfig
+from .dispatch_pairing import describe as describe_dispatch_pairing
+from .dispatch_pairing import health_row as dispatch_health_row
+from .dispatch_pairing import pair_dispatches, pair_ledger_file
 from .escalation import TaskEscalationTracker
 from .ledger import TelemetryLedger, TokenUsage, normalize_usage
 from .loop_guard import ToolLoopGuard
