@@ -196,15 +196,26 @@ class UnmatchedDispatchStaysVisible(unittest.TestCase):
         self.assertEqual(result["lost"], 0)
         self.assertIn("still in flight", result["detail"])
 
-    def test_a_lost_dispatch_is_still_visible_after_a_partial_acknowledgement(self) -> None:
+    def test_a_legacy_count_only_ack_is_history_and_closes_nothing(self) -> None:
+        """A count says HOW MANY were approved, never WHICH. It cannot retire a dispatch.
+
+        The old code subtracted the count from the open set, so a single historical approval could
+        hide a later, never-approved loss and report `open_lost` at zero while `open_lost_ids` was
+        still populated — which also suppressed the remedy for the live gap.
+        """
         rows = [_start(CHILD, 4 * 3600), _start(CHILD_TWO, 4 * 3600),
                 {"event": "dispatch_reconciled", "silent_count": 1}]
         result = pair_dispatches(rows)
         self.assertEqual(result["lost"], 2)
-        self.assertEqual(result["acked"], 1)
-        self.assertEqual(result["open_lost"], 1,
-                         "one acknowledgement retires ONE dispatch, not the whole gap")
+        self.assertEqual(result["acked"], 0, "a count names no dispatch, so it closes none")
+        self.assertEqual(result["legacy_acknowledged"], 1, "the count is still reported as history")
+        self.assertEqual(result["open_lost"], 2,
+                         "an old count must not be a transferable credit against a newer loss")
+        self.assertEqual(result["open_lost_ids"], sorted([CHILD, CHILD_TWO]))
+        self.assertEqual(result["open_lost"], len(result["open_lost_ids"]),
+                         "the count and the ids must come from the same set")
         self.assertFalse(result["ok"])
+        self.assertIn("historical count-only acknowledgement", result["detail"])
 
 
 class AcknowledgementsAreBoundToIds(unittest.TestCase):

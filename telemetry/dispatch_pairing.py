@@ -36,6 +36,14 @@ WHAT IS DELIBERATELY NOT PAIRED
     This module never mutates a row and never drops one. Every bucket it returns is a count of
     rows that are still in the ledger.
 
+    ACKNOWLEDGEMENTS BIND TO IDS, NEVER TO A COUNT. An operator can close a gap only by naming the
+    dispatches they were shown (``dispatch_ids``); the named ids are intersected with the losses
+    recomputed RIGHT NOW, so a stale action closes nothing new. The older ``silent_count`` rows are
+    retained as HISTORICAL TELEMETRY and are reported separately (``legacy_acknowledged``): a count
+    says how many were approved, never which, so subtracting it from the open set let an old
+    acknowledgement retire a later, never-approved dispatch — and could report zero open losses
+    while naming open ids, suppressing the remedy for a live gap.
+
     ONE KNOWN SOURCE OF NOISE, stated rather than papered over: if a child's own session is
     ROTATED mid-run (a compression), its stop arrives with the rotated id, so the pre-rotation start
     reads as lost and the stop reads as an orphan. Both rows are real and both stay visible; the
@@ -151,7 +159,7 @@ def pair_dispatches(
     unidentified_starts = 0
     stops: list[tuple[str, int]] = []         # (id or "", ordinal) in ledger order
     ack_ids: set[str] = set()
-    legacy_acked = 0
+    legacy_acked = 0                          # HISTORICAL ONLY — never closes a dispatch
 
     for index, row in enumerate(rows):
         if not isinstance(row, Mapping):
@@ -175,8 +183,13 @@ def pair_dispatches(
             # ID-BOUND acks are the only form that can be revalidated: replaying the ids against
             # the CURRENT pairing closes exactly the dispatches the operator saw, and a dispatch
             # that reported back since then is not in `lost` at all, so a stale action cannot
-            # acknowledge a different, newer loss. A legacy `silent_count` row is grandfathered as
-            # an unattributable count; it is never written by the remedy any more.
+            # acknowledge a different, newer loss.
+            #
+            # A legacy `silent_count` row is HISTORICAL TELEMETRY ONLY. It names no dispatch, so it
+            # can never close one: subtracting it from the open set let an old count retire a
+            # later, never-approved loss and left `open_lost` at zero while `open_lost_ids` was
+            # still non-empty, which suppressed the remedy for a live gap. The count is reported
+            # beside the open set, never folded into it.
             raw_ids = row.get("dispatch_ids")
             if isinstance(raw_ids, str):
                 raw_ids = [raw_ids]
@@ -223,14 +236,14 @@ def pair_dispatches(
             lost_ids.add(identifier)
 
     lost = len(lost_ids)
-    # ID-bound acknowledgements close only the dispatches that are STILL lost AND named. A
-    # completed dispatch is not in lost_ids, so an ack that referenced it closes nothing — which
-    # is what stops a stale action from acknowledging a different, newer loss.
+    # BOTH the count and the ids come from ONE set: the dispatches that started a turn, are past
+    # the grace window, and were not explicitly acknowledged BY ID. A legacy count-only ack cannot
+    # appear here — it identifies nothing, so it can retire nothing — which is what keeps
+    # `open_lost` and `open_lost_ids` in agreement and the remedy offered for every open id.
     acknowledged_ids = sorted(lost_ids & ack_ids)
     open_ids = lost_ids - ack_ids
-    legacy_closed = min(len(open_ids), legacy_acked)
-    open_lost = max(0, len(open_ids) - legacy_acked)
-    acked = len(acknowledged_ids) + legacy_closed
+    open_lost = len(open_ids)
+    acked = len(acknowledged_ids)
     identified = len(starts)
     result: dict[str, Any] = {
         "basis": ("dispatch_start.dispatch_id == subagent_stop.dispatch_id "
@@ -252,7 +265,12 @@ def pair_dispatches(
         "acknowledged_ids": acknowledged_ids,
         "open_lost_ids": sorted(open_ids),
         "open_lost": open_lost,
+        # Dispatches closed by an ack that NAMED them, and — separately — the number of
+        # pre-id-bound, count-only acknowledgements found in the ledger. The second number is
+        # history: it is reported so an operator can see it, and it is deliberately not subtracted
+        # from anything, because it cannot say WHICH dispatch it approved.
         "acked": acked,
+        "legacy_acknowledged": legacy_acked,
         "orphan_stops": orphan_stops,
         "unattributed_stops": unattributed_stops,
         "unidentified_starts": unidentified_starts,
@@ -285,6 +303,11 @@ def describe(result: Mapping[str, Any]) -> str:
         extra.append(f"{int(result['in_flight'])} still in flight")
     if int(result.get("acked") or 0):
         extra.append(f"{int(result['acked'])} acknowledged")
+    if int(result.get("legacy_acknowledged") or 0):
+        # Said in the same breath as the open count so it cannot be read as a credit: these rows
+        # acknowledge a NUMBER, not any dispatch, and retire nothing.
+        extra.append(f"{int(result['legacy_acknowledged'])} historical count-only acknowledgement(s) "
+                     f"(no dispatch named, nothing closed)")
     if int(result.get("orphan_stops") or 0):
         extra.append(f"{int(result['orphan_stops'])} stop(s) with no dispatch")
     if int(result.get("unattributed_stops") or 0):
@@ -315,7 +338,8 @@ def health_row(result: Mapping[str, Any], *, check_id: str = "dispatch_matches_s
         "detail": str(result.get("detail") or ""),
         "counts": {
             key: result.get(key) for key in (
-                "denominator_n", "matched", "in_flight", "open_lost", "orphan_stops",
+                "denominator_n", "matched", "in_flight", "open_lost", "acked",
+                "legacy_acknowledged", "orphan_stops",
                 "unattributed_stops", "decisions", "decisions_without_dispatch",
             )
         },

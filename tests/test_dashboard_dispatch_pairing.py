@@ -178,17 +178,48 @@ class OverdueStartIsJudged(_PersistedLedger):
                          "the acknowledgement must not have retired the new loss")
 
     def test_a_stale_ack_acknowledges_only_the_ids_still_overdue(self) -> None:
-        """A mixed payload closes the ids still open and reports the ones that changed."""
-        self.store.append_ledger("dispatch_start", dispatch_id="gone-child", ts=_iso(4 * 3600))
-        self.store.append_ledger("dispatch_start", dispatch_id="open-child", ts=_iso(4 * 3600))
-        remedy = agg.apply_remedy(
-            "reconcile_silent_dispatch",
-            {"dispatch_ids": ["gone-child", "open-child"], "count": 2},
+        """PARTIAL ACCEPTANCE: two ids displayed, one completes, the write persists ONLY the other.
+
+        The previous version of this test submitted two ids that were both still overdue, so it
+        never exercised the refusal path at all — a write that silently dropped the still-overdue
+        id would have passed it.
+        """
+        self.store.append_ledger("dispatch_start", dispatch_id="pair-a", ts=_iso(4 * 3600))
+        self.store.append_ledger("dispatch_start", dispatch_id="pair-b", ts=_iso(4 * 3600))
+        shown = self.check()["action"]["payload"]
+        self.assertEqual(shown["dispatch_ids"], ["pair-a", "pair-b"],
+                         "the action is rendered for the two overdue dispatches")
+        self.assertEqual(shown["count"], 2)
+
+        # ONE of the two reports back after the action was rendered...
+        self.runtime.on_subagent_stop(
+            child_session_id="pair-a", parent_session_id="local-parent",
+            child_status="completed", child_role="scout", duration_ms=1000,
         )
-        # Both are still overdue here; the point is that the write persists exactly them.
+        # ...and an UNRELATED dispatch goes overdue. It was not in the action and must stay open.
+        self.store.append_ledger("dispatch_start", dispatch_id="pair-c", ts=_iso(4 * 3600))
+
+        remedy = agg.apply_remedy("reconcile_silent_dispatch", shown)
         self.assertTrue(remedy.get("ok"), remedy)
-        self.assertEqual(remedy["dispatch_ids"], ["gone-child", "open-child"])
-        self.assertEqual(remedy["still_overdue"], [])
+        self.assertEqual(remedy["dispatch_ids"], ["pair-b"],
+                         "the write must persist exactly the still-overdue id")
+        self.assertEqual([r["dispatch_id"] for r in remedy["refused"]], ["pair-a"])
+        self.assertIn("reported back", remedy["refused"][0]["reason"])
+        self.assertEqual(remedy["still_overdue"], ["pair-c"],
+                         "the id that was never submitted stays open and is reported as such")
+        self.assertEqual(remedy["count"], 1)
+
+        # The PERSISTED row names only the accepted id — no count that could be replayed as credit.
+        ack_rows = [r for r in agg.read_ledger() if r.get("event") == "dispatch_reconciled"]
+        self.assertEqual(len(ack_rows), 1, ack_rows)
+        self.assertEqual(ack_rows[0]["dispatch_ids"], ["pair-b"])
+        self.assertNotIn("silent_count", ack_rows[0],
+                         "the remedy must never write a count-only acknowledgement")
+
+        after = self.check()
+        self.assertFalse(after["ok"], after)
+        self.assertEqual(after["action"]["payload"]["dispatch_ids"], ["pair-c"],
+                         "only the never-submitted loss remains open")
 
     def test_a_young_unmatched_start_is_in_flight_not_lost(self) -> None:
         self.first_turn()
@@ -202,6 +233,36 @@ class OverdueStartIsJudged(_PersistedLedger):
         self.assertIn("stop(s) with no dispatch", check["detail"])
         self.assertIsNone(check["action"],
                           "an orphan stop is not a lost dispatch, so there is nothing to acknowledge")
+
+
+class ACountOnlyAckIsHistory(_PersistedLedger):
+    """An old `silent_count` acknowledgement must never act as a transferable credit."""
+
+    def test_a_legacy_count_cannot_hide_a_newer_identified_loss(self) -> None:
+        # The old approval, written before ids existed: it names no dispatch.
+        self.store.append_ledger("dispatch_reconciled", silent_count=1,
+                                 reason="reconciled before ids were recorded")
+        # A LATER dispatch starts and never reports back.
+        self.store.append_ledger("dispatch_start", dispatch_id="later-child", ts=_iso(4 * 3600))
+
+        check = self.check()
+        # The historical count is reported, and it retires nothing: the newer loss is still open,
+        # counted, named, and therefore actionable. The old code subtracted the count from the open
+        # set and reported 0 open losses while this very id was still listed.
+        self.assertFalse(check["ok"], check)
+        self.assertIn("1 never reported back", check["detail"])
+        self.assertIn("historical count-only acknowledgement", check["detail"])
+        self.assertIsNotNone(check["action"], "an unresolved loss must keep its remedy")
+        self.assertEqual(check["action"]["payload"]["dispatch_ids"], ["later-child"])
+        self.assertEqual(check["action"]["payload"]["count"], 1,
+                         "the count offered to the operator must equal the ids offered with it")
+
+        remedy = agg.apply_remedy("reconcile_silent_dispatch", check["action"]["payload"])
+        self.assertTrue(remedy.get("ok"), remedy)
+        self.assertEqual(remedy["dispatch_ids"], ["later-child"])
+        after = self.check()
+        self.assertTrue(after["ok"], after)
+        self.assertIsNone(after["action"])
 
 
 class LegacyDataIsNotJudged(_PersistedLedger):
@@ -221,12 +282,13 @@ class LegacyDataIsNotJudged(_PersistedLedger):
         self.assertIn("nothing judged", check["detail"])
         self.assertIn("2 stop(s) with no id", check["detail"])
 
-        # It increments NEITHER passed NOR contradicted, and does not make health fail.
+        # It increments NEITHER demonstrated NOR contradicted, and does not make health fail.
         self.assertEqual(health["failed"], 0, "legacy-only data is not a contradiction")
+        self.assertEqual(health["contradicted"], health["advisory_contradictions"] + health["failed"])
         self.assertGreaterEqual(health["unverified"], 1)
         self.assertTrue(health["ok"])
-        passed = sum(1 for c in health["checks"] if c["verdict"] == "passed")
-        self.assertEqual(health["passed"], passed)
+        demonstrated = sum(1 for c in health["checks"] if c["verdict"] == "demonstrated")
+        self.assertEqual(health["passed"], demonstrated)
 
     def test_the_remedy_on_legacy_data_acknowledges_nothing(self) -> None:
         self.store.append_ledger("route", alias="qwen4", model="qwen4-35b-a3b-4")

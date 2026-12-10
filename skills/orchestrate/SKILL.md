@@ -42,11 +42,15 @@ The text-only aliases in the shipped table (Flint 1.1, Solar Mini 4.5, Beam 1.0 
 
 ## Subagents: shell is opt-in
 
-On a host revision that carries per-task `allow_shell`, a delegated child runs with **no `terminal` and no
-`execute_code`** unless its task declares `allow_shell: true`; the default is `false` and the host removes
-the shell toolsets plus `process_manage` / browser / desktop command runners. **Scope:** the removal is
-verified on this host for `terminal` and `execute_code`; the by-name siblings come from the host's own deny
-list and are NOT individually observed, so do not quote them as established. That is deliberate — children
+On a host revision that carries per-task `allow_shell`, a delegated child is **expected to run with no
+`terminal` and no `execute_code`** unless its task declares `allow_shell: true`; the default is `false` and
+the host is documented to remove the shell toolsets plus `process_manage` / browser / desktop command
+runners. **Scope, at the strength the evidence supports:** that removal is the host's documented behaviour
+on the revision whose source was read — it is **not** an observation of a running child here. No child's
+registered tool list and no call trace were obtained, so the EFFECTIVE observation and the CONTROL PAIR are
+**UNVERIFIED**; `INTEGRATION.md` §5.1–§5.2 records exactly what was run (two source checks plus a
+resolver-level probe) and how to run the rest. The by-name siblings come from the host's own deny list and
+are NOT individually observed, so do not quote them as observed. That is deliberate — children
 once answered a broken `vision_analyze` by opening `execute_code`, reading keys from `auth.json` / `.env` and POSTing
 raw HTTP to providers nobody had configured. So write briefs to that boundary: state the exact file
 edits and the proof command for the parent to run, or set `allow_shell: true` on the task that must run

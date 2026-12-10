@@ -169,11 +169,15 @@ hermes plugins doctor   "<plugins>/orchestrate" --ci
   `judge_check` call it directly and never through the subagent spawner; a single-shot entry is refused
   as a child on its own `single_shot` capability, not because it is the judge. An unknown name raises
   and lists every available alias.
-- **Subagents get no shell unless the task grants it — where the host carries the grant.**
-  `delegate_task` children run without `terminal` / `execute_code` unless their task declares
-  `allow_shell: true` (the default is `false`); the refusal names `allow_shell`. **This behaviour is
+- **Subagents get no shell unless the task grants it — on a host that carries the grant (expected
+  behaviour).** On such a host
+  a `delegate_task` child is **expected** to run without `terminal` / `execute_code` unless its task
+  declares `allow_shell: true` (the default is `false`), with the refusal naming `allow_shell`. That is
+  the documented behaviour of the installed host, **not an observation made of a running child here**: no
+  child's registered tool list or call trace was obtained, so the effective observation and the control
+  pair remain UNVERIFIED (§5.2). **This behaviour is
   implemented in the installed host, not in this plugin; §5 is the preflight that tells you whether your
-  host has it, at which assurance step you actually verified it, and what protects a child if it does not.**
+  host has it, which assurance step you actually ran, and what protects a child if it does not.**
   As a secondary tripwire the plugin's
   `pre_tool_call` egress guard
   refuses a code/shell call whose command string references `auth.json` / `.env` or a known/configured
@@ -194,19 +198,24 @@ in this repo can change that, so this document must not claim it as a plugin gua
 
 There are two host classes, and the assurance is **per tool name**, not per host:
 
-| Host you have | A `delegate_task` child can | Verified names | What protects you |
+| Host you have | A `delegate_task` child is expected to | Names in scope | What protects you |
 |---|---|---|---|
-| Carries per-task `allow_shell` | Have the shell toolsets removed from the tools it would otherwise inherit, unless the task sets `allow_shell: true`; a denied call fails naming `allow_shell` | **`terminal`, `execute_code` only** — see §5.1 | The host's toolset removal — the real control — plus the egress guard as a tripwire |
+| Carries per-task `allow_shell` | Have the shell toolsets removed from the tools it would otherwise inherit, unless the task sets `allow_shell: true`; a denied call is expected to fail naming `allow_shell` | **`terminal`, `execute_code` only** — see §5.1 | The host's toolset removal — the real control — plus the egress guard as a tripwire |
 | Does not | Inherit the parent's toolsets, so it **can** run commands | not applicable | Only the plugin's `pre_tool_call` egress guard — **command-string scoped, not a sandbox** — plus host-level credential isolation |
 
-### 5.1 The two names this section claims, and the names it only declares
+### 5.1 The two names in scope, and the names this section only declares
 
-The protection documented here is established for **`terminal` and `execute_code`** on one verified host
-revision (§5.2 B). Everything else is **declared, not verified**:
+The denial is **expected** for **`terminal` and `execute_code`** on a host revision that carries the
+per-task grant. It is **not verified on a running child here**: §5.2 records what was actually run —
+step 1 (source inspection) plus a resolution-level probe — and states that the EFFECTIVE observation
+(step 2) and the CONTROL PAIR (step 3) were **NOT run**. So treat the denial as the documented
+behaviour of this host class and treat its effective presence as **UNVERIFIED until you run and record
+steps 2–3 yourself**. Everything else is **declared, not observed**:
 
 - `process_manage`, `browser_exec` and `computer_use` are in the host's `SHELL_EQUIVALENT_TOOLS` and appear
-  in the deny set `agent_tool_drops` computes for a shell-denied child, which §5.2 B observed on this host.
-  That is the host's *intention*, one step short of a child's registered tool list, so it is not claimed.
+  in the deny set `agent_tool_drops` computes for a shell-denied child, which §5.2 B computed for a
+  stand-in parent on this host. That is the host's *intention* at resolver level — one step short of a
+  child's registered tool list — so it is not claimed.
 - MCP command runners are matched by NAME SUFFIX (`run_code`, `execute_code`, `run_command`, …) against the
   tools actually registered at load/refresh. A registered runner outside those suffixes is not matched, and
   none of the matches was observed.
@@ -278,6 +287,11 @@ covered by having been listed beside them.
 install `C:\Users\rbf70\AppData\Local\hermes\hermes-agent`:** the two grep checks below (step 1), and a
 resolution-level probe (between steps 1 and 2, see the caveat). No spawned child's registered tool list and
 no call trace were obtained, so **this document's own evidence stops at a resolution-level observation**.
+Concretely: step 1 ran, the probe ran, and **step 2 (EFFECTIVE) and step 3 (CONTROL PAIR) were NOT RUN —
+they are UNVERIFIED on this record, not passed.** What is supported is that the code path that strips the
+shell toolsets EXISTS on this revision and that the resolver strips `terminal` and `execute_code` when the
+task does not grant them; that is a resolver-level observation of intent-in-code, not a spawned child's
+registered toolset.
 
 | Run | Result |
 |---|---|
@@ -289,7 +303,8 @@ no call trace were obtained, so **this document's own evidence stops at a resolu
 **Caveat on that probe, stated so it is not read as step 2.** It executed the host's own resolver and drop
 function on this revision. That is stronger than a string and weaker than a registration: it shows what the
 resolver *computes* for a stand-in parent, not what a spawned child *registered*. It is therefore not used
-to widen the claimed names — `process_manage`, `browser_exec` and `computer_use` remain declared (§5.1).
+to widen the claimed names — `process_manage`, `browser_exec` and `computer_use` remain declared (§5.1) —
+and it does not stand in for step 2 or step 3, both of which remain UNVERIFIED here.
 
 #### C. Step 3 — control pair: the two children must DIFFER
 

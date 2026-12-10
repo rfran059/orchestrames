@@ -466,6 +466,67 @@ def data_dir() -> Path:
 
 
 _SIBLING_MODULES: dict[str, Any] = {}
+_PLUGIN_MODULES: dict[str, Any] = {}
+
+
+def _plugin_module(relative: str) -> Any:
+    """A module from the PLUGIN ROOT, however this file was loaded.
+
+    ``relative`` is a path from the plugin directory — ``"settings"``,
+    ``"telemetry/dispatch_pairing"``. Three attempts, in order:
+
+      1. the package-relative import (this file loaded as ``orchestrate.dashboard._aggregate``);
+      2. the absolute import (the suite runs with the plugins dir on ``sys.path``, so
+         ``orchestrate`` is importable even though this file may not be in the package);
+      3. loading ``<plugin>/<relative>.py`` by FILE PATH — the host's standalone load, where
+         neither package context exists.
+
+    Branch 3 is not a nicety. Without it a bare ``from orchestrate.settings import ...`` inside a
+    REQUEST handler works under the test suite and raises ``ModuleNotFoundError`` in the running
+    plugin, so every Config-page call 500s and the page looks like it vanished. Imports of plugin
+    modules must never depend on how the host arranged ``sys.path``.
+    """
+    cached = _PLUGIN_MODULES.get(relative)
+    if cached is not None:
+        return cached
+
+    import importlib
+
+    if __package__:
+        # `__package__` is the DASHBOARD package when the host imports this as
+        # `orchestrate.dashboard._aggregate`, so try the parent package too: the modules we want
+        # live at the plugin root, not beside this file.
+        for pkg in dict.fromkeys((__package__, __package__.rpartition(".")[0])):
+            if not pkg:
+                continue
+            try:
+                module = importlib.import_module("." + relative.replace("/", "."), pkg)
+                _PLUGIN_MODULES[relative] = module
+                return module
+            except Exception:
+                continue
+    try:
+        module = importlib.import_module("orchestrate." + relative.replace("/", "."))
+        _PLUGIN_MODULES[relative] = module
+        return module
+    except Exception:
+        pass
+
+    import importlib.util
+
+    path = Path(__file__).resolve().parent.parent / f"{relative}.py"
+    spec = importlib.util.spec_from_file_location(
+        "_orchestrate_plugin_" + relative.replace("/", "_"), path
+    )
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load {relative} from {path}")
+    module = importlib.util.module_from_spec(spec)
+    # Registered BEFORE exec: `dataclasses` resolves a module's annotations through
+    # `sys.modules[cls.__module__]`, and `settings.py` defines dataclasses at import time.
+    sys.modules.setdefault(spec.name, module)
+    spec.loader.exec_module(module)
+    _PLUGIN_MODULES[relative] = module
+    return module
 
 
 def _load_sibling_module(name: str) -> Any:
@@ -495,28 +556,10 @@ def _pairing_module() -> Any:
 
     The health check and its remedy must BOTH read their numbers from this one implementation: the
     old `routed - stops - acknowledged` subtraction was the phantom-gap the operator kept seeing.
-    Loaded defensively because the dashboard is also imported standalone by the render harness,
-    where the package-relative import has no package to resolve.
+    Resolved through `_plugin_module`, which falls back to loading the file by path because the
+    dashboard is also imported standalone by the host, where no package context exists.
     """
-    try:
-        from ..telemetry import dispatch_pairing  # type: ignore[import-not-found]
-        return dispatch_pairing
-    except ImportError:
-        pass
-    try:
-        from orchestrate.telemetry import dispatch_pairing  # type: ignore
-        return dispatch_pairing
-    except ImportError:
-        pass
-    import importlib.util
-
-    path = Path(__file__).resolve().parent.parent / "telemetry" / "dispatch_pairing.py"
-    spec = importlib.util.spec_from_file_location("_orchestrate_dash_pairing", path)
-    if spec is None or spec.loader is None:
-        raise ImportError(f"cannot load dispatch_pairing from {path}")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return _plugin_module("telemetry/dispatch_pairing")
 
 
 def _usage_store() -> Any:
@@ -691,16 +734,16 @@ def _alias_table(block: Mapping[str, Any]) -> tuple[str, list[dict[str, Any]]]:
            else ("tiers" if isinstance(block.get("tiers"), list) and block.get("tiers")
                  else "aliases"))
     entries = [dict(t) for t in (block.get(key) or []) if isinstance(t, Mapping)]
-    try:
+    module = _settings_module()
+    if module is not None:
         try:
-            from ..settings import effective_alias_entries  # type: ignore[import-not-found]
-        except ImportError:  # the test suite / dashboard can load this module standalone
-            from orchestrate.settings import effective_alias_entries  # type: ignore
-        entries = effective_alias_entries(entries, judge_alias=block.get("judge_alias"))
-    except Exception:
-        # The rule is not optional in the app (settings always imports); if it somehow cannot be
-        # loaded, fall back to the file's own entries rather than inventing a judge.
-        pass
+            entries = module.effective_alias_entries(
+                entries, judge_alias=block.get("judge_alias")
+            )
+        except Exception:
+            # The rule is not optional in the app (settings always imports); if it somehow cannot be
+            # applied, fall back to the file's own entries rather than inventing a judge.
+            pass
     return key, entries
 
 
@@ -731,12 +774,14 @@ def _write_alias_targets(key: str, value: Any) -> set[str]:
 
 def _default_judge_entry() -> dict[str, Any]:
     """The shipped judge alias entry, plus the display fields older payloads read."""
-    try:
-        from ..settings import SOL_JUDGE_ALIAS
-    except ImportError:  # the test suite / dashboard can load this module standalone
-        from orchestrate.settings import SOL_JUDGE_ALIAS  # type: ignore
+    module = _settings_module()
+    if module is None or not hasattr(module, "SOL_JUDGE_ALIAS"):
+        # The file-path branch of `_settings_module` makes this unreachable for a shipped plugin;
+        # if it ever happens the config table is unreadable, and silently inventing a judge would
+        # hide that from the operator. Say so instead.
+        raise ImportError("orchestrate.settings is unavailable: cannot resolve the shipped judge")
 
-    row = dict(SOL_JUDGE_ALIAS)
+    row = dict(module.SOL_JUDGE_ALIAS)
     row.setdefault("trust_supports_vision", bool(row.get("supports_vision")))
     row.setdefault("allowance_unit", "plan")
     row.setdefault("paid", normalize_billing(row.get("billing")) not in UNMETERED_CLASSES)
@@ -893,19 +938,14 @@ def _settings_module() -> Any:
     """The plugin's `settings` module, however this file was loaded.
 
     This module is imported both as `orchestrate.dashboard._aggregate` and standalone by absolute
-    path (no package parent), so the relative import is tried first and the absolute one second.
+    path (no package parent). `_plugin_module` covers the third case — neither package context —
+    by loading `settings.py` from disk, which is what the host's load mode needs and what a bare
+    `orchestrate.settings` import could not do.
     """
     try:
-        from .. import settings as _settings  # type: ignore[import-not-found]
-
-        return _settings
+        return _plugin_module("settings")
     except Exception:
-        try:
-            from orchestrate import settings as _settings  # type: ignore[import-not-found]
-
-            return _settings
-        except Exception:
-            return None
+        return None
 
 
 def _served_models_from_endpoint(url: str) -> list[str]:
@@ -1561,16 +1601,15 @@ def _strict_bool(raw: Any) -> tuple[bool | None, str]:
 def _legacy_key_for(new_key: str) -> str:
     """The pre-rename config key that *new_key* replaced, or "" — read from settings' own table.
 
-    Imported lazily and defensively because this module is also loaded standalone by the render
-    harness, where a package-relative import fails. A migration that guesses its own key names is a
-    migration that silently does nothing.
+    Imported through `_settings_module`, which resolves the module by file path when this file is
+    loaded standalone (the host's load mode) and no package context exists. A migration that
+    guesses its own key names is a migration that silently does nothing.
     """
+    module = _settings_module()
+    if module is None:
+        return ""
     try:
-        try:
-            from ..settings import LEGACY_KEY_RENAMES  # type: ignore[import-not-found]
-        except Exception:
-            from orchestrate.settings import LEGACY_KEY_RENAMES  # type: ignore[import-not-found]
-        for old, new in dict(LEGACY_KEY_RENAMES).items():
+        for old, new in dict(getattr(module, "LEGACY_KEY_RENAMES", {}) or {}).items():
             if new == new_key:
                 return str(old)
     except Exception:
@@ -1755,10 +1794,14 @@ def apply_setting(key: str, value: Any,
             # `judge_route()` resolves through (`settings.judge_seed_applies`) — never a blind
             # `| {"sol"}`: accepting a name the runtime would not resolve turned a typo into a gate
             # that fails at review time, and re-accepting a DELETED judge made removal impossible.
-            try:
-                from ..settings import canonical_alias
-            except ImportError:  # standalone load (tests)
-                from orchestrate.settings import canonical_alias  # type: ignore
+            # Resolved via `_settings_module` so this validation also works when the dashboard was
+            # loaded standalone by the host (where a bare `orchestrate.*` import raises).
+            _settings_mod = _settings_module()
+            if _settings_mod is None:
+                return {"ok": False,
+                        "error": ("cannot validate judge_alias: the plugin's settings module is "
+                                  "unavailable in this process")}
+            canonical_alias = _settings_mod.canonical_alias
 
             text = str(value or "").strip()
             available = {str(n) for n in alias_names}
@@ -3971,16 +4014,20 @@ def _health(settings: Mapping[str, Any], budget: Mapping[str, Any],
     def add(check_id: str, label: str, ok: bool, detail: str,
             advisory: bool = False, why: str = "", fix: str = "",
             action: dict[str, Any] | None = None, unverified: bool = False) -> None:
-        """Record one invariant.
+        """Record one invariant under ONE outcome vocabulary: demonstrated / contradicted / unverified.
 
-        ``advisory`` marks a check that reports a fact without failing health — a small ledger or an
-        unconfigured alias list is not a defect, so it must not raise an error banner that implies
-        something is broken.
+        The verdict is an explicit field so no consumer has to infer it from a pair of booleans:
 
-        ``unverified`` is a THIRD outcome, not a soft failure: the data needed to judge the claim
-        was absent (legacy rows with no ids, an unreachable catalogue), so the check neither passed
-        nor was contradicted. It is recorded as ``ok: null`` with ``verdict: "unverified"``, so a
-        consumer cannot read the row as a contradiction (``ok: false``) or as a pass (``ok: true``).
+        * ``ok: true``        -> ``verdict: "demonstrated"`` (the claim was examined and held)
+        * ``ok: false``       -> ``verdict: "contradicted"`` (examined and failed)
+        * ``unverified: true`` -> ``verdict: "unverified"`` with ``ok: null`` — the data needed to
+          judge the claim was absent (legacy rows with no ids, an unreachable catalogue), so the
+          check neither passed nor was contradicted.
+
+        ``advisory`` is a SEPARATE boolean describing the CHECK, not a fourth outcome: an advisory
+        check still gets demonstrated/contradicted/unverified, and the flag only decides whether a
+        contradiction BLOCKS health. Folding "advisory" into the verdict (as the old code did) lost
+        the contradiction from the totals entirely — an advisory failure simply vanished.
 
         ``why`` explains the consequence in plain language and ``fix`` says what to do about it.
         Both only render when the check is not green, so a passing panel stays terse. ``action``
@@ -3990,18 +4037,20 @@ def _health(settings: Mapping[str, Any], budget: Mapping[str, Any],
             verdict = "unverified"
             ok_value: bool | None = None
         elif ok:
-            verdict = "passed"
+            verdict = "demonstrated"
             ok_value = True
-        elif advisory:
-            verdict = "advisory"
-            ok_value = False
         else:
             verdict = "contradicted"
             ok_value = False
+        blocking = verdict == "contradicted" and not advisory
         checks.append({
             "id": check_id, "label": label, "ok": ok_value,
             "verdict": verdict,
-            "detail": detail, "advisory": bool(advisory) or unverified,
+            "detail": detail,
+            # Advisory is independent of the outcome and never softens a DEMONSTRATION; it only
+            # says this contradiction is reported, not blocking.
+            "advisory": bool(advisory),
+            "blocking": blocking,
             "why": why, "fix": fix, "action": action,
         })
 
@@ -4440,23 +4489,35 @@ def _health(settings: Mapping[str, Any], budget: Mapping[str, Any],
              "so effective capacity is lower than the model list."),
         fix="Re-enable a route on the Config page if you need the capacity back.")
 
-    # FOUR OUTCOMES, COUNTED SEPARATELY. `ok: false` on a row is a CONTRADICTION (the claim was
-    # examined and failed); advisory denies only that it blocks, and unverified means the claim was
-    # never examined at all. Folding unverified rows into `failed` (or into `passed`) is how a
-    # ledger nobody could pair read as a defect on one screen and a green board on another.
-    verdicts = Counter(str(c.get("verdict") or "") for c in checks)
-    contradicted = verdicts.get("contradicted", 0)
+    # TOTALS, per VERDICT. Every contradiction counts as a contradiction, advisory or not — an
+    # advisory contradiction is still a claim that failed to hold, and dropping it from the summary
+    # (the old `verdict: "advisory"` did exactly that) hid real failures. What `advisory` changes is
+    # BLOCKING: only a non-advisory contradiction turns the board amber or red. `ok: null`
+    # (unverified) is counted in neither `contradicted` nor `demonstrated`.
+    verdict_totals = Counter(str(c.get("verdict") or "") for c in checks)
+    demonstrated_n = verdict_totals.get("demonstrated", 0)
+    contradicted_n = verdict_totals.get("contradicted", 0)
+    unverified_n = verdict_totals.get("unverified", 0)
+    blocking_n = sum(1 for c in checks if c.get("blocking"))
+    advisory_contradicted_n = contradicted_n - blocking_n
     return {
         "checks": checks,
-        "passed": verdicts.get("passed", 0),
-        # Keep `failed` as the count of CONTRADICTED checks so existing consumers keep their
-        # meaning; the explicit keys below make the other two outcomes available.
-        "failed": contradicted,
-        "contradicted": contradicted,
-        "unverified": verdicts.get("unverified", 0),
-        "advisory": verdicts.get("advisory", 0),
-        "ok": contradicted == 0,
-        "status": "ok" if not contradicted else ("warn" if contradicted <= 2 else "fail"),
+        # The three outcomes, counted. `passed` and `failed` are kept as the historical names
+        # consumers already read: passed == demonstrated, failed == BLOCKING contradictions.
+        "verdict_totals": {
+            "demonstrated": demonstrated_n,
+            "contradicted": contradicted_n,
+            "unverified": unverified_n,
+        },
+        "demonstrated": demonstrated_n,
+        "passed": demonstrated_n,
+        "contradicted": contradicted_n,
+        "advisory_contradictions": advisory_contradicted_n,
+        "blocking_contradictions": blocking_n,
+        "failed": blocking_n,
+        "unverified": unverified_n,
+        "ok": blocking_n == 0,
+        "status": "ok" if not blocking_n else ("warn" if blocking_n <= 2 else "fail"),
     }
 
 
@@ -4759,8 +4820,9 @@ def _alerts(health: Mapping[str, Any], budget: Mapping[str, Any],
     """Conditions an operator should see without opening a specific tab."""
     alerts: list[dict[str, Any]] = []
 
-    failed = [c for c in (health.get("checks") or [])
-              if not c.get("ok") and not c.get("advisory")]
+    # Explicitly the BLOCKING rows: `ok` is null for an unverified check, and `not ok` would have
+    # drawn an error banner for a claim that was never examined.
+    failed = [c for c in (health.get("checks") or []) if c.get("blocking")]
     if failed:
         alerts.append({
             "level": "error",

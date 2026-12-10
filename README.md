@@ -269,16 +269,18 @@ docs start claiming otherwise.
 > The old tool names `sol_plan` / `sol_check` remain as **deprecated forwarding aliases** for
 > `judge_plan` / `judge_check`; new prompts and configs should use the judge names.
 
-## Subagents: no shell unless the task asks
+## Subagents: shell is opt-in (host behaviour, expected not observed)
 
-A delegated child gets **no `terminal` and no `execute_code`** unless its task declares
-`allow_shell: true`. That is the default (`false`), decided by the host — and only by a host revision
-that declares per-task `allow_shell` at all: the shell toolsets are removed
+A delegated child is **expected to get no `terminal` and no `execute_code`** unless its task declares
+`allow_shell: true`. That is the host's documented default (`false`), and only a host revision
+that declares per-task `allow_shell` at all behaves that way: the shell toolsets are removed
 from the child's enabled list and added to its disabled list, and shell-equivalent tools with harmless
-siblings (`process_manage`, `browser_exec`, `computer_use`) are dropped by name. **Which names are
-verified and which are only declared is stated in [`INTEGRATION.md` §5.1](INTEGRATION.md#51-the-two-names-this-section-claims-and-the-names-it-only-declares)** —
-the claimed protection is `terminal` and `execute_code`, and it is a claim about the host revision you
-actually checked. It exists because
+siblings (`process_manage`, `browser_exec`, `computer_use`) are dropped by name. **This is expected
+behaviour, not an observation of a running child here.** Which names are in scope and which are only
+declared is stated in [`INTEGRATION.md` §5.1](INTEGRATION.md#51-the-two-names-in-scope-and-the-names-this-section-only-declares)
+— the expected protection covers `terminal` and `execute_code`, the siblings are declared only, and the
+document says plainly that the EFFECTIVE observation and the CONTROL PAIR were never run and remain
+unverified. The default exists because
 subagents once hit a `vision_analyze` failure, opened `execute_code`, read keys out of `auth.json` /
 `.env` and POSTed raw HTTP straight to provider endpoints — six models the operator never configured,
 invisible to and unbilled by the router. A denied call is expected to fail with an error naming
@@ -350,7 +352,7 @@ the host-specific provider/endpoint corrections, and the smoke test.
 Standard library only, no network, no API keys:
 
 ```bash
-python -m unittest discover -s tests -q     # 1013 tests
+python -m unittest discover -s tests -q     # 1019 tests
 ```
 
 ## Layout
