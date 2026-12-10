@@ -1,5 +1,33 @@
 # Orchestrate — Request Ledger & Build Plan
 
+## Labels used in this record
+
+This record is published, so the vendor, product and model names it originally carried are replaced
+with the ROLE each one played. The mapping is recorded here ONCE and used identically everywhere below:
+a reader who needs label -> role reads this table and nothing else.
+
+| Label | Role |
+|---|---|
+| `model-L1` | the local runtime's default local seat: on-host endpoint, 262,144-token context, vision, no plugin cap |
+| `model-L2` | the local runtime's second seat: another worker on the same host, mutually exclusive with `model-L1` |
+| `model-M1` | the main provider's metred lead route: 1M context, vision; direct dispatches of it are capped at four |
+| `model-M2` | a monthly-cycled alias read independently by two surfaces — the row that once rendered `273/0` and read `0/1000` |
+| `model-M3` | the main provider's free 262k text-only alias, and the local runtime's offline fallback |
+| `model-M4` | the main provider's free 1M text-only alias, reserved for long-context (thinker-class) work |
+| `model-P1` | the local runtime's provider-qualified route instance, written `provider:model`; its bare family name does not confirm it |
+| the judge route | the separate single-shot judge seat that returns the verdicts (`judge_plan` / `judge_check`) |
+| the local runtime | the on-host inference endpoint serving `model-L1` and `model-L2`, one profile at a time |
+
+`model-M1`, `model-M3` and `model-M4` are all served by the same "main provider"; `model-L1`, `model-L2`
+and `model-P1` all sit on the local runtime. Nothing else about either provider is recorded here.
+
+**Only names were substituted.** Entry numbers, dates, what was required, what was rejected and why,
+the named tests that pin each claim, file paths and every status are unchanged; no entry was renumbered,
+merged, reordered or dropped. Quotations of the operator keep their wording apart from the names, and any
+sentence that could not survive the substitution carries an explicit `[paraphrased: ...]` marker. The
+byte-exact pre-genericisation originals are preserved outside this repository, with their sha256 recorded
+in the handover manifest beside them.
+
 ## Current status index
 
 **Read this screen first.** It is an INDEX, not history: every line below restates what an entry further
@@ -112,21 +140,21 @@ which is why this is stated as a git-pinned baseline rather than claimed as byte
 | R2 | Toolbar: request counter left of Tasks | `VERIFIED-MARKUP`, operator confirmed "requests show" |
 | R3 | Remove underscores from labels / tags | `VERIFIED-MARKUP`, operator confirmed |
 | R4 | Vision toggle shows broken text | `VERIFIED-MARKUP` (backend open) |
-| R5 | Remove `(sol)` from the judge label | `VERIFIED-MARKUP` |
+| R5 | Remove `(<judge alias>)` from the judge label | `VERIFIED-MARKUP` |
 | R6 | Combine Timeline and Gates | `VERIFIED-MARKUP` |
 | R7 | Blurred loading phase on first display | `VERIFIED-MARKUP` |
-| R8 | Config layout is clunky / redundant settings | `VERIFIED-MARKUP` — PASS CONDITION: the role/fallback lanes render as ONE horizontal chain with arrows (routing left-to-right, plus a Basalt-offline arrow), provider AND model are editable per row, vision/text is a clickable toggle, and the monthly-cap field is gone from Config (it lives in Budget). No per-row cap duplication remains |
-| R9 | Thin divider between Sol and DeepSeek usage | `VERIFIED-MARKUP` |
+| R8 | Config layout is clunky / redundant settings | `VERIFIED-MARKUP` — PASS CONDITION: the role/fallback lanes render as ONE horizontal chain with arrows (routing left-to-right, plus a local-runtime-offline arrow), provider AND model are editable per row, vision/text is a clickable toggle, and the monthly-cap field is gone from Config (it lives in Budget). No per-row cap duplication remains |
+| R9 | Thin divider between judge-route and main-provider usage | `VERIFIED-MARKUP` |
 | R10 | Routes must show even if never called | `VERIFIED-MARKUP` |
 | R11 | Billing must distinguish whose cap is whose | `VERIFIED-MARKUP` |
-| R12 | Endpoint owns context/model/parallelism | `VERIFIED-LIVE` **for the CONTEXT claim only** — `effective_context_length('qwen4') -> (262144,'endpoint')` read from the gateway. Model-ownership and parallelism are `BUILD` (not separately observed) |
+| R12 | Endpoint owns context/model/parallelism | `VERIFIED-LIVE` **for the CONTEXT claim only** — `effective_context_length('model-L1') -> (262144,'endpoint')` read from the gateway. Model-ownership and parallelism are `BUILD` (not separately observed) |
 | R13 | Plan file is integral, judge-approved | `VERIFIED-TEST` — approval binds to path + fingerprint (content-only for legacy pathless rows). Tests: a plan whose body changed after approval is NOT accepted; a DELETED governed plan is a VETO, not a silent skip; a truncated plan cannot be approved. Named proof: `tests/` plan-approval cases listed in R33/R31 |
 | R14 | Status line printed `null -> null` | `VERIFIED-MARKUP` (backend open) |
 | R15 | Cannot change a local alias model via Config | `VERIFIED-MARKUP` (backend open) |
-| R16a | Parallel ceiling for the LOCAL aliases (qwen4, swift) | `VERIFIED-TEST` — `tests/test_parallel_limit_enforced.py` proves the per-alias ceiling on the real admission path and qwen4/swift mutual exclusion. SCOPE: local aliases only — it says nothing about beam, flint, solar or deepseek |
-| R16b | A FIFTH direct deepseek dispatch is refused | `TODO` — NOT implemented. No source, no test, no live observation, so it is not `BUILD` and not `VERIFIED-TEST` |
+| R16a | Parallel ceiling for the LOCAL aliases (`model-L1`, `model-L2`) | `VERIFIED-TEST` — `tests/test_parallel_limit_enforced.py` proves the per-alias ceiling on the real admission path and `model-L1`/`model-L2` mutual exclusion. SCOPE: local aliases only — it says nothing about `model-M4`, `model-M3`, `model-M2` or `model-M1` |
+| R16b | A FIFTH direct `model-M1` dispatch is refused | `TODO` — NOT implemented. No source, no test, no live observation, so it is not `BUILD` and not `VERIFIED-TEST` |
 | R17 | Context must be dynamic per model | `VERIFIED-MARKUP` (backend open) |
-| R18 | Solar cap renders as "273/0" | `VERIFIED-TEST` — an uncapped alias renders `no cap`, never `273/0`. Test: the R18 no-cap aggregate case in `tests/test_orchestrate.py` (TestDashboardAggregate) |
+| R18 | `model-M2` cap renders as "273/0" | `VERIFIED-TEST` — an uncapped alias renders `no cap`, never `273/0`. Test: the R18 no-cap aggregate case in `tests/test_orchestrate.py` (TestDashboardAggregate) |
 | R19 | Glyph named in overview but absent from Config | `VERIFIED-MARKUP` |
 | R20 | Compression provider/model user-settable | `VERIFIED-MARKUP` (backend open) |
 | R21 | No separate fallback-judge listing | `VERIFIED-MARKUP` |
@@ -159,7 +187,7 @@ nothing.
 | `routes_fully_described` | each route carries provider, model, context and vision facts |
 | `disabled_routes` | a disabled route is skipped, not silently attempted |
 | `vision_not_on_text_only` | an image task is never dispatched to a text-only alias |
-| `local_aliases_are_exclusive` | qwen4 and swift are never held simultaneously |
+| `local_aliases_are_exclusive` | `model-L1` and `model-L2` are never held simultaneously |
 | `no_banned_local_profiles` | no banned local profile is served |
 | `no_banned_profile_resident` | a banned profile is not resident on the rig |
 | `local_models_served` | the endpoint serves the models the config claims |
@@ -251,7 +279,7 @@ than a vague admission:
 | `routes_fully_described` | a route missing provider; missing context; missing vision fact | each `contradicted` | yes |
 | `disabled_routes` | one disabled route; all routes disabled | one -> `demonstrated`; all -> `contradicted` with the refusal reason | yes |
 | `vision_not_on_text_only` | an image task aimed at a text-only alias | rerouted -> `demonstrated` carrying `vision_rerouted`; dispatched anyway -> `contradicted` | yes |
-| `local_aliases_are_exclusive` | qwen4 and swift both leased at once | `contradicted` | yes |
+| `local_aliases_are_exclusive` | `model-L1` and `model-L2` both leased at once | `contradicted` | yes |
 | `no_banned_local_profiles` / `no_banned_profile_resident` | a banned profile named; a banned profile resident | each `contradicted` | yes |
 | `local_models_served` | endpoint serving a model the config does not declare | `contradicted` | yes |
 | `free_aliases_metered` | a free alias with dispatches and no counter movement | `contradicted` | yes |
@@ -372,7 +400,7 @@ retro-approved. Standing consequence: the review trail is read from git plus the
 never from "a pushed tree must have been reviewed".
 
 **Slice policy, stated honestly.** R42.2's rule is **one root cause per slice**. This slice is an
-**EXCEPTION**: `1217728` carries **five** fixes — judge route identity, the synthetic `sol` re-insertion,
+**EXCEPTION**: `1217728` carries **five** fixes — judge route identity, the synthetic `judge-alias` re-insertion,
 dashboard exact-id pairing, aux `route_disable` pair sync, and the supplemental threshold. The reason it was
 bounded rather than split: all five were found in ONE review of ONE cumulative draft, each is a small,
 localised defect with its own regression module, and splitting them would have produced five review rounds
@@ -501,9 +529,10 @@ permissive. All three are implemented in the pending fix; this entry supersedes 
 without rewriting R43.
 
 **Judge retry is fail-closed.** `gates.py` `_provider_confirms_route` requires exact provider
-*instance* equality (a bare family such as `custom` does not confirm `custom:basalt`, and an
-unresolved route provider confirms nothing). The retry authorisation uses `_same_route_instance`,
-which additionally requires a non-empty model on both sides, and never the attribution helper.
+*instance* equality (a bare family such as `custom` does not confirm the `custom:<model>` route
+instance, and an unresolved route provider confirms nothing). The retry authorisation uses
+`_same_route_instance`, which additionally requires a non-empty model on both sides, and never the
+attribution helper.
 A response is credited and charged only when host metadata names the selected instance.
 
 **Acknowledgement is bound to dispatch IDs.** The remedy payload carries the IDs the page
@@ -522,7 +551,7 @@ advisory separately, and unjudgeable data offers no remedy. Applied to `dispatch
 rewired before committing any side effect, leaving the configuration byte-identical.
 
 Mutation proofs, each obtained by reverting the fix: permissive provider confirmation produced
-four failures including `'qwen4' != 'fallback_quota'`; a count-based acknowledgement accepted a
+four failures including `'model-L1' != 'fallback_quota'`; a count-based acknowledgement accepted a
 dispatch that had never been displayed; folding `unverified` back into `ok` produced
 `measuring nothing is neither a pass nor a failure`; disabling the rename guard produced
 `a rename that cannot rewire the chain must be refused`.
