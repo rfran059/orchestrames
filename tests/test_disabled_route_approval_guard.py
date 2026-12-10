@@ -59,20 +59,19 @@ class ApprovalGuardSurvivesDisableTests(unittest.TestCase):
             )
 
     def test_disabling_deepseek_gives_a_toggle_aware_error_not_a_sol_refusal(self):
-        """Sol is allowed by POLICY but cannot be dispatched, so disabling deepseek cannot fall to it.
+        """With every approval-capable alias disabled the refusal names the switch, not Sol.
 
-        This is the defect the toggle exposed: `APPROVAL_FALLBACK_ORDER` offered sol as the correction
-        for a misrouted approval, and `route_task` then refused it unconditionally with "GPT 6.2 Sol
-        cannot run as a delegated subagent" — an error that never mentions the switch the operator
-        just flipped. One click in Config made every approval fail that way.
+        Sol is approval-capable AND spawnable now, so the only way to reach this rail is to disable
+        Sol too — and the message must still explain the operator's toggle rather than claim a
+        single-shot alias cannot run.
         """
         with self.assertRaises(DelegationRouteError) as cm:
             self.provider.route_task(
                 {"agent_role": "approval", "goal": "review the diff", "conversation_id": "c-one"},
-                _cfg(ALL, disabled=["deepseek"]),
+                _cfg(ALL, disabled=["deepseek", "sol"]),
             )
         msg = str(cm.exception)
-        # It must explain the real cause: the operator disabled the only dispatchable approval route.
+        # It must explain the real cause: the operator disabled every dispatchable approval route.
         self.assertIn("deepseek", msg, msg)
         self.assertIn("Config", msg, msg)
         # And it must not be the confusing single-shot refusal.

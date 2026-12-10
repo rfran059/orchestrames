@@ -1,7 +1,7 @@
 # Release notes — v3.2.0
 
-Drafted while the last UI/API children run. Commit only after the full suite is green and
-`sol_check` returns `release`.
+Historical notes for this release. They describe behaviour, not a particular deployment: provider and
+model ids are the operator's choice and are not part of the release.
 
 ## Themes
 
@@ -13,17 +13,19 @@ A day of work was invisible because only the python gateway was being restarted.
 **2. Parallel limits are enforced, not advertised.** `max_parallel_subagents` previously only fed a
 description string; the dispatch ceiling came from the endpoint's `/slots`; and the in-process lease
 was a boolean, so a burst could register at most one occupied slot. Now per-alias occupancy is counted,
-the configured `channels` is authoritative with the endpoint as a floor, qwen4/swift are mutually
-exclusive (one profile — a swap is a 20-25s reload), and every other alias is advisory-only.
+the configured `channels` is authoritative with the endpoint as a floor, co-resident aliases on one
+engine are mutually exclusive (a swap is an expensive reload), and every other alias is
+advisory-only.
 
 **3. Per-route disable.** `disabled_aliases` removes a route from the candidate map before any guard
-runs, so approval, Basalt reroute, cap overflow, cooldown and vision promotion all skip it. Refuses to
-disable the last enabled route. The approval guard no longer offers `sol` as a correction — sol is
-policy-allowed but cannot be dispatched as a subagent.
+runs, so approval, offline reroute, cap overflow, cooldown and vision promotion all skip it. Refuses to
+disable the last enabled route. The approval guard no longer offers a single-shot alias as a
+correction — policy-allowed is not the same as dispatchable.
 
-**4. Billing and budget truthfulness.** Five billing classes (unmetered / request cap / metered /
-plan). The day bucket rolls at LOCAL midnight (the UTC key named tomorrow for part of each day, so a
-spent allowance read as fresh). Legacy UTC usage is honoured once on upgrade, then the fallback expires.
+**4. Billing and budget truthfulness.** Five billing classes (unmetered / request cap / usage cap /
+metered / plan). The day bucket rolls at LOCAL midnight (the UTC key named tomorrow for part of each
+day, so a spent allowance read as fresh). Legacy UTC usage is honoured once on upgrade, then the
+fallback expires.
 
 **5. Requests counter in the toolbar.** New `Requests` column left of `Tasks`, reading `calls` — actual
 API calls, not dispatches. One child task can burn dozens of requests, so dispatch counts understated
@@ -34,9 +36,9 @@ spend.
 - **`JSON.stringify(null)` printed the string `"null"`** — the save status line showed
   `null → null` for every operation whose response omitted `before`/`after` (`alias_vision`,
   `route_disable`). Replaced with `saveDelta()`, 8/8 cases.
-- **Disabling deepseek broke every approval** — the fallback offered `sol`, which `route_task` refuses
-  unconditionally, producing "GPT 6.2 Sol cannot run as a delegated subagent" instead of a message
-  naming the toggle. Added `APPROVAL_DISPATCHABLE_ALIASES`; fixed all three selection paths.
+- **Disabling the paid alias broke every approval** — the fallback offered a single-shot alias, which
+  `route_task` refuses unconditionally, producing "cannot run as a delegated subagent" instead of a
+  message naming the toggle. Added `APPROVAL_DISPATCHABLE_ALIASES`; fixed all three selection paths.
 - **Cutover marker was silently erased** — stored inside `alias_requests_day`, where `_merge_counters`
   treats every key as a bucket; a bare float is not a Mapping, so it read as `{}` forever.
 - **Rollback mirror was keyed to the local day while HEAD reads UTC** and was both an output and an
@@ -45,15 +47,15 @@ spend.
   cap through the monthly window.
 - **Render harness passed children as `key`** — `jsx(type, props, key)` takes children inside props, so
   every `Button`/`Popover` rendered empty and assertions about them were vacuous.
-- **Oldest cap of all: models the config named did not exist on the endpoint.** `qwen4-35b-a3b-512k`
-  and `swift15-nvfp4-lamina-256k` carried invented `-512k`/`-256k` suffixes; Basalt serves
-  `qwen4-35b-a3b` and `swift15-nvfp4-lamina`. The operator typed the CORRECT id and was told it was
-  wrong, because `read_settings()` never emitted `served_models` so the validator saw an empty list.
+- **Oldest cap of all: models the config named did not exist on the endpoint.** Config entries carried
+  invented context suffixes that the endpoint does not serve. The operator typed the CORRECT id and was
+  told it was wrong, because `read_settings()` never emitted `served_models` so the validator saw an
+  empty list.
 
 ## New subsystem: the request ledger
 
-`docs/REQUEST-LEDGER.md` — append-only, 29 entries, each with the operator's verbatim words, status
-and spec. `BUILD` means implemented and synced but unseen; `DONE` requires the operator to have
+`docs/REQUEST-LEDGER.md` — an append-only record, each entry with the operator's verbatim words,
+status and spec. `BUILD` means implemented and synced but unseen; `DONE` requires the operator to have
 confirmed it on screen. This exists because the recurring failure mode is drift: a green suite over
 behaviour nobody could see.
 
@@ -72,4 +74,4 @@ assertions only hold once every layer has landed.
 
 ## Test suite
 
-`python -m unittest discover -s tests` — **527 tests, OK (2 skipped)**.
+`python -m unittest discover -s tests` — green at release (2 skipped).

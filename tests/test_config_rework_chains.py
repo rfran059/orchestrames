@@ -160,6 +160,28 @@ class AliasAddRemoveTests(_WriteTest):
         self.assertTrue(res.get("ok"), res)
         self.assertNotIn("solar", [t["name"] for t in agg.read_settings()["aliases"]])
 
+    def test_remove_is_refused_for_the_last_alias_in_a_category(self) -> None:
+        """A rung with no alias is a hole in the escalation ladder, so its last member stays.
+
+        `deepseek` is the only `main` alias in the fixture and nothing references it, so this is
+        the minimal genuine last-in-category removal. The guard must read the SAME derivation the
+        payload does (`alias_category` on the entry), not a separate name table.
+        """
+        res = agg.apply_setting("alias_remove", {"alias": "deepseek"})
+        self.assertFalse(res.get("ok"), res)
+        self.assertIn("last alias in the 'main' category", str(res.get("error") or ""), res)
+        self.assertEqual(res.get("category"), "main")
+        self.assertIn("deepseek", [t["name"] for t in _block(self.path)["aliases"]],
+                      "a refused remove must not delete the alias")
+
+    def test_remove_of_a_category_member_is_allowed_when_a_peer_remains(self) -> None:
+        """The control for the refusal above: two `supplemental` aliases, remove one, it works."""
+        res = agg.apply_setting("alias_remove", {"alias": "solar"})
+        self.assertTrue(res.get("ok"), res)
+        self.assertNotIn("solar", [t["name"] for t in _block(self.path)["aliases"]])
+        self.assertIn("flint", [t["name"] for t in _block(self.path)["aliases"]],
+                      "the surviving supplemental alias must stay")
+
 
 class RoleChainTests(_WriteTest):
     block_extra = {
@@ -176,13 +198,14 @@ class RoleChainTests(_WriteTest):
         self.assertEqual(block["role_default_aliases"]["scout"], "qwen4")
         self.assertEqual(block["offline_role_aliases"]["scout"], "flint")
         payload = agg.read_settings()["role_chain"]
-        self.assertEqual(payload["scout"], ["qwen4", "flint", "solar"])
-        # Unused slots are explicit nulls so the UI can render an empty control.
-        self.assertEqual(len(payload["worker"]), 3)
+        self.assertEqual(payload["scout"], ["qwen4", "flint", "solar", None])
+        # Unused slots are explicit nulls so the UI can render an empty control. The chain is FOUR
+        # wide: primary, secondary, tertiary, escalation.
+        self.assertEqual(len(payload["worker"]), 4)
 
     def test_a_legacy_two_hop_config_derives_its_chain(self) -> None:
         chain = agg.read_settings()["role_chain"]["scout"]
-        self.assertEqual(chain, ["qwen4", "flint", None],
+        self.assertEqual(chain, ["qwen4", "flint", None, None],
                          "a config with no role_chain must report the two hops it does have")
 
     def test_a_disabled_hop_is_skipped_not_greyed(self) -> None:
@@ -231,7 +254,7 @@ class AuxChainTests(_WriteTest):
                          {"provider": "commandcode", "model": "deepseek/deepseek-v4.1-flash"})
         self.assertEqual(_block(self.path)["aux_chain"]["approval"], ["deepseek", "flint"])
         self.assertEqual(agg.read_settings()["aux_chain"]["approval"],
-                         ["deepseek", "flint", None])
+                         ["deepseek", "flint", None, None])
 
     def test_the_next_alias_is_used_when_the_head_is_disabled(self) -> None:
         agg.apply_setting("route_disable", {"alias": "deepseek", "disabled": True})
@@ -279,14 +302,17 @@ class AuxChainTests(_WriteTest):
         # solar is the alias carrying that pair, so the chain now names it, then flint.
         self.assertEqual(_block(self.path)["aux_chain"]["approval"], ["solar", "flint"])
 
-    def test_compression_model_stays_a_valid_write_key(self) -> None:
+    def test_the_compression_assignment_is_gone_but_compaction_stays(self) -> None:
+        """The duplicate control is REMOVED; the Compaction aux task (which IS compaction) stays."""
         res = agg.apply_setting("compression_model",
                                 {"provider": "commandcode",
                                  "model": "deepseek/deepseek-v4.1-flash"})
-        self.assertTrue(res.get("ok"), res)
-        cfg = yaml.safe_load(self.path.read_text(encoding="utf-8"))
-        self.assertEqual(cfg["auxiliary"]["compression"]["model"],
-                         "deepseek/deepseek-v4.1-flash")
+        self.assertFalse(res.get("ok"), "the compression assignment must no longer be writable")
+        self.assertIn("not editable", str(res.get("error")))
+        self.assertNotIn("compression", agg.SETTINGS_WRITE_INTENT["editable"])
+        # Compaction is still an aux route with its own chain — the surviving assignment.
+        self.assertIn("compression", [row[0] for row in agg.AUX_ROUTES])
+        self.assertTrue(agg.apply_setting("aux_chain", {"compression": ["flint"]}).get("ok"))
 
 
 class BillingTests(_WriteTest):
@@ -301,7 +327,10 @@ class BillingTests(_WriteTest):
         block = _block(self.path)
         entry = next(t for t in block["aliases"] if t["name"] == "flint")
         self.assertEqual(entry["billing"], "plan")
-        self.assertTrue(entry["paid"], "a plan alias consumes allowance, so `paid` must be true")
+        self.assertNotIn("paid", entry,
+                         "the derived `paid` flag was REMOVED: the billing class is the only fact")
+        self.assertNotIn("paid", _alias("flint"),
+                         "the payload must not expose a separate paid flag")
         self.assertEqual(_alias("flint")["billing"], "plan")
 
     def test_an_unknown_class_is_refused_without_writing(self) -> None:
@@ -426,6 +455,57 @@ class RoleChainRuntimeTests(unittest.TestCase):
         settings = load_settings(cfg)
         chosen = self._provider()._pick_offline_alias("coder", settings, settings.alias_map())
         self.assertEqual(chosen, "flint")
+
+
+class FourSlotChainTests(unittest.TestCase):
+    """The routing grid renders FOUR dropdowns per entry (primary/secondary/tertiary/escalation).
+
+    The fourth hop is the entry's escalation target and is submitted as the 4th element of the
+    existing `role_chain` / `aux_chain` payload. It must survive write -> reload, three hops must
+    keep working, and a FIFTH hop must be refused rather than silently trimmed.
+    """
+
+    FOUR = ["qwen4", "flint", "solar", "deepseek"]
+
+    def test_a_four_hop_role_chain_round_trips(self) -> None:
+        with _TempProfile() as path:
+            res = agg.apply_setting("role_chain", {"worker": list(self.FOUR)})
+            self.assertTrue(res.get("ok"), res)
+            saved = yaml.safe_load(path.read_text(encoding="utf-8"))
+            self.assertEqual(
+                saved["delegation"]["backends"]["orchestrate"]["role_chain"]["worker"],
+                self.FOUR, "the fourth (escalation) hop was dropped on write")
+            payload = agg.read_settings()["role_chain"]["worker"]
+            self.assertEqual(payload, self.FOUR, "the reload must still show four hops")
+            self.assertEqual(payload[3], "deepseek", "slot 3 IS the entry's escalation")
+
+    def test_a_four_hop_aux_chain_round_trips(self) -> None:
+        with _TempProfile() as path:
+            res = agg.apply_setting("aux_chain", {"approval": list(self.FOUR)})
+            self.assertTrue(res.get("ok"), res)
+            cfg = yaml.safe_load(path.read_text(encoding="utf-8"))
+            saved = cfg["delegation"]["backends"]["orchestrate"]
+            self.assertEqual(saved["aux_chain"]["approval"], self.FOUR)
+            # The pair the HOST routes from is still resolved from the first ENABLED hop.
+            self.assertEqual(cfg["auxiliary"]["approval"]["model"], "qwen4-35b-a3b-4")
+            self.assertEqual(agg.read_settings()["aux_chain"]["approval"], self.FOUR)
+
+    def test_a_three_hop_chain_still_works_and_pads_to_four(self) -> None:
+        with _TempProfile() as path:
+            self.assertTrue(agg.apply_setting("role_chain", {"worker": self.FOUR[:3]}).get("ok"))
+            saved = yaml.safe_load(path.read_text(encoding="utf-8"))[
+                "delegation"]["backends"]["orchestrate"]
+            self.assertEqual(saved["role_chain"]["worker"], self.FOUR[:3])
+            self.assertEqual(agg.read_settings()["role_chain"]["worker"],
+                             self.FOUR[:3] + [None], "an unused slot must be explicit null")
+
+    def test_a_fifth_hop_is_refused_on_both_paths(self) -> None:
+        with _TempProfile():
+            for key, task in (("role_chain", "worker"), ("aux_chain", "approval")):
+                res = agg.apply_setting(key, {task: self.FOUR + ["swift"]})
+                self.assertFalse(res.get("ok"), f"{key} accepted a fifth hop")
+                self.assertIn("at most 4", str(res.get("error")))
+                self.assertEqual(res.get("max_hops"), 4)
 
 
 class VocabularyParityTests(unittest.TestCase):

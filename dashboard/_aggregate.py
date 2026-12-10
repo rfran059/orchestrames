@@ -55,8 +55,12 @@ BILLING_CLASS_ORDER: tuple[str, ...] = BILLING_CLASSES
 #: BILLING_CLASSES; `test_chain_vocabulary_matches_the_settings_module` guards the drift).
 ROLE_NAMES: tuple[str, ...] = ("scout", "worker", "coder", "thinker", "specialist", "reviewer")
 
-#: Hops a chain may hold: primary, secondary, tertiary.
-CHAIN_SLOTS: int = 3
+#: Hops a chain may hold: primary, secondary, tertiary, ESCALATION. The routing box renders exactly
+#: four dropdowns per entry, and the fourth hop is the entry's escalation target. Mirrors
+#: `settings.CHAIN_MAX_HOPS` (drift-guarded by `test_chain_and_thinking_vocabulary_matches...`).
+CHAIN_SLOTS: int = 4
+#: The three CHAIN slot names a per-ALIAS entry declares. Its escalation target is `escalation`.
+CHAIN_SLOT_NAMES: tuple[str, ...] = ("primary", "secondary", "tertiary")
 
 # ------------------------------------------------------------------------- routing categories
 #: The three routing categories, in ASCENT order: work starts at `local` and escalates upward.
@@ -134,10 +138,9 @@ def coerce_threshold(value: Any) -> int:
         return 0
 
 
-#: Legacy escalation keys, folded into the category they governed. `local_fail_threshold` governed the
-#: local rung, `deepseek_fail_threshold` governed the paid primary. Kept readable so an operator's
-#: existing config keeps its behaviour; every new write goes to `failure_thresholds`.
-LEGACY_THRESHOLD_KEYS: dict[str, str] = {
+#: The old `escalation.*_fail_threshold` pair, folded into the category each one governed. Used
+#: ONLY by the one-way migration in `_migrate_retired`; nothing reads it as a live setting.
+_LEGACY_ESCALATION_KEYS: dict[str, str] = {
     "local_fail_threshold": "local",
     "deepseek_fail_threshold": "main",
 }
@@ -146,18 +149,12 @@ LEGACY_THRESHOLD_KEYS: dict[str, str] = {
 def _failure_thresholds(block: Any) -> dict[str, int]:
     """The per-category failure thresholds in force, resolved to all three categories.
 
-    Precedence, highest first: the top-level `failure_thresholds` mapping, the legacy
-    `escalation.*_fail_threshold` pair, then the shipped default. A category with no value renders
-    its effective number so the UI never shows a blank where routing has a real answer.
+    ONE knob per category: `failure_thresholds: {local, supplemental, main}`. There is no second
+    escalate-failure surface — a category with no value renders the shipped default so the UI never
+    shows a blank where routing has a real answer.
     """
     backend = block if isinstance(block, Mapping) else {}
     out = dict(DEFAULT_FAILURE_THRESHOLDS)
-    legacy = backend.get("escalation")
-    if isinstance(legacy, Mapping):
-        for key, category in LEGACY_THRESHOLD_KEYS.items():
-            n = coerce_threshold(legacy.get(key))
-            if n:
-                out[category] = n
     explicit = backend.get("failure_thresholds")
     if isinstance(explicit, Mapping):
         for category in ALIAS_CATEGORIES:
@@ -231,6 +228,38 @@ def _padded_chain(hops: Iterable[str | None]) -> list[str | None]:
     """A chain at its FULL width, unused slots explicit `null` so the UI can render them."""
     out: list[str | None] = [str(h) if h else None for h in hops][:CHAIN_SLOTS]
     return out + [None] * (CHAIN_SLOTS - len(out))
+
+
+def chain_payload(value: Any) -> dict[str, str | None]:
+    """A per-ALIAS chain as `{primary, secondary, tertiary}`, unused hops `null`.
+
+    The alias entry's escalation TARGET is its own field (`escalation`), not a fourth hop — the
+    four-dropdown escalation belongs to the role/aux routing entries.
+    """
+    hops = _chain_hops(value)[:len(CHAIN_SLOT_NAMES)]
+    return {slot: (hops[i] if i < len(hops) else None)
+            for i, slot in enumerate(CHAIN_SLOT_NAMES)}
+
+
+def _chain_refusal(value: Any, label: str) -> dict[str, Any] | None:
+    """A structured refusal when a posted chain names MORE hops than the router walks.
+
+    `_chain_hops` trims silently, which is how a fourth hop (the escalation the routing box
+    submits) would vanish. A FIFTH is refused explicitly instead of being dropped.
+    """
+    if isinstance(value, Mapping):
+        raw = [value.get(slot) for slot in ("primary", "secondary", "tertiary", "escalation")]
+    elif isinstance(value, (list, tuple)):
+        raw = list(value)
+    else:
+        raw = [] if value is None else [value]
+    names = [str(x).strip() for x in raw if str(x or "").strip()]
+    if len(names) > CHAIN_SLOTS:
+        return {"ok": False,
+                "error": (f"{label} holds {len(names)} hops; a chain is at most {CHAIN_SLOTS} "
+                          "(primary, secondary, tertiary, escalation)"),
+                "max_hops": CHAIN_SLOTS}
+    return None
 
 
 def _first_enabled(hops: Iterable[str | None], disabled: set[str]) -> str | None:
@@ -381,7 +410,6 @@ SETTINGS_WRITE_INTENT = {
         "offline_role_aliases",
         "free_alias_cap_overflow",
         "max_parallel_subagents",
-        "local_context_window",
         # How much of a diff the release gate may review. Without it a large change cannot be
         # released at all: the gate sees a truncated diff and refuses, naming this as the remedy.
         "max_diff_chars",
@@ -394,18 +422,19 @@ SETTINGS_WRITE_INTENT = {
         # or provider name: any alias may be put in any category, and several may share one. The
         # threshold that governs a rung is per-category, so a vendor rename never moves a threshold.
         "alias_category",
+        # A plain per-ENTRY capability, default false. TRUE means the alias may judge but is never
+        # spawned as a subagent; the ENTRY declares it, it is never keyed to a name or provider.
+        # The UI must render a per-alias "single-shot / judge-only" toggle bound to this field.
+        "alias_single_shot",
         "category_threshold",
-        "escalation",
-        "telemetry.escalation_ladder",
+        # The routing box's four dropdowns write `role_chain` / `aux_chain`. Each alias ENTRY still
+        # CARRIES `chain` + `escalation` in the payload (the contract's entry shape), but those are
+        # read-only: the grid edits the role/aux entry, not the alias row, so there is no alias-level
+        # intent to advertise.
         # --- routing / probe -------------------------------------------------
         "basalt_health_url",
         "basalt_probe_timeout_s",
         "basalt_probe_ttl_s",
-        "local_offline_alias",
-        "pass_context_length_in_route",
-        # --- allowance -------------------------------------------------------
-        "sol_budget.per_day",
-        "sol_budget.per_week",
         # --- telemetry / guardrails ------------------------------------------
         "telemetry.cache_ttl_seconds",
         "telemetry.soft_compact_ratio",
@@ -417,7 +446,9 @@ SETTINGS_WRITE_INTENT = {
         "telemetry.rolling_window_seconds",
         "telemetry.warn_cache_hit_rate",
         "telemetry.primary_label",
-        "telemetry.paid_model_patterns",
+        # `telemetry.paid_model_patterns` is NOT here: it classifies spend in the ledger, not a
+        # Config control. The "paid model" BOX was removed (the billing class says it), so the page
+        # must not offer a pattern list either.
         "telemetry.primary_model_patterns",
         # --- auxiliary routes -------------------------------------------------
         # ONE key for provider+model together, not two per task. They must move as a pair: writing
@@ -428,9 +459,6 @@ SETTINGS_WRITE_INTENT = {
         # hop onto `auxiliary.<task>.{provider, model}` — the pair the HOST actually routes from —
         # so the chain is live, not a note the UI stores.
         "aux_chain",
-        # R20: compaction model (provider + model) is user-settable, following the aux_route
-        # shape. Stored under top-level `auxiliary.compression`.
-        "compression_model",
         # --- tooling ---------------------------------------------------------
         "edit_tools",
         "shell_tools",
@@ -751,14 +779,14 @@ def _write_alias_targets(key: str, value: Any) -> set[str]:
     """Alias names a write payload names, for materialising a seeded default on first edit."""
     if not isinstance(value, Mapping):
         return ({str(value).strip()}
-                if key in ("default_alias", "local_offline_alias") and value
+                if key == "default_alias" and value
                 else set())
     names: set[str] = set()
     if key == "alias_rename":
         names.update(str(k).strip() for k in value)
     elif key in ("free_alias_monthly_cap", "free_alias_uses"):
         names.update(str(k).strip() for k in value)
-    elif key in ("alias_channels", "alias_vision", "route_disable") and "alias" not in value:
+    elif key in ("alias_channels", "alias_vision", "alias_single_shot", "route_disable") and "alias" not in value:
         names.update(str(k).strip() for k in value)
     elif key == "alias_model" and "model" not in value and "alias" not in value:
         # Legacy {aliasName: modelId} map.
@@ -784,7 +812,6 @@ def _default_judge_entry() -> dict[str, Any]:
     row = dict(module.SOL_JUDGE_ALIAS)
     row.setdefault("trust_supports_vision", bool(row.get("supports_vision")))
     row.setdefault("allowance_unit", "plan")
-    row.setdefault("paid", normalize_billing(row.get("billing")) not in UNMETERED_CLASSES)
     return row
 
 # Alias names that no longer exist, mapped to what they mean now. The ladder once had a single
@@ -1097,23 +1124,22 @@ def read_settings() -> dict[str, Any]:
             "provider": str(t.get("provider") or ""),
             # The rung this entry belongs to. Designation, not identity: the Config UI moves an alias
             # between categories by writing this field, and every threshold/escalation decision reads
-            # it (never the model or provider string).
+            # it (never the model or provider string). It is ASSIGNABLE but not a displayed column.
             "category": alias_category(t),
-            "context_length": t.get("context_length"),
+            # THE ROUTING ROW. `chain` is this entry's three routing hops and `escalation` its
+            # escalation target — the four dropdowns the Config routing box renders. There is no
+            # separate top-level escalation-routing structure.
+            "chain": chain_payload(t.get("chain")),
+            "escalation": str(t.get("escalation") or ""),
             # R23: vision is NOT a headline per-alias column. The capability claim survives as
             # underlying data (`trust_supports_vision`) so the override + health checks keep
             # working, but `supports_vision` is deliberately NOT emitted here.
             "trust_supports_vision": bool(t.get("trust_supports_vision",
                                                 t.get("supports_vision", False))),
-            # Billed per request. Surfaced so the Config table can mark paid aliases and the split can
-            # be computed from the aliases themselves rather than a hardcoded list.
-            # Authoritative: "free" | "metered" | "plan". `paid` is kept as the coarse boolean the
-            # existing UI already reads.
-            "billing": normalize_billing(t.get("billing") or ("metered" if t.get("paid") else "unmetered")),
-            # Anything that consumes ANY allowance is "paid" in the coarse sense the old boolean
-            # meant. Only unmetered aliases are truly free to use.
-            "paid": normalize_billing(t.get("billing")) not in UNMETERED_CLASSES
-                    or bool(t.get("paid", False)),
+            # The billing CLASS is the only billing fact: unmetered / request_cap / usage_cap /
+            # metered / plan. It already says whether a route spends an allowance, so there is no
+            # separate derived `paid` flag to drift out of step with it.
+            "billing": normalize_billing(t.get("billing")),
             # Paid allowances are configured quotas, not derived: Command Code meters money,
             # Codex Plus meters plan units, and neither resets monthly-only.
             # Concurrent-request capacity the provider actually serves. Basalt's engine has
@@ -1131,7 +1157,10 @@ def read_settings() -> dict[str, Any]:
             # The host's own key for the route's thinking effort. Carried raw and also surfaced as
             # `thinking` (normalized) + `thinking_options` by `_thinking_row` below.
             "reasoning_effort": str(t.get("reasoning_effort") or ""),
+            # `disabled` is the stored toggle; `enabled` is the same fact in the contract's positive
+            # spelling, so a control can bind to one key without inverting it in the renderer.
             "disabled": name in disabled_set,
+            "enabled": name not in disabled_set,
         })
 
     caps = dict(DEFAULT_CAPS)
@@ -1210,24 +1239,33 @@ def read_settings() -> dict[str, Any]:
         _task: _first_enabled([h for h in _hops if h], disabled_set)
         for _task, _hops in aux_chain.items()
     }
+    # AUXILIARY ROUTES PRESENTED NEXT TO ROUTING. The data is identical to what the page derived
+    # from the old top-level `aux_chain` pair; only its PLACEMENT changes, so the routing box owns
+    # its aux tasks and no separate top-level section exists. `.chain` is the stored intent and
+    # `.effective` the hop that would actually dispatch right now (a disabled hop is skipped).
+    routing_auxiliary = {
+        _task: {
+            "task": _task,
+            "chain": list(_hops),
+            "effective": aux_chain_effective.get(_task),
+        }
+        for _task, _hops in aux_chain.items()
+    }
     # PROBE the rig for what it serves, through the plugin's cached catalogue. Narrow on purpose:
     # only when the config NAMES a Basalt endpoint (see `_explicit_basalt_url`), so a fixture with
     # no endpoint does not silently acquire a dependency on whatever listens on 8081.
     basalt_url = _explicit_basalt_url(backend, aliases)
     served_models = _served_models_from_endpoint(basalt_url)
     served_source = "endpoint" if served_models else ("unavailable" if basalt_url else "unconfigured")
-    # R20: surface the compaction model (auxiliary.compression) read-side.
-    _aux_cfg = raw.get("auxiliary") if isinstance(raw.get("auxiliary"), Mapping) else {}
-    _comp = _aux_cfg.get("compression") if isinstance(_aux_cfg.get("compression"), Mapping) else {}
-    compression_provider = str(_comp.get("provider") or "")
-    compression_model = str(_comp.get("model") or "")
     # THINKING per alias. The value is the host's own route vocabulary (`reasoning_effort`), read
     # from the same alias entry the router copies onto the route; `thinking_options` is what that
     # endpoint will actually honour, and is EMPTY where it ignores the setting.
     def _thinking_row(row: Mapping[str, Any]) -> dict[str, Any]:
         opts = thinking_options(row.get("provider"), row.get("model"))
         current = normalize_thinking(row.get("reasoning_effort"))
-        return {"thinking": current, "thinking_options": opts}
+        # `thinking_effort` is the contract's name for the value; `thinking`/`thinking_options`
+        # survive for the older reader and the option set the control cycles.
+        return {"thinking": current, "thinking_effort": current, "thinking_options": opts}
 
     alias_rows = [{**row, **_thinking_row(row)} for row in alias_rows]
     return {
@@ -1239,32 +1277,23 @@ def read_settings() -> dict[str, Any]:
         "config_found": _config_path().exists(),
         "main_model": str((models or {}).get("default") or ""),
         "main_provider": str((models or {}).get("provider") or ""),
-        # R20: compaction model, surfaced read-side. `compression` keeps the full pair.
-        "compression_provider": compression_provider,
-        "compression_model": compression_model,
-        "compression": {"provider": compression_provider, "model": compression_model},
         "backend": str(deleg.get("backend") or "") if isinstance(deleg, Mapping) else "",
         "default_alias": str(backend.get("default_alias") or ""),
         # The judicial alias. Empty means the shipped default; report the effective name so the
         # Config dropdown has a real current value instead of a blank select.
         "judge_alias": str(backend.get("judge_alias") or _default_judge_entry()["name"]),
         "max_parallel_subagents": backend.get("max_parallel_subagents"),
-        "local_context_window": backend.get("local_context_window"),
-        # Probe and fallback knobs. Without these in the payload the Config tab can write them but
+        # Probe knobs. Without these in the payload the Config tab can write them but
         # has nothing to render a control from, so the one setting that decides how long every
         # dispatch may block was invisible.
         "basalt_health_url": str(backend.get("basalt_health_url") or ""),
         "basalt_probe_timeout_s": backend.get("basalt_probe_timeout_s"),
         "basalt_probe_ttl_s": backend.get("basalt_probe_ttl_s"),
-        "local_offline_alias": str(backend.get("local_offline_alias") or ""),
-        "pass_context_length_in_route": backend.get("pass_context_length_in_route"),
         "edit_tools": list(backend.get("edit_tools") or []),
         "shell_tools": list(backend.get("shell_tools") or []),
         # The telemetry map drives the guardrails. Flattened for the UI, but the WHOLE map is
         # included so a key added here does not need a second edit to become visible.
         "telemetry": dict(backend.get("telemetry") or {}),
-        "sol_budget_per_day": (backend.get("sol_budget") or {}).get("per_day"),
-        "sol_budget_per_week": (backend.get("sol_budget") or {}).get("per_week"),
         "free_alias_monthly_cap": caps,
         "free_alias_cap_period": cap_period,
         "free_alias_cap_overflow": str(backend.get("free_alias_cap_overflow") or ""),
@@ -1276,17 +1305,23 @@ def read_settings() -> dict[str, Any]:
         # not merely greyed — and is `null` when every hop is disabled.
         "role_chain": role_chain,
         "role_chain_effective": role_chain_effective,
+        # Aux routes live INSIDE the routing presentation now; the storage
+        # (`auxiliary.<task>.{provider, model}` + `aux_chain`) is unchanged. `aux_chain` is kept as
+        # the flat view the routing grid reads, so both placements carry IDENTICAL data.
+        "routing": {"auxiliary": routing_auxiliary},
         "aux_chain": aux_chain,
         "aux_chain_effective": aux_chain_effective,
         # The ordered set the billing control cycles. Exactly the classes the writer validates.
         "billing_classes": list(BILLING_CLASS_ORDER),
         "escalation_ladder": (backend.get("telemetry") or {}).get("escalation_ladder")
         or DEFAULT_LADDER,
-        "escalation": backend.get("escalation") or {},
-        # The three routing categories, in ASCENT order, and the threshold that governs each one.
+        # The three routing categories, in ASCENT order, and the ONE threshold that governs each.
         # The UI builds its rung editor and threshold inputs from THESE keys rather than from names.
         "categories": list(ALIAS_CATEGORIES),
+        # The UI's own name for the same ordered set. Both are the ONE list above, never a copy.
+        "category_classes": list(ALIAS_CATEGORIES),
         "failure_thresholds": _failure_thresholds(backend),
+        "max_diff_chars": backend.get("max_diff_chars"),
         "max_parallel_subagents": backend.get("max_parallel_subagents"),
         # The alias list already carries the judge: a real file entry when one exists, otherwise the
         # shipped default seeded above for display.
@@ -1617,6 +1652,40 @@ def _legacy_key_for(new_key: str) -> str:
     return ""
 
 
+def _migrate_retired(block: dict[str, Any]) -> None:
+    """Drop settings that no longer exist, folding anything still meaningful before the drop.
+
+    Every write through `apply_setting` runs this, so a config carrying a removed surface is
+    MIGRATED rather than left with a key no reader honours:
+
+    * `escalation.*_fail_threshold` -> `failure_thresholds.<category>` (the one knob per category),
+      then the old block is removed. This is the ONE place the retired pair is read.
+    * `local_context_window` — context comes from the endpoint / model entry; never overridden.
+    * `local_offline_alias` — the secondary/tertiary hops already carry the fallback.
+    * `sol_budget` — a judge budget cap is never imposed.
+    * per-entry `paid` (derived from the billing class) and `ctx_len` (per-route context).
+    """
+    esc = block.get("escalation")
+    if isinstance(esc, Mapping):
+        thresholds = dict(block.get("failure_thresholds") or {})
+        for old, category in _LEGACY_ESCALATION_KEYS.items():
+            n = coerce_threshold(esc.get(old))
+            if n:
+                thresholds.setdefault(category, n)
+        if thresholds:
+            block["failure_thresholds"] = thresholds
+        block.pop("escalation", None)
+    for dead in ("local_context_window", "local_offline_alias", "sol_budget"):
+        block.pop(dead, None)
+    for list_key in ("aliases", "tiers"):
+        rows = block.get(list_key)
+        if isinstance(rows, list):
+            for row in rows:
+                if isinstance(row, dict):
+                    row.pop("paid", None)
+                    row.pop("ctx_len", None)
+
+
 def apply_setting(key: str, value: Any,
                   payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """Validate and persist ONE orchestrate setting. The only write path in this plugin.
@@ -1655,6 +1724,9 @@ def apply_setting(key: str, value: Any,
         if not isinstance(block, dict):
             return {"ok": False, "error": "orchestrate config block is not a mapping"}
         block = dict(block)
+        # One-way migration of every removed setting, BEFORE anything reads the block, so a write
+        # can never re-persist a dead key or validate against a stale second knob.
+        _migrate_retired(block)
         # THE alias table (the SAME helper `read_settings` uses). A write that TARGETS a seeded
         # default first materialises it into the file, so every branch below edits a real entry and
         # the next payload reads config alone. Validation and payload therefore cannot disagree
@@ -1773,15 +1845,6 @@ def apply_setting(key: str, value: Any,
                 return {"ok": False, "error": "max_parallel_subagents must be 1-64"}
             block[key] = n
 
-        elif key == "local_context_window":
-            try:
-                n = int(value)
-            except (TypeError, ValueError):
-                return {"ok": False, "error": "local_context_window must be an integer"}
-            if n < 1024:
-                return {"ok": False, "error": "local_context_window must be >= 1024"}
-            block[key] = n
-
         elif key == "default_alias":
             text = str(value or "").strip()
             if text not in alias_names:
@@ -1842,42 +1905,13 @@ def apply_setting(key: str, value: Any,
                 return {"ok": False, "error": f"{key} must be 0-3600 seconds"}
             block[key] = n
 
-        elif key == "local_offline_alias":
-            text = str(value or "").strip()
-            if text and text not in alias_names:
-                return {"ok": False, "error": f"unknown alias {text!r}",
-                        "configured": sorted(alias_names)}
-            if text and str((block_alias_providers.get(text)) or "").lower().find("basalt") >= 0:
-                return {"ok": False,
-                        "error": (f"{text!r} is a Basalt alias. This is the fallback used WHEN Basalt "
-                                  "is down, so pointing it at Basalt reroutes onto the thing that "
-                                  "just failed. Use a separate provider (flint/beam/deepseek).")}
-            block[key] = text
-
-        elif key == "pass_context_length_in_route":
-            block[key] = bool(value)
-
-        elif key in ("sol_budget.per_day", "sol_budget.per_week"):
-            try:
-                n = int(value)
-            except (TypeError, ValueError):
-                return {"ok": False, "error": f"{key} must be an integer (0 = uncapped)"}
-            if n < 0:
-                return {"ok": False, "error": f"{key} must be >= 0"}
-            sol = dict(block.get("sol_budget") or {})
-            sol[key.split(".")[1]] = n
-            block["sol_budget"] = sol
-
         elif key in ("edit_tools", "shell_tools"):
             if not isinstance(value, (list, tuple)):
                 return {"ok": False, "error": f"{key} must be a list of tool names"}
             names = [str(t).strip() for t in value if str(t).strip()]
             block[key] = names
 
-        elif key.startswith("telemetry.") and key != "telemetry.escalation_ladder":
-            # escalation_ladder has its OWN branch below (it validates alias names and dedupe).
-            # Without the exclusion this generic branch claimed it first and rejected the key,
-            # because the ladder is a list and every scalar type check here refused it.
+        elif key.startswith("telemetry."):
             # One branch for the whole telemetry map: every key is a scalar with an obvious type,
             # and a second copy of this logic per key is how they drift out of step.
             name = key.split(".", 1)[1]
@@ -1975,52 +2009,6 @@ def apply_setting(key: str, value: Any,
                     else:
                         chains.pop(task, None)
                         _alias_ops.setdefault("aux_route", {})["chain_cleared"] = task
-                    block["aux_chain"] = {t: list(h) for t, h in sorted(chains.items())}
-                    block["__block_dirty__"] = True
-
-        elif key == "compression_model":
-            # R20: user-settable compaction model (provider + model). Follows the aux_route
-            # shape: provider and model are validated and written TOGETHER, top-level
-            # `auxiliary.compression`, so a half-applied write can never leave compaction
-            # pointed at a provider/model pair that does not exist.
-            if not isinstance(value, Mapping):
-                return {"ok": False,
-                        "error": "compression_model must be an object {provider, model}"}
-            model = str(value.get("model") or "").strip()
-            if not model:
-                return {"ok": False,
-                        "error": "model cannot be empty: set an explicit model"}
-            provider_raw = value.get("provider")
-            aux_all = dict(file_cfg.get("auxiliary") or {})
-            current = dict(aux_all.get("compression") or {})
-            if provider_raw is None or str(provider_raw).strip() == "":
-                provider = str(current.get("provider") or "").strip()
-                if not provider:
-                    provider = "auto"
-            else:
-                provider = str(provider_raw).strip()
-                if not provider:
-                    return {"ok": False,
-                            "error": "provider cannot be empty (use 'auto' to inherit)"}
-            if provider != "auto" and "/" not in model:
-                return {"ok": False,
-                        "error": (f"model {model!r} has no vendor prefix; provider {provider!r} "
-                                  "expects a fully-qualified id like 'vendor/model'")}
-            aux_all["compression"] = {"provider": provider, "model": model}
-            file_cfg["auxiliary"] = aux_all
-            block["__aux_handled__"] = True
-            # Same head-follow rule as aux_route: the chain describes where compaction routes.
-            if isinstance(block.get("aux_chain"), Mapping):
-                chains = {t: list(h) for t, h in _read_chain_map(block, "aux_chain").items()}
-                if "compression" in chains:
-                    match = next((str(t.get("name")) for t in file_aliases
-                                  if str(t.get("provider") or "") == provider
-                                  and str(t.get("model") or "") == model), "")
-                    if match:
-                        chains["compression"] = _chain_hops([match] + chains["compression"][1:])
-                    else:
-                        chains.pop("compression", None)
-                        _alias_ops.setdefault("compression_model", {})["chain_cleared"] = "compression"
                     block["aux_chain"] = {t: list(h) for t, h in sorted(chains.items())}
                     block["__block_dirty__"] = True
 
@@ -2582,9 +2570,8 @@ def apply_setting(key: str, value: Any,
                                "unavailable right now); saved unverified")
             entry: dict[str, Any] = {"name": name, "provider": provider, "model": model}
             if add_billing:
+                # The CLASS is the only billing fact; there is no derived `paid` flag any more.
                 entry["billing"] = add_billing
-                # Keep the coarse boolean the older readers use in step with the class.
-                entry["paid"] = add_billing not in UNMETERED_CLASSES
             if add_vision is not None:
                 entry["supports_vision"] = add_vision
                 entry["trust_supports_vision"] = add_vision
@@ -2716,11 +2703,13 @@ def apply_setting(key: str, value: Any,
                 return {"ok": False, "error": f"unknown alias {name!r}",
                         "configured": sorted(by_name)}
             idx = by_name[name]
-            before_billing = normalize_billing(aliases[idx].get("billing"))
-            aliases[idx] = {**aliases[idx], "billing": requested,
-                            # `paid` is the coarse boolean older readers use; it means "consumes
-                            # SOME allowance", so only unmetered is false.
-                            "paid": requested not in UNMETERED_CLASSES}
+            _before_entry = dict(aliases[idx])
+            before_billing = normalize_billing(_before_entry.get("billing"))
+            # The CLASS is the only billing fact. A stale derived `paid` flag is dropped, not
+            # rewritten, so a report can never disagree with the class it is derived from.
+            _before_entry.pop("paid", None)
+            _before_entry["billing"] = requested
+            aliases[idx] = _before_entry
             block[block_alias_key] = aliases
             _alias_ops.setdefault("alias_billing", {}).update(
                 {"alias": name, "before": before_billing, "after": requested})
@@ -2787,6 +2776,9 @@ def apply_setting(key: str, value: Any,
                 if r not in ROLE_NAMES:
                     return {"ok": False, "error": f"unknown role {r!r}",
                             "valid_roles": list(ROLE_NAMES)}
+                _refused = _chain_refusal(spec, f"role {r!r} chain")
+                if _refused:
+                    return _refused
                 hops = _chain_hops(spec)
                 if not hops:
                     # An empty chain is "no explicit intent": drop the role rather than store [].
@@ -2828,7 +2820,7 @@ def apply_setting(key: str, value: Any,
                  "roles": sorted(updates)})
 
         elif key == "aux_chain":
-            # {task: [alias, ...]} BY NAME, 1..3 hops. The HOST routes aux work from
+            # {task: [alias, ...]} BY NAME, 1..4 hops. The HOST routes aux work from
             # `auxiliary.<task>.{provider, model}`, so this branch RESOLVES the first enabled hop
             # through the alias table and writes that pair top-level — the chain is live, and a
             # disabled alias is skipped rather than stored as a route that cannot run.
@@ -2842,6 +2834,9 @@ def apply_setting(key: str, value: Any,
                 if name not in known_tasks:
                     return {"ok": False, "error": f"unknown auxiliary task {name!r}",
                             "known": known_tasks}
+                _refused = _chain_refusal(spec, f"aux task {name!r} chain")
+                if _refused:
+                    return _refused
                 hops = _chain_hops(spec)
                 if not hops:
                     updates[name] = []
@@ -3051,6 +3046,44 @@ def apply_setting(key: str, value: Any,
                 _only, (_i, _cat) = next(iter(moved.items()))
                 _alias_ops.setdefault("alias_category", {}).update({"alias": _only, "category": _cat})
 
+        elif key == "alias_single_shot":
+            # DESIGNATE an alias as single-shot (judge-only) or spawnable. The field lives on the
+            # ENTRY, so it moves with a rename and is never keyed to a provider: any alias may be
+            # marked, and clearing it makes that alias a worker/escalation target again. Accepted
+            # shapes: {alias, single_shot} (the UI form) or {alias: bool}.
+            if not isinstance(value, Mapping):
+                return {"ok": False, "error": "alias_single_shot must be {alias, single_shot}"}
+            if "alias" in value or "name" in value or "single_shot" in value:
+                pairs = {str(value.get("alias") or value.get("name") or "").strip():
+                         value.get("single_shot")}
+            else:
+                pairs = {str(k).strip(): v for k, v in value.items()}
+            block_alias_key = "aliases" if isinstance(block.get("aliases"), list) and block.get("aliases") \
+                else ("tiers" if isinstance(block.get("tiers"), list) and block.get("tiers") else "aliases")
+            aliases = list(block.get(block_alias_key) or [])
+            by_alias = {str(t.get("name")): i for i, t in enumerate(aliases)}
+            changed: dict[str, tuple[int, bool]] = {}
+            # All-or-nothing: validate every pair before touching the table.
+            for alias_name, raw_flag in pairs.items():
+                if alias_name not in by_alias:
+                    return {"ok": False, "error": f"unknown alias {alias_name!r}",
+                            "configured": sorted(by_alias)}
+                flag, bad = _strict_bool(raw_flag)
+                if flag is None:
+                    return {"ok": False,
+                            "error": (f"single_shot for alias {alias_name!r} is not a boolean: {bad}")}
+                changed[alias_name] = (by_alias[alias_name], bool(flag))
+            for alias_name, (idx, flag) in changed.items():
+                aliases[idx] = {**aliases[idx], "single_shot": flag}
+            block[block_alias_key] = aliases
+            for alias_name, (_idx, flag) in changed.items():
+                _alias_ops.setdefault("alias_single_shot", {}).setdefault("moves", []).append(
+                    {"alias": alias_name, "single_shot": flag})
+            if len(changed) == 1:
+                _only, (_i, _flag) = next(iter(changed.items()))
+                _alias_ops.setdefault("alias_single_shot", {}).update(
+                    {"alias": _only, "single_shot": _flag})
+
         elif key == "category_threshold":
             # The failure threshold that governs ONE rung. {category, count} is the shape the Config UI
             # sends; a {category: count} map is accepted too. Replaces the two legacy vendor-named
@@ -3081,49 +3114,8 @@ def apply_setting(key: str, value: Any,
                             "error": f"threshold for {category!r} must be 1-20 consecutive failures"}
                 thresholds[category] = n
             block["failure_thresholds"] = thresholds
-            # Drop the superseded shape so the file has ONE answer if both are ever read.
-            block.pop("escalation", None)
             _alias_ops.setdefault("category_threshold", {}).update(
                 {"thresholds": dict(thresholds)})
-
-        elif key == "escalation":
-            # LEGACY intent. It used to carry vendor-named keys; the categories they actually governed
-            # are `local` and `main`, so the write is folded into `failure_thresholds` and the old block
-            # is dropped. Kept advertised so an older UI keeps working rather than silently failing.
-            if not isinstance(value, Mapping):
-                return {"ok": False, "error": "escalation must be an object {setting: int}"}
-            thresholds = _failure_thresholds(block)
-            for name, raw_v in value.items():
-                category = LEGACY_THRESHOLD_KEYS.get(str(name)) or normalize_category(name)
-                if not category:
-                    return {"ok": False, "error": f"unknown escalation key {name!r}",
-                            "valid_keys": sorted(LEGACY_THRESHOLD_KEYS)}
-                try:
-                    n = int(raw_v)
-                except (TypeError, ValueError):
-                    return {"ok": False, "error": f"{name} must be an integer"}
-                # 0 would mean "escalate on the first failure" is off, which silently disables it.
-                if not 1 <= n <= 20:
-                    return {"ok": False, "error": f"{name} must be 1-20 consecutive failures"}
-                thresholds[category] = n
-            block["failure_thresholds"] = thresholds
-            block.pop("escalation", None)
-
-        elif key == "telemetry.escalation_ladder":
-            if not isinstance(value, (list, tuple)):
-                return {"ok": False, "error": "escalation_ladder must be a list of alias names"}
-            cleaned = [str(v).strip() for v in value if str(v).strip()]
-            if not cleaned:
-                return {"ok": False, "error": "escalation_ladder cannot be empty"}
-            unknown = [t for t in cleaned if t not in alias_names]
-            if unknown:
-                return {"ok": False, "error": f"unknown aliases in ladder: {unknown}",
-                        "configured": sorted(alias_names)}
-            if len(set(cleaned)) != len(cleaned):
-                return {"ok": False, "error": "escalation_ladder has duplicate aliases"}
-            telemetry = dict(block.get("telemetry") or {})
-            telemetry["escalation_ladder"] = cleaned
-            block["telemetry"] = telemetry
 
         # Read-modify-write of the TEXT is intentional: only the affected block changes.
         # An aux write touches the TOP-LEVEL `auxiliary:` section, which the orchestrate splice
@@ -3994,10 +3986,10 @@ def _budget_view(budget: Mapping[str, Any], settings: Mapping[str, Any],
         "codex": codex_allowance(),
         "overflow_alias": settings.get("free_alias_cap_overflow"),
         "overflow_events": overflow_events,
+        # Counts only. There is NO budget cap key any more (a plugin-side cap silently downgraded
+        # the judge), so the payload does not offer the page a knob it cannot honour.
         "sol_today": int(daily.get(today, 0) or 0),
         "sol_week": int(weekly.get(week, 0) or 0),
-        "sol_budget_per_day": settings.get("sol_budget_per_day"),
-        "sol_budget_per_week": settings.get("sol_budget_per_week"),
         "sol_total": int(budget.get("total") or 0),
         "dispatches_by_alias": budget.get("alias_requests") or {},
     }
@@ -4523,8 +4515,9 @@ def _health(settings: Mapping[str, Any], budget: Mapping[str, Any],
 
 # R19 decision: the compaction model ("glyph"/stealth/glyph-cluster:free) is an AUXILIARY
 #: (single-shot) route, NOT a routable alias. It is therefore intentionally absent from the alias
-#: list and the Routes table; it lives in `auxiliary.compression` and is editable via
-#: `compression_model`. The overview names it under `aux_routes`, never as a dispatch alias, so
+#: list and the Routes table; it lives in `auxiliary.compression` and is edited through the SAME
+#: `aux_chain` entry the routing grid writes (the separate `compression_model` knob was removed).
+#: The overview names it under `aux_routes`, never as a dispatch alias, so
 #: every view agrees. Do not "restore" it to the alias ladder.
 #:
 #: The auxiliary (single-shot) tasks this plugin routes, and what each one is FOR. Named `judge_*`
@@ -5045,7 +5038,7 @@ def overview(basalt_online: bool | None = None,
     for t in (settings.get("aliases") or []):
         name = str(t.get("name"))
         billing_by_alias[name] = normalize_billing(
-            t.get("billing") or ("metered" if t.get("paid") else "unmetered"))
+            t.get("billing"))
     billing_by_alias.setdefault(_judge_alias, "plan")
 
     _single_shot_names = {

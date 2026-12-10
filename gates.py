@@ -527,9 +527,14 @@ def _call_structured_judge(
     judge_model = str(route.get("model") or "").strip() or None
     patterns = settings.judge_model_patterns(route)
 
-    budget = store.budget_status(settings.sol_budget_per_day, settings.sol_budget_per_week)
-    use_judge = bool(budget["allowed"])
-    fallback_reason = "" if use_judge else "sol_budget_exhausted"
+    # NO JUDGE BUDGET CAP IS EVER IMPOSED. The counters are still read (the judge's own route/cost
+    # accounting stays intact) but always uncapped: a plugin-side ceiling made the gate silently
+    # review with a weaker model while reporting success, which is exactly what the gate exists to
+    # prevent. The provider quota is the only limit. A fallback now happens only when the judge
+    # cannot ANSWER.
+    budget = store.budget_status(0, 0)
+    use_judge = True
+    fallback_reason = ""
 
     if use_judge:
         try:
@@ -1036,8 +1041,11 @@ class GateHandlers:
                 "model": outcome["model"],
                 "provider": outcome["provider"],
                 "budget": {
+                    # `unlimited` is the honest report when NO cap exists: the plugin imposes no
+                    # judge budget, so "remaining_today: None" must not read as "unknown".
                     "remaining_today": budget_after["remaining_today"],
                     "remaining_week": budget_after["remaining_week"],
+                    "unlimited": bool(budget_after.get("unlimited")),
                 },
                 **({"revision_missing": True, "warning": (
                     "judge_plan returned verdict='change' but the judge supplied no revised_plan; "
@@ -1370,6 +1378,7 @@ class GateHandlers:
             "budget": {
                 "remaining_today": budget_after["remaining_today"],
                 "remaining_week": budget_after["remaining_week"],
+                "unlimited": bool(budget_after.get("unlimited")),
             },
         }
         if stop_count >= 2:

@@ -23,7 +23,6 @@ from .settings import (
     DEFAULT_ALIAS_CATEGORY,
     DEFAULT_BILLING,
     DEFAULT_FREE_ALIAS_CAP_PERIOD,
-    DEFAULT_JUDGE_ALIAS,
     OrchestrateSettings,
     VISION_CAPABLE_ALIASES,
     canonical_alias,
@@ -185,31 +184,28 @@ def _is_approval_task(agent_role: Any) -> bool:
 def _refuse_judge_alias_as_subagent(alias: str, settings: Any = None) -> None:
     """Refuse a SINGLE-SHOT alias on the SUBAGENT dispatch path.
 
-    Keyed to the alias's own declared capability — `single_shot`, or the Codex OAuth route that
-    serves the judge — NOT to `judge_alias`. This is a fact about the alias as a SUBAGENT: it is
-    single-shot and is never spawned. It must NOT be read as a restriction on judging.
-    judge_plan/judge_check reach the configured judge directly through ctx.llm and never call
-    route_task, so any alias in the table (local Basalt, another provider, or Sol) can serve as the
-    judge regardless of this guard.
+    The ONE limiter is the ENTRY's own declared capability: `single_shot` read from the alias
+    table. There is no name comparison and no provider comparison anywhere in this path — any alias
+    (local Basalt, another provider, or Sol) may serve as judge, worker, escalation target or main
+    orchestrator, and only an entry that DECLARES itself single-shot is never spawned.
+
+    This must NOT be read as a restriction on judging: judge_plan/judge_check reach the configured
+    judge directly through ctx.llm and never call route_task, so any alias in the table can serve as
+    the judge regardless of this guard.
     """
+    if settings is None:
+        return
     key = canonical_alias(alias)
-    single_shot = key == canonical_alias(DEFAULT_JUDGE_ALIAS)
-    if settings is not None:
-        try:
-            cfg = (settings.alias_map() or {}).get(key) or {}
-        except Exception:
-            cfg = {}
-        single_shot = (
-            single_shot
-            or bool(cfg.get("single_shot"))
-            or str(cfg.get("provider") or "").strip().lower() == "openai-codex"
-        )
-    if not single_shot:
+    try:
+        cfg = (settings.alias_map() or {}).get(key) or {}
+    except Exception:
+        cfg = {}
+    if not bool(cfg.get("single_shot")):
         return
     raise DelegationRouteError(
-        f"Alias {alias!r} is judge-only (single-shot) and cannot be spawned as a delegated "
-        "subagent. Call judge_plan/judge_check (which run the configured judge directly), or "
-        "delegate to another alias."
+        f"Alias {alias!r} declares single_shot and cannot be spawned as a delegated subagent. "
+        "Call judge_plan/judge_check (which run the configured judge directly), or clear "
+        "`single_shot` on that alias entry to use it as a worker."
     )
 
 
@@ -276,7 +272,8 @@ class OrchestrateDelegationProvider(DelegationProvider):
         return (
             "Probes local Basalt before dispatch; routes research/mapped edits locally when online "
             "and auto-skips to free Flint (262k) & Beam (1M) when offline, escalating failed tasks "
-            "up the ladder to DeepSeek (1M). Keeps GPT 6.2 Sol strictly out of agent loops."
+            "up the ladder. Any alias may be a worker; only an entry that declares single_shot is "
+            "kept out of spawning."
         )
 
     def _load(self, config: dict[str, Any]) -> OrchestrateSettings:
@@ -598,22 +595,18 @@ class OrchestrateDelegationProvider(DelegationProvider):
     def _is_single_shot_alias(
         name: str, aliases: dict[str, dict[str, Any]], settings: "OrchestrateSettings"
     ) -> bool:
-        """True when *name* cannot be dispatched as a delegated subagent.
+        """True when *name* declares `single_shot` and so cannot be spawned as a subagent.
 
-        Sol is the single-shot judge: `route_task` raises unconditionally for it. Any candidate scan
-        that walks "every configured alias" must exclude it, or a late fallback (cooldown, overflow)
-        can pick an alias that cannot run and the route dies at dispatch instead of degrading.
+        Read from the ENTRY's own capability only — never from the alias name or the provider. Any
+        candidate scan that walks "every configured alias" must exclude these, or a late fallback
+        (cooldown, overflow, escalation) can pick an alias that cannot run and the route dies at
+        dispatch instead of degrading.
         """
         key = canonical_alias(name)
         if key in _approval_allowed(settings) and key not in _approval_dispatchable(settings):
             return True
         cfg = aliases.get(name) or {}
-        if bool(cfg.get("single_shot")):
-            return True
-        if str(cfg.get("provider") or "").strip().lower() == "openai-codex":
-            # The Codex OAuth route serves the judge only.
-            return True
-        return False
+        return bool(cfg.get("single_shot"))
 
     def _pick_cooldown_alternative(self, alias: str, aliases: dict[str, dict[str, Any]],
                                    settings: OrchestrateSettings,
@@ -630,7 +623,7 @@ class OrchestrateDelegationProvider(DelegationProvider):
         overflow = str(settings.free_alias_cap_overflow or "").strip().lower()
         # The configured overflow leads only when it is not the paid `main` rung: a cooldown is
         # precisely the moment not to start paying.
-        if (overflow and overflow not in ("refuse", "sol") and overflow in aliases
+        if (overflow and overflow != "refuse" and overflow in aliases
                 and _alias_category(overflow, settings) != "main"):
             cands.append(overflow)
         category = _alias_category(alias, settings)
@@ -708,16 +701,18 @@ class OrchestrateDelegationProvider(DelegationProvider):
                 if _dispatchable(candidate):
                     return candidate
         # A role whose default alias is NOT Basalt does not need an offline fallback at all —
-        # `specialist`/`reviewer` are already on deepseek. Falling through to local_offline_alias
-        # silently DOWNGRADED them to flint whenever Basalt was down, and it did so for every task
-        # that explicitly asked for a Basalt alias too: a vision-hard architecture task landed on the
-        # weakest free model with no notice.
+        # `specialist`/`reviewer` are already on deepseek.
+        intended = settings.role_default_aliases.get(agent_role) if agent_role else None
         if agent_role:
-            intended = settings.role_default_aliases.get(agent_role)
             if intended and intended in aliases and _alias_category(intended, settings) != "local":
                 return intended
-        if _dispatchable(settings.local_offline_alias):
-            return settings.local_offline_alias
+        # THE ENTRY'S OWN CHAIN, when one is declared. The four-dropdown routing box stores
+        # primary/secondary/tertiary ON the alias, and those hops are a route the operator chose —
+        # walked after the role hops, before the category ladder invents one.
+        if intended:
+            for candidate in settings.alias_chain_for(intended):
+                if candidate != intended and _dispatchable(candidate):
+                    return candidate
         # Then the ladder ABOVE the local rung, cheapest capability first — supplemental, then main.
         # Never a name list: any alias the operator designated into those rungs is eligible.
         for category in CATEGORIES:
@@ -1361,10 +1356,11 @@ class OrchestrateDelegationProvider(DelegationProvider):
         else:
             requested_alias = settings.default_alias
 
-        # THE SUBAGENT ROLE GUARD, applied before any alias lookup so the message names the real
-        # reason. The judge-only alias (Sol by default) is single-shot and is never spawned. This
-        # does NOT restrict judging: judge_plan/judge_check call the configured alias directly and
-        # never route through here, so any alias in the table can still serve as the judge.
+        # THE SUBAGENT CAPABILITY GUARD, applied before any alias lookup so the message names the
+        # real reason. ONLY an entry that declares `single_shot` is refused; there is no name or
+        # provider test here, so any alias (including Sol) may be spawned unless its own entry says
+        # otherwise. This does NOT restrict judging: judge_plan/judge_check call the configured
+        # alias directly and never route through here, so any alias in the table can judge.
         _refuse_judge_alias_as_subagent(requested_alias, settings)
 
         # THE ROUTING TABLE FOR APPROVAL ROLES. An approval task may only be routed to an
@@ -1509,8 +1505,13 @@ class OrchestrateDelegationProvider(DelegationProvider):
                     task=task,
                     requested_alias=requested_alias,
                     role_hint=str(agent_role) if agent_role else None,
+                    # A candidate must be SPAWNABLE, not merely on the ladder: an entry that
+                    # declares single_shot is skipped in selection instead of being chosen and
+                    # then refused at dispatch. This reads the entry's capability only — no alias
+                    # name or provider is compared anywhere on the path.
+                    eligible=lambda n: not self._is_single_shot_alias(n, aliases, settings),
                 )
-                if was_esc and esc_alias in aliases and esc_alias.lower() != "sol":
+                if was_esc and esc_alias in aliases:
                     chosen_alias = esc_alias
                     task_escalated = True
             except Exception:
@@ -2206,7 +2207,7 @@ class OrchestrateDelegationProvider(DelegationProvider):
             return alias, False, res
 
         overflow = str(settings.free_alias_cap_overflow or "").strip().lower()
-        if not overflow or overflow == "refuse" or overflow not in aliases or overflow == "sol":
+        if not overflow or overflow == "refuse" or overflow not in aliases:
             window = "Daily" if res.get("period") == "day" else "Monthly"
             raise DelegationRouteError(
                 f"{window} allowance for `{alias}` is exhausted ({res['used']}/{cap} requests in "
@@ -2218,8 +2219,8 @@ class OrchestrateDelegationProvider(DelegationProvider):
                 f"Monthly allowance for `{alias}` is exhausted ({res['used']}/{cap}) and it is also "
                 f"the configured overflow alias; refusing rather than looping."
             )
-        # An approval task may never overflow onto a non-approved alias, even if that alias is the
-        # only one with quota left: approvals run only on deepseek or sol.
+        # An approval task may never overflow onto an alias that is not approval-capable, even if it
+        # is the only one with quota left: approvals run only on entries that declare the capability.
         if _is_approval_task(agent_role) and overflow not in _approval_allowed(settings):
             raise DelegationRouteError(
                 f"Monthly allowance for `{alias}` is exhausted and the configured overflow alias "

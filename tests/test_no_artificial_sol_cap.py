@@ -52,11 +52,21 @@ class NoArtificialSolCapTests(unittest.TestCase):
         s = _S.load_settings({})
         self.assertTrue(s.auto_review_enabled)
 
-    def test_a_user_can_still_set_an_explicit_brake(self) -> None:
-        """The escape hatch must survive: explicit config is honoured, it is just not the default."""
-        s = _S.load_settings({"sol_budget": {"per_day": 5, "per_week": 20}})
-        self.assertEqual(s.sol_budget_per_day, 5)
-        self.assertEqual(s.sol_budget_per_week, 20)
+    def test_an_explicit_brake_in_the_old_key_is_never_imposed(self) -> None:
+        """`sol_budget` was REMOVED: a judge budget cap is never imposed, explicit or not."""
+        import warnings
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            s = _S.load_settings({"sol_budget": {"per_day": 5, "per_week": 20}})
+        self.assertEqual(s.sol_budget_per_day, 0,
+                         "an explicit per-day brake must not be imposed")
+        self.assertEqual(s.sol_budget_per_week, 0,
+                         "an explicit per-week brake must not be imposed")
+        self.assertTrue(any("sol_budget" in str(w.message) for w in caught),
+                        "the ignored key must be announced, not silently dropped")
+        self.assertNotIn("sol_budget", _S.normalize_legacy_keys({"sol_budget": {"per_day": 5}}),
+                         "the retired key must be migrated out of the block, not carried forward")
 
 
 if __name__ == "__main__":

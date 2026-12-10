@@ -6,7 +6,7 @@ import hashlib
 import threading
 import time
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable, Iterable
 
 from ..settings import BASALT_SIBLING_ALIASES, ROLE_DEFAULT_ALIASES, canonical_alias
 from .config import TelemetryConfig
@@ -164,8 +164,15 @@ class TaskEscalationTracker:
             ok=ok,
         )
 
-    def next_alias(self, current_alias: str) -> str | None:
-        """The rung above ``current_alias``.
+    def next_alias(
+        self, current_alias: str, eligible: Callable[[str], bool] | None = None
+    ) -> str | None:
+        """The rung above ``current_alias``, or None when there is nowhere to go.
+
+        ``eligible`` is the CAPABILITY filter: a candidate that fails it (for example an entry that
+        declares ``single_shot`` and so cannot be spawned) is skipped and the walk continues to the
+        next rung, so a marked alias never becomes a dead end at dispatch. It is never a check on
+        the alias NAME or provider.
 
         An unrecognised name (a bare role like ``scout`` that leaked in as a alias) is resolved to
         that role's default alias first. It must never fall through to the END of the ladder, which
@@ -175,6 +182,13 @@ class TaskEscalationTracker:
         SAME local box; neither is a bigger window for the other, and a failure of one is not fixed
         by the other — it climbs PROVIDER-side to ``beam`` instead.
         """
+        def _take(candidates: Iterable[str]) -> str | None:
+            for candidate in candidates:
+                if eligible is not None and not eligible(candidate):
+                    continue
+                return candidate
+            return None
+
         ladder = self._config.escalation_ladder
         alias = str(current_alias or "").strip().lower()
         # Resolve a PRE-RENAME name first. A config or ledger written before the qwen4x4->qwen4
@@ -192,7 +206,7 @@ class TaskEscalationTracker:
             # Without this, `flint` was an unknown alias and next_alias() returned None, so a failed
             # flint task was never retried at all.
             after_local = [r for r in ladder if r != "qwen4" and r != "swift"]
-            return after_local[0] if after_local else None
+            return _take(after_local)
         if alias not in ladder:
             # A sibling that is deliberately OFF the ladder. `swift` is not a rung — it is an
             # alternative worker class, chosen rather than escalated into — but a FAILED swift task
@@ -213,11 +227,7 @@ class TaskEscalationTracker:
             # guess: None means "cannot escalate", and the caller keeps the requested alias.
             return None
         siblings = BASALT_SIBLING_ALIASES.get(alias, frozenset())
-        for nxt in ladder[idx + 1:]:
-            if nxt in siblings:
-                continue
-            return nxt
-        return None
+        return _take(nxt for nxt in ladder[idx + 1:] if nxt not in siblings)
 
     def resolve_route(
         self,
@@ -227,8 +237,15 @@ class TaskEscalationTracker:
         task: dict[str, Any],
         requested_alias: str,
         role_hint: str | None = None,
+        eligible: Callable[[str], bool] | None = None,
     ) -> tuple[str, bool]:
-        """Return (effective_alias, was_escalated) for OrchestrateDelegationProvider.route_task."""
+        """Return (effective_alias, was_escalated) for OrchestrateDelegationProvider.route_task.
+
+        ``eligible`` filters ESCALATION CANDIDATES by the entry's declared capability — an alias
+        marked single-shot is never selected (let alone selected and then refused at dispatch).
+        There is no name or provider check: any alias the ladder offers and the entry allows can be
+        the escalation target.
+        """
         if not self._config.task_escalation_enabled:
             return requested_alias, False
 
@@ -251,8 +268,8 @@ class TaskEscalationTracker:
         if not failed_alias:
             return requested_alias, False
 
-        upgraded = self.next_alias(failed_alias)
-        if not upgraded or upgraded == requested_alias or upgraded.lower() == "sol":
+        upgraded = self.next_alias(failed_alias, eligible=eligible)
+        if not upgraded or upgraded == requested_alias:
             return requested_alias, False
 
         self._ledger.record_escalation(

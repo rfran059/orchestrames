@@ -80,7 +80,10 @@ class SaveResponseReportsTransitionTests(unittest.TestCase):
 
     def test_route_disable_still_refuses_the_last_enabled_route(self) -> None:
         self._edit("route_disable", {"alias": "flint", "disabled": True})
-        res = self._edit("route_disable", {"alias": "qwen4", "disabled": True})
+        # `sol` is an ordinary shipped route now, so qwen4 is not the last enabled alias.
+        qwen4 = self._edit("route_disable", {"alias": "qwen4", "disabled": True})
+        self.assertTrue(qwen4.get("ok"), f"qwen4 is not the last route while sol is enabled: {qwen4}")
+        res = self._edit("route_disable", {"alias": "sol", "disabled": True})
         self.assertFalse(res.get("ok"), f"must refuse to empty the ladder: {res}")
         self.assertIn("zero enabled", str(res.get("error") or ""), res)
 

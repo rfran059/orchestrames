@@ -195,6 +195,11 @@ class SettingContractTests(unittest.TestCase):
             "model": "deepseek/deepseek-v4.1-flash", "billing": "metered",
         }).get("ok"))
         self.assertTrue(agg.apply_setting("judge_alias", "my-judge").get("ok"))
+        # The new judge must occupy the `main` rung before Sol is removed: every rung keeps at
+        # least one alias, and Sol is a real route now.
+        designated = agg.apply_setting("alias_category",
+                                       {"alias": "my-judge", "category": "main"})
+        self.assertTrue(designated.get("ok"), f"designating the new judge refused: {designated}")
         removed = agg.apply_setting("alias_remove", {"alias": "sol"})
         self.assertTrue(removed.get("ok"), f"deleting the replaced judge was refused: {removed}")
 

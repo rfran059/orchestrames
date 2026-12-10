@@ -404,7 +404,8 @@ class TestDashboardAggregate(unittest.TestCase):
         names = {t["name"] for t in settings["aliases"]}
         # Configured aliases plus the always-appended judge (sol), which is display-only.
         self.assertEqual(names, {"deepseek", "sol"}, f"alias parsing produced {names}")
-        self.assertTrue(next(t for t in settings["aliases"] if t["name"] == "sol").get("single_shot"))
+        # The shipped judge entry is an ORDINARY spawnable alias: nothing refuses it by name.
+        self.assertFalse(next(t for t in settings["aliases"] if t["name"] == "sol").get("single_shot"))
         # `supports_vision` is deliberately NOT a headline column any more (R23) — the capability
         # claim now travels as `trust_supports_vision`, which the Config toggle and the health
         # checks read. Asserting the removed key would re-introduce the column the cleanup removed.
@@ -511,7 +512,6 @@ class TestDashboardAggregate(unittest.TestCase):
         cfg = {"delegation": {"backends": {"orchestrate": {
             "max_parallel_subagents": 12,
             "qwen4_channels": 4,
-            "local_context_window": 131072,
             "aliases": [
                 {"name": "qwen4", "provider": "custom:basalt",
                  "model": "qwen4-35b-a3b-512k", "context_length": 131072,
@@ -778,7 +778,8 @@ class TestDashboardAggregate(unittest.TestCase):
 
         aliases = {t["name"]: t for t in data["config"]["aliases"]}
         self.assertIn("sol", aliases, "sol must appear in the alias ladder")
-        self.assertTrue(aliases["sol"]["single_shot"])
+        # Shipped as spawnable: `single_shot` is a capability the operator sets, default false.
+        self.assertFalse(aliases["sol"].get("single_shot"))
 
         o = data["overview"]
         # The split must be internally consistent and must ignore judge calls.
@@ -1254,9 +1255,10 @@ class TestDashboardAggregate(unittest.TestCase):
         The Config page now writes `role_chain` / `aux_chain`, and the page-side guards forbid a
         duplicate control for the legacy intents. That is only safe while the settings writer keeps
         ACCEPTING the legacy intents — an older caller, a saved script or a stale client still sends
-        `alias_assignment`, `offline_role_aliases`, `aux_route` and `compression_model`. If a rework
-        drops one, those callers fail while the page looks perfectly healthy, which is the silent
-        half-break this test exists to catch.
+        `alias_assignment`, `offline_role_aliases` and `aux_route`. If a rework drops one, those
+        callers fail while the page looks perfectly healthy, which is the silent half-break this
+        test exists to catch. (`compression_model` is deliberately NOT here: that control was
+        removed outright — it duplicated the compaction assignment — and is now refused.)
 
         So this pins acceptance AND the legacy keys each write must produce.
         """
@@ -1271,10 +1273,11 @@ class TestDashboardAggregate(unittest.TestCase):
         aux = agg.apply_setting("aux_route", {"task": "approval", "provider": "commandcode",
                                               "model": "deepseek/deepseek-v4.1-flash"})
         self.assertTrue(aux["ok"], aux)
-        compression = agg.apply_setting("compression_model",
-                                        {"provider": "commandcode",
-                                         "model": "deepseek/deepseek-v4.1-flash"})
-        self.assertTrue(compression["ok"], compression)
+        # REMOVED control: the compression assignment is gone (compaction owns the aux task) and
+        # must now be refused rather than silently accepted.
+        self.assertFalse(agg.apply_setting("compression_model",
+                                           {"provider": "commandcode",
+                                            "model": "deepseek/deepseek-v4.1-flash"}).get("ok"))
 
         raw = yaml.safe_load(cfg.read_text(encoding="utf-8"))
         block = raw["delegation"]["backends"]["orchestrate"]
@@ -1283,11 +1286,10 @@ class TestDashboardAggregate(unittest.TestCase):
         self.assertEqual(block["offline_role_aliases"]["thinker"], "beam")
         # `offline_role_aliases` still sets just the offline hop (and leaves the online one alone).
         self.assertEqual(block["offline_role_aliases"]["coder"], "flint")
-        # Both provider/model intents still land in the TOP-LEVEL `auxiliary.<task>` block the host
-        # actually routes from — not inside the orchestrate block.
+        # The provider/model intent still lands in the TOP-LEVEL `auxiliary.<task>` block the host
+        # actually routes from — not inside the orchestrate block. `auxiliary.compression` is not
+        # written here any more: only the compaction task is edited through `aux_route`.
         self.assertEqual(raw["auxiliary"]["approval"],
-                         {"provider": "commandcode", "model": "deepseek/deepseek-v4.1-flash"})
-        self.assertEqual(raw["auxiliary"]["compression"],
                          {"provider": "commandcode", "model": "deepseek/deepseek-v4.1-flash"})
         # And a legacy write must not invent a chain: an older caller's config stays legacy-shaped,
         # or the two halves would disagree about which shape is authoritative.
@@ -1496,6 +1498,16 @@ class TestDashboardAggregate(unittest.TestCase):
         # this row was exactly that redundancy. So a legacy key counts as covered only when the
         # chain intent that replaced it is actually saved by the UI — if the chain control is ever
         # rewired away, the legacy key goes missing again and this fails.
+        # The four-dropdown grid hands its intent to `routeEntry` instead of a literal save(), so
+        # count the intent the helper is HANDED. A control is a call that can fire, not a mention.
+        for m in re.finditer(r"routeEntry\(\s*'(?:role|aux)'[\s\S]{0,200}?'((?:role|aux)_chain)'", ui):
+            invoked.add(m.group(1))
+        # Scalar controls render through the row helpers, so the KEY is the first argument of the
+        # helper rather than the first argument of a literal save(). These rows all call save().
+        for m in re.finditer(
+                r"(?:numberRow|selectRow|textRow|listRow|boolRow|patternRow)"
+                r"\(\s*'([a-z_]+(?:\.[a-z_]+)*)'", ui):
+            invoked.add(m.group(1))
         superseded_by = {
             "alias_assignment": "role_chain",
             "offline_role_aliases": "role_chain",
@@ -1507,10 +1519,11 @@ class TestDashboardAggregate(unittest.TestCase):
             self.assertIn(replacement, invoked,
                           f"the UI no longer saves {replacement}, so {legacy} has no control at all")
             invoked.add(legacy)
-        # One editable key deliberately has no Config-tab control: the free-alias cap is owned by the
-        # Budget view. Requiring it here would force a duplicate, which is exactly what made the page
-        # long. It is still editable, just not from here.
-        budget_owned = {"free_alias_monthly_cap"}
+        # Keys editable on the backend whose control lives ELSEWHERE: the free-alias cap is owned by
+        # the Budget view, and `alias_single_shot` is a per-entry capability toggle the Config page
+        # must render in the alias table (backend intent + payload are exposed here; the page is
+        # rendered by desktop/plugin.js). Requiring it here would force a duplicate control.
+        budget_owned = {"free_alias_monthly_cap", "alias_single_shot"}
         missing = [k for k in mod.SETTINGS_WRITE_INTENT["editable"]
                    if k not in invoked and k not in budget_owned]
         self.assertEqual(missing, [], f"editable but never saved by the UI: {missing}")
@@ -2243,6 +2256,16 @@ class TestDashboardAggregate(unittest.TestCase):
         # backend for older callers, but the page writes `role_chain` / `aux_chain`, so those are the
         # calls that must exist. Asserting the replacement is present — not just excusing the legacy
         # key — is what keeps "the operator can change routing from this page" a real contract.
+        # The four-dropdown grid hands its intent to `routeEntry` instead of a literal save(), so
+        # count the intent the helper is HANDED. A control is a call that can fire, not a mention.
+        for m in re.finditer(r"routeEntry\(\s*'(?:role|aux)'[\s\S]{0,200}?'((?:role|aux)_chain)'", ui):
+            invoked.add(m.group(1))
+        # Scalar controls render through the row helpers, so the KEY is the first argument of the
+        # helper rather than the first argument of a literal save(). These rows all call save().
+        for m in re.finditer(
+                r"(?:numberRow|selectRow|textRow|listRow|boolRow|patternRow)"
+                r"\(\s*'([a-z_]+(?:\.[a-z_]+)*)'", ui):
+            invoked.add(m.group(1))
         superseded_by = {
             "alias_assignment": "role_chain",
             "offline_role_aliases": "role_chain",
@@ -2252,10 +2275,11 @@ class TestDashboardAggregate(unittest.TestCase):
             self.assertIn(replacement, invoked,
                           f"no save('{replacement}') call renders, so the {legacy} control is gone too")
             invoked.add(legacy)
-        # One editable key deliberately has no Config-tab control: the free-alias cap is owned by the
-        # Budget view. Requiring it here would force a duplicate, which is exactly what made the page
-        # long. It is still editable, just not from here.
-        budget_owned = {"free_alias_monthly_cap"}
+        # Keys editable on the backend whose control lives ELSEWHERE: the free-alias cap is owned by
+        # the Budget view, and `alias_single_shot` is a per-entry capability toggle the Config page
+        # must render in the alias table (backend intent + payload are exposed here; the page is
+        # rendered by desktop/plugin.js). Requiring it here would force a duplicate control.
+        budget_owned = {"free_alias_monthly_cap", "alias_single_shot"}
         missing = [k for k in mod.SETTINGS_WRITE_INTENT["editable"]
                    if k not in invoked and k not in budget_owned]
         self.assertEqual(missing, [], f"editable but no control can render: {missing}")
@@ -2265,7 +2289,9 @@ class TestDashboardAggregate(unittest.TestCase):
         self.assertIn("telemetry", payload, "controls need the telemetry map")
         self.assertIn("basalt_health_url", payload)
         self.assertIn("basalt_probe_timeout_s", payload)
-        self.assertIn("local_offline_alias", payload)
+        self.assertNotIn("local_offline_alias", payload,
+                         "the local->offline box was REMOVED; the chain hops cover it")
+        self.assertIn("routing", payload, "aux routes must sit beside routing in the payload")
         self.assertIn("edit_tools", payload)
         self.assertIn("shell_tools", payload)
 
@@ -3244,8 +3270,6 @@ class TestOrchestratePluginV2(unittest.TestCase):
                         "basalt_health_url": "http://127.0.0.1:1/v1/models",
                         "basalt_probe_timeout_s": 0.2,
                         "basalt_probe_ttl_s": 0.0,
-                        "sol_budget": {"per_day": 2, "per_week": 5},
-                        "escalation": {"local_fail_threshold": 2, "deepseek_fail_threshold": 2},
                     }
                 },
             }
@@ -3326,8 +3350,8 @@ class TestOrchestratePluginV2(unittest.TestCase):
             self.health.invalidate()
 
             r_scout_off = provider.route_task({"agent_role": "scout", "goal": "map files offline"}, dcfg)
-            # Basalt offline now prefers solar (524k) over flint (262k): same free class, and the
-            # larger window means fewer compactions on exactly the sweeps a scout runs.
+            # Basalt offline falls to the role's declared OFFLINE hop (solar). The removed
+            # `local_offline_alias` box used to force this; the per-role hop decides now.
             self.assertEqual(r_scout_off["model"], "upstage/solar-mini-4-5:free")
             self.assertEqual(r_scout_off["label"], "solar:scout(basalt-offline)")
 
@@ -3340,9 +3364,9 @@ class TestOrchestratePluginV2(unittest.TestCase):
             self.assertEqual(r_thinker_off["model"], "reflection/beam-contributor:free")
             self.assertEqual(r_thinker_off["label"], "beam:thinker")
 
-            # A bare `alias=local` (no role) also degrades to Flint, not Beam.
+            # A bare `alias=qwen4` (no role) also degrades to Flint, not Beam.
             r_local_off = provider.route_task({"alias": "qwen4", "goal": "anything"}, dcfg)
-            self.assertEqual(r_local_off["model"], "upstage/solar-mini-4-5:free")
+            self.assertEqual(r_local_off["model"], "recursive/flint-v1.1:free")
 
             rt = OrchestrateRuntime(
                 store=self.store, get_settings=lambda: load_settings(cfg), health=self.health
@@ -3461,7 +3485,9 @@ class TestOrchestratePluginV2(unittest.TestCase):
             self.assertEqual(res2["verdict"], "run")
             # `edits_unblocked` is now informational: there is no per-edit plan gate.
             self.assertTrue(res2["edits_unblocked"])
-            self.assertEqual(res2["budget"]["remaining_today"], 0)
+            # NO judge budget cap is imposed, so the counter reports UNLIMITED rather than a
+            # remaining-today of 0 that used to force the next call onto the fallback.
+            self.assertTrue(res2["budget"]["unlimited"], res2["budget"])
             # An edit is allowed with no plan approval at all — the gate is gone by design.
             self.assertIsNone(
                 runtime.on_pre_tool_call(
@@ -3495,9 +3521,12 @@ class TestOrchestratePluginV2(unittest.TestCase):
             )
             self.assertTrue(res3["ok"])
             self.assertEqual(res3["verdict"], "release")
+            # The third fake answer comes from a DIFFERENT provider/model, so the gate reports the
+            # judge as unavailable — a fallback for the right reason (it did not answer), never
+            # because a plugin-side budget said to skip it.
             self.assertTrue(res3["fallback_used"])
-            self.assertEqual(res3["fallback_reason"], "sol_budget_exhausted")
-            self.assertEqual(res3["judge_alias"], "fallback_deepseek")
+            self.assertIn("unavailable", res3["fallback_reason"])
+            self.assertEqual(res3["judge_alias"], "fallback_quota")
             released_fp = res3["fingerprint"]
 
             # THE REGRESSION THIS TEST USED TO MISS: staging the identical change must not void
@@ -5198,11 +5227,11 @@ class TestGateScope(unittest.TestCase):
         # A benign short flag cluster (`-q` quiet, `-v` verbose) is still allowed.
         self.assertIsNone(rules.push_authorization_problem("git push -qv origin main", repo_s, head))
 
-    def test_sol_alias_cannot_be_reached_through_a_role(self) -> None:
-        """The subagent-Sol ban must hold for role maps and default_alias, not just `alias='sol'`.
+    def test_sol_alias_is_reachable_through_a_role_like_any_other_alias(self) -> None:
+        """A role map naming Sol routes to Sol: the entry is spawnable, not banned by name.
 
-        Only the explicit-alias path was guarded, so `role_default_aliases: {specialist: sol}` routed
-        gpt-6.2-sol to a subagent.
+        Only an entry that declares `single_shot` may be refused, so a role pointing at the shipped
+        judge alias works — the old name-based ban is gone.
         """
         aliases = [
             {"name": "flint", "provider": "commandcode", "model": "recursive/flint-v1.1:free"},
@@ -5215,8 +5244,9 @@ class TestGateScope(unittest.TestCase):
         cfg = {"delegation": {"backend": "orchestrate", "backends": {"orchestrate": {
             "aliases": aliases, "role_default_aliases": {"specialist": "sol"},
         }}}}
-        with self.assertRaises(DelegationRouteError):
-            provider.route_task({"agent_role": "specialist", "goal": "x"}, cfg)
+        route = provider.route_task({"agent_role": "specialist", "goal": "x"}, cfg)
+        self.assertEqual(route["provider"], "openai-codex")
+        self.assertEqual(route["model"], "gpt-6.2-sol")
 
     def test_malformed_telemetry_config_does_not_raise_at_attach(self) -> None:
         """One bad number must not take the whole telemetry subsystem down.
@@ -5361,10 +5391,12 @@ class TestGateScope(unittest.TestCase):
             "an unparseable cap must keep the default, not become unmetered",
         )
         self.assertEqual(_ls({"free_alias_monthly_cap": {"flint": 50}}).free_alias_monthly_cap["flint"], 50)
-        self.assertEqual(
-            _ls({"local_context_window": 131072,
-                 "aliases": [{"name": "qwen4", "model": "m", "context_length": 131072}]}).local_context_window,
-            131072,
+        from orchestrate.settings import normalize_legacy_keys as _nlk
+
+        self.assertNotIn(
+            "local_context_window",
+            _nlk({"local_context_window": 131072}),
+            "the removed local context override must be migrated out of the block",
         )
         self.assertFalse(_ls({"enabled_by_default": "false"}).enabled_by_default)
 

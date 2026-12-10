@@ -239,7 +239,7 @@ class OrchestrateCommand:
             merged[key] = merged.get(key, 0) + n
         if not merged:
             return "none"
-        order = [t.get("name") for t in settings.aliases] + ["sol"]
+        order = [t.get("name") for t in settings.aliases] + [settings.judge_alias]
         ranked = sorted(
             merged.items(),
             key=lambda kv: (order.index(kv[0]) if kv[0] in order else len(order), -kv[1]),

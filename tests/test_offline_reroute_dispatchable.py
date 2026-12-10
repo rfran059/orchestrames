@@ -37,13 +37,17 @@ ALIASES = {
 
 
 class OfflineRerouteDispatchableTests(unittest.TestCase):
-    def test_a_sol_offline_alias_is_refused_and_a_worker_is_chosen(self) -> None:
-        """`local_offline_alias: sol` must not become a delegated route."""
+    def test_a_sol_fallback_hop_is_refused_and_a_worker_is_chosen(self) -> None:
+        """A chain hop naming the judge must not become a delegated route.
+
+        The `local -> offline` box is gone; the chain's later hops carry the fallback now, so the
+        guard is exercised through a declared chain hop instead.
+        """
         st = load_settings({"delegation": {"backends": {"orchestrate": {
             "aliases": list(ALIASES.values()),
-            "local_offline_alias": "sol",
+            "role_chain": {"worker": ["qwen4", "sol"]},
         }}}})
-        chosen = _provider()._pick_offline_alias(None, st, ALIASES)
+        chosen = _provider()._pick_offline_alias("worker", st, ALIASES)
         self.assertNotEqual(chosen, "sol", "the judge can never be a delegated worker")
         self.assertIn(chosen, ("solar", "flint", "beam"))
 
@@ -57,13 +61,13 @@ class OfflineRerouteDispatchableTests(unittest.TestCase):
         self.assertNotEqual(chosen, "sol",
                             "an offline_role_aliases entry naming the judge must be ignored")
 
-    def test_a_normal_offline_alias_still_works(self) -> None:
-        """The guard must not overfire: a legitimate configured fallback is still honoured."""
+    def test_a_normal_fallback_hop_still_works(self) -> None:
+        """The guard must not overfire: a legitimate configured hop is still honoured."""
         st = load_settings({"delegation": {"backends": {"orchestrate": {
             "aliases": list(ALIASES.values()),
-            "local_offline_alias": "beam",
+            "role_chain": {"worker": ["qwen4", "beam"]},
         }}}})
-        self.assertEqual(_provider()._pick_offline_alias(None, st, ALIASES), "beam")
+        self.assertEqual(_provider()._pick_offline_alias("worker", st, ALIASES), "beam")
 
 
 if __name__ == "__main__":

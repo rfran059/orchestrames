@@ -1774,8 +1774,6 @@ function ConfigView({ data, onSave }) {
   const aliases = c.aliases || []
   const tel = c.telemetry || {}
   const offline = c.offline_role_aliases || {}
-  // `caps` / `capPeriods` / `hasDailyCap` were removed: the monthly-cap block they fed is gone
-  // (the allowance now lives on Budget), so they were computed every render and never read.
   const cap = data?.capacity
   const onlineRole = c.role_default_aliases || {}
   const aliasNames = aliases.map((t) => t.name)
@@ -1784,7 +1782,6 @@ function ConfigView({ data, onSave }) {
   const [saving, setSaving] = useState(null)
   const [result, setResult] = useState(null)
   const [draft, setDraft] = useState({})
-  const [roleDraft, setRoleDraft] = useState({})
   // The judge is one alias, chosen from the SAME table every other dropdown reads. Its draft key
   // and busy token are both `judge_alias`, so the control's compare matches what save() publishes.
   const judgeCurrent = String(c.judge_alias || '')
@@ -1824,44 +1821,196 @@ function ConfigView({ data, onSave }) {
     colorScheme: 'dark',
   }
   const optionStyle = { background: C.bg, color: C.fg }
-  // Micro-labels inside a table cell ('ctx', 'par'): lowercase and NOT uppercase-transformed, so a
-  // row of readings reads as a row rather than as a second header.
+  // Micro-labels inside a table cell ('par'): lowercase and NOT uppercase-transformed, so a row of
+  // readings reads as a row rather than as a second header.
   const microLabel = { fontSize: '10px', color: C.muted, whiteSpace: 'nowrap' }
 
-  // One ordered chain per role, from the backend: {role: [primary, secondary, tertiary]} with null
-  // in unused slots. A config that predates the chain still renders truthfully: its primary and
-  // Basalt-offline maps become the first two hops instead of the page showing empty selects.
+  // ---- routing data -------------------------------------------------------------------------
+  // One ordered chain per route entry, from the backend:
+  // {role|task: [primary, secondary, tertiary, escalation]} with null in unused slots. A config
+  // that predates the chain still renders truthfully: its primary and Basalt-offline maps become
+  // the first two hops instead of the page showing empty selects.
   const roleChain = (c.role_chain && typeof c.role_chain === 'object') ? c.role_chain : {}
   const auxChain = (c.aux_chain && typeof c.aux_chain === 'object') ? c.aux_chain : {}
-  // The ALLOWED ordered billing set, reported by the backend. Absent means display-only rather than
-  // a guessed cycle: inventing an order here could offer a class the writer refuses.
+  // The ALLOWED ordered billing set, reported by the backend. Absent means display-only rather
+  // than a guessed cycle: inventing an order here could offer a class the writer refuses.
   const billingClasses = Array.isArray(c.billing_classes) && c.billing_classes.length
     ? c.billing_classes : null
-  const CHAIN_SLOTS = ['primary', 'secondary', 'tertiary']
-  const chainFor = (role) => {
-    const given = Array.isArray(roleChain[role]) ? roleChain[role] : null
-    if (given) return [0, 1, 2].map((i) => (given[i] == null ? '' : String(given[i])))
-    return [onlineRole[role] || '', offline[role] || '', '']
+  // FOUR dropdowns per entry, always in this order: the three chain hops, then the alias this entry
+  // escalates to. Escalation belongs to the entry it escalates FROM, so it is rendered INSIDE the
+  // entry — never as a second section and never as a global ladder control.
+  const ROUTE_SLOTS = ['primary', 'secondary', 'tertiary', 'escalation']
+  const padChain = (given, fallback) => {
+    const src = (Array.isArray(given) && given.length) ? given : (fallback || [])
+    return ROUTE_SLOTS.map((_, i) => (src[i] == null ? '' : String(src[i])))
   }
+  const chainFor = (role) => padChain(roleChain[role], [onlineRole[role] || '', offline[role] || ''])
+  const auxChainFor = (task) => padChain(auxChain[task], [])
   // Roles present in any map, plus the canonical set so nothing is hidden.
   const chainRoles = [...new Set([...ROLES, ...Object.keys(onlineRole), ...Object.keys(offline),
                                   ...Object.keys(roleChain)])]
+  // NO judge rows in the grid: the judge is ONE setting (`judge_alias`), chosen above the grid. A
+  // chain for it would be overridden by that alias, and the fallback judge is a distinct fixed
+  // auxiliary task, not the next hop of the same chain.
+  const auxEntries = (data?.aux_routes || [])
+    .filter((a) => a.task !== 'judge_sol' && a.task !== 'judge_fallback')
 
-  // CATEGORY is optional on an alias entry, and `failure_thresholds` is optional on the config.
-  // A config that predates either must render NO control rather than a dead one: a column of '—'
-  // cells or a threshold row for a key the writer does not read is exactly the cosmetic control
-  // this page is removing. So the column appears only when at least one entry carries a category,
-  // and a threshold row only for a category the payload actually reports.
-  const hasCategory = aliases.some((t) => t.category != null && t.category !== '')
-  // The ordered set the category control cycles. The backend may publish its own order; absent
+  // The ordered set the category control offers. The backend may publish its own order; absent
   // that, the fixed contract order applies (local → supplemental → main).
   const categoryCycle = (Array.isArray(c.category_classes) && c.category_classes.length)
     ? c.category_classes : CATEGORY_CYCLE
+  // ONE failure threshold per category, read from `failure_thresholds`. The legacy `escalation`
+  // map held the same two decisions under an older name, so it is NOT rendered as a second control.
   const thresholds = (c.failure_thresholds && typeof c.failure_thresholds === 'object')
-    ? c.failure_thresholds : null
-  const thresholdCategories = thresholds
-    ? ['local', 'main', 'supplemental'].filter((k) => thresholds[k] != null && thresholds[k] !== '')
-    : []
+    ? c.failure_thresholds : {}
+
+  // ONE entry in the routing grid: a name and exactly FOUR dropdowns. A change saves the whole
+  // four-slot chain in one intent, so moving the primary can never drop a fallback the user set.
+  const routeEntry = (kind, key, label, note, chain, intent, intentKey) => jsxs('div', {
+    'data-orch-route-entry': `${kind}:${key}`,
+    'data-orch-route-kind': kind,
+    ...(kind === 'aux' ? { 'data-orch-aux': key } : {}),
+    style: { border: `1px solid ${C.border}`, borderRadius: '7px', padding: '7px 9px',
+      background: C.card, minWidth: 0, display: 'flex', flexDirection: 'column', gap: '5px' },
+    children: [
+      jsxs('div', { style: { display: 'flex', alignItems: 'baseline', gap: '6px', minWidth: 0 }, children: [
+        jsx('span', { style: { ...S.mono, fontSize: '11px', fontWeight: 600, whiteSpace: 'nowrap',
+          textTransform: kind === 'role' ? 'capitalize' : 'none' }, children: label }),
+        jsx('span', { style: { fontSize: '9.5px', color: C.muted, overflow: 'hidden',
+          textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, children: note }),
+      ] }),
+      jsx('div', {
+        style: { display: 'grid', gridTemplateColumns: 'repeat(4, minmax(0, 1fr))', gap: '5px' },
+        children: ROUTE_SLOTS.map((slot, i) => jsxs('div', {
+          style: { display: 'flex', flexDirection: 'column', gap: '2px', minWidth: 0 },
+          children: [
+            jsx('span', { style: { fontSize: '9px', color: C.muted, textTransform: 'uppercase',
+              letterSpacing: '0.04em', whiteSpace: 'nowrap' }, children: slot }),
+            jsx('select', {
+              'data-orch-route-slot': slot,
+              value: chain[i] || '',
+              disabled: saving === `${kind}:${key}`,
+              onChange: (e) => {
+                const next = chain.map((vv, j) => (j === i ? e.target.value : vv))
+                save(intent, { [intentKey]: next.map((vv) => (vv || null)) },
+                     `${label} ${slot}`, `${kind}:${key}`)
+              },
+              style: { ...selectStyle, minWidth: 0, width: '100%', padding: '2px 4px',
+                fontSize: '10.5px' },
+              children: [
+                jsx('option', { value: '', style: optionStyle,
+                  children: i === 0 ? '— none —'
+                    : (i === 3 ? '— no escalation —' : '— no fallback —') }, '__none'),
+                ...aliasNames.map((tn) =>
+                  jsx('option', { value: tn, style: optionStyle, children: tn }, tn)),
+              ],
+            }),
+          ],
+        }, slot)),
+      }),
+    ],
+  }, `${kind}:${key}`)
+
+  // ---- plain setting rows -------------------------------------------------------------------
+  // Every remaining setting is rendered as one labelled row with its own save button: there is no
+  // "advanced" drawer on this page, so nothing is hidden behind a control the operator must find.
+  const labelStyle = { ...S.mono, width: '150px', flexShrink: 0 }
+  const saveTab = (key, onClick, dirty) => jsx('button', {
+    disabled: saving === key || !dirty,
+    onClick,
+    style: { ...S.tab(false), border: `1px solid ${C.border}`, opacity: dirty ? 1 : 0.45 },
+    children: saving === key ? '…' : 'save',
+  })
+
+  const numberRow = (key, label, current, min, max, step) => jsxs('div', {
+    style: { display: 'flex', alignItems: 'center', gap: '8px' },
+    children: [
+      jsx('span', { style: labelStyle, children: label }),
+      jsx('input', {
+        type: 'number', min, max, step,
+        value: draft[key] ?? (current ?? ''),
+        onChange: (e) => setDraft((d) => ({ ...d, [key]: e.target.value })),
+        style: fieldStyle,
+      }),
+      saveTab(key, () => save(key, Number(draft[key]), label), draft[key] != null),
+    ],
+  }, key)
+
+  const textRow = (key, label, current) => jsxs('div', {
+    style: { display: 'flex', alignItems: 'center', gap: '8px' },
+    children: [
+      jsx('span', { style: labelStyle, children: label }),
+      jsx('input', {
+        type: 'text',
+        value: draft[key] ?? (current ?? ''),
+        onChange: (e) => setDraft((d) => ({ ...d, [key]: e.target.value })),
+        style: { ...fieldStyle, flex: 1 },
+      }),
+      saveTab(key, () => save(key, String(draft[key] ?? ''), label), draft[key] != null),
+    ],
+  }, key)
+
+  const boolRow = (key, label, current) => jsxs('div', {
+    style: { display: 'flex', alignItems: 'center', gap: '8px' },
+    children: [
+      jsx('span', { style: labelStyle, children: label }),
+      jsx('input', {
+        type: 'checkbox',
+        checked: draft[key] ?? !!current,
+        onChange: (e) => setDraft((d) => ({ ...d, [key]: e.target.checked })),
+      }),
+      saveTab(key, () => save(key, Boolean(draft[key] ?? current), label), draft[key] != null),
+    ],
+  }, key)
+
+  const listRow = (key, label, current) => jsxs('div', {
+    style: { display: 'flex', alignItems: 'flex-start', gap: '8px' },
+    children: [
+      jsx('span', { style: labelStyle, children: label }),
+      jsx('textarea', {
+        rows: 3,
+        value: draft[key] ?? (Array.isArray(current) ? current.join('\n') : ''),
+        onChange: (e) => setDraft((d) => ({ ...d, [key]: e.target.value })),
+        style: { ...fieldStyle, flex: 1, fontFamily: 'monospace', resize: 'vertical' },
+      }),
+      saveTab(key, () => save(key, String(draft[key] || '').split(/[\s,]+/).map((x) => x.trim()).filter(Boolean), label),
+              draft[key] != null),
+    ],
+  }, key)
+
+  const patternRow = (key, label, current) => jsxs('div', {
+    style: { display: 'flex', alignItems: 'center', gap: '8px' },
+    children: [
+      jsx('span', { style: labelStyle, children: label }),
+      jsx('input', {
+        type: 'text',
+        value: draft[key] ?? (Array.isArray(current) ? current.join(', ') : ''),
+        onChange: (e) => setDraft((d) => ({ ...d, [key]: e.target.value })),
+        style: { ...fieldStyle, flex: 1 },
+      }),
+      saveTab(key, () => save(key, String(draft[key] || '').split(',').map((x) => x.trim()).filter(Boolean), label),
+              draft[key] != null),
+    ],
+  }, key)
+
+  const selectRow = (key, label, current, options, emptyLabel) => jsxs('div', {
+    style: { display: 'flex', alignItems: 'center', gap: '8px' },
+    children: [
+      jsx('span', { style: labelStyle, children: label }),
+      jsx('select', {
+        value: draft[key] ?? (current || ''),
+        onChange: (e) => setDraft((d) => ({ ...d, [key]: e.target.value })),
+        style: selectStyle,
+        children: [
+          emptyLabel != null && jsx('option', { value: '', style: optionStyle, children: emptyLabel }, '__none'),
+          ...options.map(([v, text]) => jsx('option', { value: v, style: optionStyle, children: text }, v)),
+        ],
+      }),
+      saveTab(key, () => save(key, draft[key], label), draft[key] != null),
+    ],
+  }, key)
+
+  const aliasOptions = aliasNames.map((tn) => [tn, tn])
 
   return jsxs('div', {
     style: VSTACK,
@@ -1875,252 +2024,263 @@ function ConfigView({ data, onSave }) {
           jsx(Stat, { label: 'Main model', value: c.main_model || '—', note: c.main_provider || '' }),
           jsx(Stat, { label: 'Backend', value: c.backend || '—', note: `default alias ${c.default_alias || '—'}` }),
           jsx(Stat, { label: 'Max parallel', value: num(c.max_parallel_subagents), note: 'subagents' }),
-          jsx(Stat, { label: 'Local context', value: c.local_context_window ? `${num(c.local_context_window)} ctx` : '—', note: 'per lane' }),
         ] }),
       }),
 
       jsx(Card, {
         title: 'Model aliases',
-        desc: 'Configured aliases, cheapest first. Vision capability is what the router uses to decide whether an image task can land here. Billing and thinking are cycled in place; the label shown is the value the router reads.',
+        desc: 'One line per alias: name, provider, model, thinking effort, billing and the row actions. The category is assigned per alias in the actions cell — there is no column for it — and vision, parallel channels and the single-shot judge-only flag sit there too. Every value shown is the value the router reads.',
         children: aliases.length === 0
           ? jsx(Empty, { children: 'No aliases array in config — the plugin defaults apply.' })
           : jsxs('div', { style: { display: 'flex', flexDirection: 'column', gap: '12px' }, children: [
-              // ONE row per alias, read LEFT TO RIGHT. The two-column card grid split a single
-              // entry across the page and made its fields read top-to-bottom; this table keeps the
-              // name, model, billing, thinking, vision, category and status of ONE alias on one
-              // line. `data-orch-alias-table="one"` marks the single-column layout the tests pin.
+              // ONE row per alias, read LEFT TO RIGHT, and nothing in it wraps to a second line.
               jsx('div', { style: { overflowX: 'auto' }, children: jsxs('table', {
                 'data-orch-alias-table': 'one',
                 style: S.table,
                 children: [
                   jsx('thead', { children: jsxs('tr', { children: [
                     jsx('th', { style: S.th, children: 'Alias' }),
-                    jsx('th', { style: S.th, children: 'Provider / model' }),
-                    jsx('th', { style: S.th, children: 'Billing' }),
+                    jsx('th', { style: S.th, children: 'Provider' }),
+                    jsx('th', { style: S.th, children: 'Model' }),
                     jsx('th', { style: S.th, children: 'Thinking' }),
-                    jsx('th', { style: S.th, children: 'Vision' }),
-                    // The category column exists only when the payload carries categories at all.
-                    hasCategory && jsx('th', { key: 'category', style: S.th, children: 'Category' }),
+                    jsx('th', { style: S.th, children: 'Billing' }),
+                    // NOT headed "Enabled": every status word on this page is a lowercase tag, and a
+                    // capitalised header would collide with that rule. The pill itself says enabled.
                     jsx('th', { style: S.th, children: 'Status' }),
-                    jsx('th', { style: { ...S.th, textAlign: 'right' }, children: '' }),
+                    jsx('th', { style: { ...S.th, textAlign: 'right' }, children: 'Actions' }),
                   ] }) }),
                   jsx('tbody', { children: aliases.map((t) => {
-                  const provDraft = draft[`provider:${t.name}`]
-                  const modelDraft = draft[`model:${t.name}`]
-                  const pending = (provDraft != null && provDraft !== t.provider) || (modelDraft != null && modelDraft !== t.model)
-                  const disabled = !!t.disabled || (c.disabled_aliases || data?.disabled_aliases || []).includes(t.name)
-                  // Billing: the ORDERED set the backend reports, never a guessed list. `-1` (a class
-                  // the backend did not report, or the legacy `free` token) advances to the FIRST one.
-                  const billCur = billingLabel(t)
-                  const billAt = billingClasses ? billingClasses.indexOf(billCur) : -1
-                  const billNext = billingClasses
-                    ? billingClasses[(billAt + 1 + billingClasses.length) % billingClasses.length]
-                    : null
-                  // Thinking: the provider decides the allowed set, and an EMPTY set means it ignores
-                  // thinking. A control that cycles one value, or does nothing, is the cosmetic button
-                  // this page is getting rid of — so those cases render as plain text, not a button.
-                  const thinkOpts = Array.isArray(t.thinking_options)
-                    ? t.thinking_options.filter((v) => v != null && v !== '') : []
-                  const thinkCur = t.thinking || thinkOpts[0] || ''
-                  const thinkAt = thinkOpts.indexOf(thinkCur)
-                  const thinkNext = thinkOpts.length > 1
-                    ? thinkOpts[(thinkAt + 1 + thinkOpts.length) % thinkOpts.length] : null
-                  // Category: cycles the allowed set in place, exactly like billing. An entry with no
-                  // category renders text (never a button that would invent a value on first click).
-                  const catCur = String(t.category || '')
-                  const catAt = categoryCycle.indexOf(catCur.toLowerCase())
-                  const catNext = categoryCycle[(catAt + 1 + categoryCycle.length) % categoryCycle.length]
-                  return jsxs('tr', {
-                    'data-orch-alias': t.name,
-                    style: disabled ? { opacity: 0.5 } : undefined,
-                    children: [
-                      // NAME. Rename on Enter, or with the button that appears once the field differs
-                      // from the saved name.
-                      jsx('td', { style: { ...S.td, whiteSpace: 'nowrap' }, children: jsxs('div', {
-                        style: { display: 'flex', alignItems: 'center', gap: '6px' },
-                        children: [
-                        jsx('input', {
-                          value: draft[`name:${t.name}`] ?? t.name,
-                          onChange: (e) => setDraft((d) => ({ ...d, [`name:${t.name}`]: e.target.value })),
-                          onKeyDown: (e) => {
-                            if (e.key !== 'Enter') return
-                            const to = String(draft[`name:${t.name}`] ?? '').trim()
-                            if (to && to !== t.name) {
-                              save('alias_rename', { [t.name]: to }, `rename ${t.name} → ${to}`, `name:${t.name}`)
-                            }
-                          },
-                          style: { ...fieldStyle, width: '104px' },
-                          title: 'Rename this alias — the cap table, both role maps, the overflow target and the escalation ladder all follow',
-                        }),
-                        (draft[`name:${t.name}`] != null && (draft[`name:${t.name}`] || '').trim() !== t.name) &&
-                          jsx('button', {
-                            disabled: saving === `name:${t.name}`,
-                            onClick: () => {
-                              const to = (draft[`name:${t.name}`] || '').trim()
-                              if (to) save('alias_rename', { [t.name]: to },
-                                           `rename ${t.name} → ${to}`, `name:${t.name}`)
-                            },
-                            style: { ...S.tab(false), border: `1px solid ${C.ok}`, color: C.ok },
-                            children: saving === `name:${t.name}` ? '…' : 'rename',
-                          }),
-                        ],
-                      }) }),
-                      // PROVIDER / MODEL, with the two readings that qualify it on the line beneath:
-                      // the context window the endpoint reports and the parallel channels it accepts.
-                      jsx('td', { style: { ...S.td, minWidth: '250px' }, children: jsxs('div', {
-                        style: { display: 'flex', flexDirection: 'column', gap: '5px', minWidth: 0 },
-                        children: [
-                        jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }, children: [
-                          jsx('input', {
-                            list: `models-${t.name}`,
-                            value: modelDraft ?? t.model ?? '',
-                            onChange: (e) => setDraft((d) => ({ ...d, [`model:${t.name}`]: e.target.value })),
-                            style: { ...fieldStyle, ...S.mono, flex: '1 1 160px', minWidth: '140px' },
-                            title: 'Switch the model this alias uses',
-                          }),
-                          jsx('datalist', { id: `models-${t.name}`,
-                            children: (servedModels || []).map((mm) =>
-                              jsx('option', { value: mm, style: optionStyle }, mm)) }),
-                          jsx('input', {
-                            value: provDraft ?? t.provider ?? '',
-                            onChange: (e) => setDraft((d) => ({ ...d, [`provider:${t.name}`]: e.target.value })),
-                            style: { ...fieldStyle, ...S.mono, width: '120px' },
-                            title: 'Provider for this alias',
-                          }),
-                          pending && jsx('button', {
-                            disabled: saving === `model:${t.name}`,
-                            onClick: () => {
-                              const provider = draft[`provider:${t.name}`] ?? t.provider
-                              const model = draft[`model:${t.name}`] ?? t.model
-                              save('alias_model', { alias: t.name, provider, model }, `${t.name} alias`, `model:${t.name}`)
-                            },
-                            style: { ...S.tab(false), border: `1px solid ${C.ok}`, color: C.ok },
-                            children: saving === `model:${t.name}` ? '…' : 'set model',
-                          }),
-                        ] }),
-                        jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }, children: [
-                          // CONTEXT: what the endpoint reports, or the config fallback (starred). The
-                          // number is a real CHILD (never the jsx key slot), and the title ends in the
-                          // source word so a live figure is distinguishable from a fallback.
-                          jsx('span', { style: microLabel, children: 'ctx' }),
-                          jsxs('span', {
-                            style: microLabel,
-                            title: t.context_source === 'endpoint'
-                              ? 'Reported by the endpoint'
-                              : 'Configured value — the endpoint did not report a window for this model',
-                            children: [
-                              jsx('span', { key: 'n', children: t.context_length ? num(t.context_length) : '—' }),
-                              t.context_source === 'config' && t.context_live == null
-                                ? jsx('span', { key: 'c', children: '*' }) : null,
-                            ],
-                          }),
-                          // Parallel capacity: the rig is not uniform (qwen4 several, swift one).
-                          jsxs('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '4px', flexShrink: 0 }, children: [
-                            jsx('span', { style: microLabel, children: 'par' }),
+                    const provDraft = draft[`provider:${t.name}`]
+                    const modelDraft = draft[`model:${t.name}`]
+                    const pending = (provDraft != null && provDraft !== t.provider) || (modelDraft != null && modelDraft !== t.model)
+                    const disabled = !!t.disabled || (c.disabled_aliases || data?.disabled_aliases || []).includes(t.name)
+                    // Billing: the ORDERED set the backend reports, never a guessed list. `-1` (a
+                    // class the backend did not report) advances to the FIRST one.
+                    const billCur = billingLabel(t)
+                    const billAt = billingClasses ? billingClasses.indexOf(billCur) : -1
+                    const billNext = billingClasses
+                      ? billingClasses[(billAt + 1 + billingClasses.length) % billingClasses.length]
+                      : null
+                    // Thinking: the provider decides the allowed set, and an EMPTY set means it
+                    // ignores thinking — those render as text, never as a button that cannot act.
+                    const thinkOpts = Array.isArray(t.thinking_options)
+                      ? t.thinking_options.filter((v) => v != null && v !== '') : []
+                    const thinkCur = t.thinking || thinkOpts[0] || ''
+                    const thinkAt = thinkOpts.indexOf(thinkCur)
+                    const thinkNext = thinkOpts.length > 1
+                      ? thinkOpts[(thinkAt + 1 + thinkOpts.length) % thinkOpts.length] : null
+                    // Category: assignable PER ALIAS from the actions cell, saving `alias_category`.
+                    // Offering only the reported classes means a click can never invent a rung.
+                    const catCur = String(t.category || '')
+                    const catOpts = catCur && !categoryCycle.includes(catCur)
+                      ? [...categoryCycle, catCur] : categoryCycle
+                    // Single shot: the ENTRY's own declared capability, assignable in the actions
+                    // cell (never a column). ON means judge-only: the alias is never spawned as a
+                    // subagent and escalation skips it. A missing field is OFF, never a made-up value.
+                    const singleShot = !!t.single_shot
+                    const visionOk = !!(t.trust_supports_vision ?? t.supports_vision)
+                    return jsxs('tr', {
+                      'data-orch-alias': t.name,
+                      style: disabled ? { opacity: 0.5 } : undefined,
+                      children: [
+                        // NAME. Rename on Enter, or with the button that appears once the field
+                        // differs from the saved name.
+                        jsx('td', { style: { ...S.td, whiteSpace: 'nowrap' }, children: jsxs('div', {
+                          style: { display: 'flex', alignItems: 'center', gap: '5px' },
+                          children: [
                             jsx('input', {
-                              value: draft[`channels:${t.name}`] ?? (t.channels ?? 1),
-                              onChange: (e) => setDraft((d) => ({ ...d, [`channels:${t.name}`]: e.target.value })),
-                              onBlur: () => {
-                                const raw = draft[`channels:${t.name}`]
-                                if (raw == null) return
-                                const n = parseInt(raw, 10)
-                                if (!Number.isFinite(n) || n === (t.channels ?? 1)) return
-                                save('alias_channels', { [t.name]: n }, `${t.name} parallel tasks`,
-                                     `channels:${t.name}`)
+                              value: draft[`name:${t.name}`] ?? t.name,
+                              onChange: (e) => setDraft((d) => ({ ...d, [`name:${t.name}`]: e.target.value })),
+                              onKeyDown: (e) => {
+                                if (e.key !== 'Enter') return
+                                const to = String(draft[`name:${t.name}`] ?? '').trim()
+                                if (to && to !== t.name) {
+                                  save('alias_rename', { [t.name]: to }, `rename ${t.name} → ${to}`, `name:${t.name}`)
+                                }
                               },
-                              style: { ...fieldStyle, ...S.mono, width: '44px', textAlign: 'right' },
-                              title: t.channels_source === 'endpoint'
-                                ? 'Reported by the endpoint'
-                                : 'Set in config',
+                              style: { ...fieldStyle, width: '96px' },
+                              title: 'Rename this alias — the cap table, both role maps, the overflow target and the escalation path all follow',
                             }),
-                          ] }),
-                        ] }),
-                        ],
-                      }) }),
-                      // BILLING: cycles the ordered set the backend reports, and shows the human
-                      // label — the raw class token must never reach the rendered text.
-                      jsx('td', { style: { ...S.td, whiteSpace: 'nowrap' }, children: billingClasses
-                        ? jsx('button', {
-                            disabled: saving === `billing:${t.name}`,
-                            onClick: () => save('alias_billing',
-                                               { alias: t.name, billing: billNext },
-                                               `${t.name} billing`, `billing:${t.name}`),
-                            style: { ...S.pill(billingTone(billCur)), cursor: 'pointer', background: 'transparent' },
-                            title: 'Click to cycle the billing class',
-                            children: saving === `billing:${t.name}` ? '…' : tagLabel(billCur),
-                          })
-                        : jsx('span', { style: S.pill(billingTone(billCur)),
-                            title: 'Billing class — the backend did not report billing_classes, so this is display-only',
-                            children: tagLabel(billCur) }) }),
-                      // THINKING: cycles the provider's ordered set; empty means it has none.
-                      jsx('td', { style: { ...S.td, whiteSpace: 'nowrap' }, children: thinkOpts.length > 1
-                        ? jsx('button', {
-                            disabled: saving === `thinking:${t.name}`,
-                            onClick: () => save('alias_thinking',
-                                               { alias: t.name, thinking: thinkNext },
-                                               `${t.name} thinking`, `thinking:${t.name}`),
-                            style: { ...S.pill(C.ok), cursor: 'pointer', background: 'transparent' },
-                            title: 'Click to cycle the thinking effort',
-                            children: saving === `thinking:${t.name}` ? '…' : tagLabel(thinkCur),
-                          })
-                        : jsx('span', { style: { ...S.pill(C.muted), opacity: 0.7 },
-                            title: thinkOpts.length === 1
-                              ? 'The only thinking effort this provider accepts'
-                              : 'This provider does not expose a thinking effort',
-                            children: thinkOpts.length === 1 ? tagLabel(thinkCur) : 'n/a' }) }),
-                      // R23: vision is a capability toggle, not a headline column; the payload
-                      // carries it as `trust_supports_vision`.
-                      jsx('td', { style: { ...S.td, whiteSpace: 'nowrap' }, children: jsx('button', {
-                        onClick: () => save('alias_vision',
-                                           { alias: t.name, vision: !(t.trust_supports_vision ?? t.supports_vision) },
-                                           `${t.name} vision`, `vision:${t.name}`),
-                        style: { ...S.pill((t.trust_supports_vision ?? t.supports_vision) ? C.ok : C.muted),
-                          cursor: 'pointer', background: 'transparent' },
-                        title: 'Click to toggle vision capability for this alias',
-                        children: saving === `vision:${t.name}` ? '…'
-                          : ((t.trust_supports_vision ?? t.supports_vision) ? 'vision' : 'text'),
-                      }) }),
-                      // CATEGORY. Cycles local → supplemental → main and saves `alias_category`.
-                      // Rendered only when the payload carries categories; an entry with no category
-                      // shows an em dash rather than a button that would invent one on first click.
-                      hasCategory && jsx('td', { style: { ...S.td, whiteSpace: 'nowrap' }, children:
-                        catCur === ''
-                          ? jsx('span', { style: { ...microLabel, opacity: 0.7 }, children: '—' })
-                          : jsx('button', {
+                            (draft[`name:${t.name}`] != null && (draft[`name:${t.name}`] || '').trim() !== t.name) &&
+                              jsx('button', {
+                                disabled: saving === `name:${t.name}`,
+                                onClick: () => {
+                                  const to = (draft[`name:${t.name}`] || '').trim()
+                                  if (to) save('alias_rename', { [t.name]: to },
+                                               `rename ${t.name} → ${to}`, `name:${t.name}`)
+                                },
+                                style: { ...S.tab(false), border: `1px solid ${C.ok}`, color: C.ok },
+                                children: saving === `name:${t.name}` ? '…' : 'rename',
+                              }),
+                          ],
+                        }) }),
+                        // PROVIDER: its own cell on the same line. It used to be stacked above the
+                        // model with the context reading beneath it, which made one alias two lines.
+                        jsx('td', { style: { ...S.td, whiteSpace: 'nowrap' }, children: jsx('input', {
+                          value: provDraft ?? t.provider ?? '',
+                          onChange: (e) => setDraft((d) => ({ ...d, [`provider:${t.name}`]: e.target.value })),
+                          style: { ...fieldStyle, ...S.mono, width: '104px' },
+                          title: 'Provider for this alias',
+                        }) }),
+                        // MODEL: the served list suggests ids; the set button appears only once the
+                        // pair differs from what is saved.
+                        jsx('td', { style: { ...S.td, whiteSpace: 'nowrap', minWidth: '230px' }, children: jsxs('div', {
+                          style: { display: 'flex', alignItems: 'center', gap: '5px' },
+                          children: [
+                            jsx('input', {
+                              list: `models-${t.name}`,
+                              value: modelDraft ?? t.model ?? '',
+                              onChange: (e) => setDraft((d) => ({ ...d, [`model:${t.name}`]: e.target.value })),
+                              style: { ...fieldStyle, ...S.mono, flex: '1 1 150px', minWidth: '150px' },
+                              title: t.context_length
+                                ? `Switch the model this alias uses · ctx ${num(t.context_length)}${t.context_source === 'endpoint' ? ' (endpoint)' : ''}`
+                                : 'Switch the model this alias uses',
+                            }),
+                            jsx('datalist', { id: `models-${t.name}`,
+                              children: (servedModels || []).map((mm) =>
+                                jsx('option', { value: mm, style: optionStyle }, mm)) }),
+                            pending && jsx('button', {
+                              disabled: saving === `model:${t.name}`,
+                              onClick: () => {
+                                const provider = draft[`provider:${t.name}`] ?? t.provider
+                                const model = draft[`model:${t.name}`] ?? t.model
+                                save('alias_model', { alias: t.name, provider, model }, `${t.name} alias`, `model:${t.name}`)
+                              },
+                              style: { ...S.tab(false), border: `1px solid ${C.ok}`, color: C.ok },
+                              children: saving === `model:${t.name}` ? '…' : 'set model',
+                            }),
+                          ],
+                        }) }),
+                        // THINKING: cycles the provider's ordered set; empty means it has none.
+                        jsx('td', { style: { ...S.td, whiteSpace: 'nowrap' }, children: thinkOpts.length > 1
+                          ? jsx('button', {
+                              disabled: saving === `thinking:${t.name}`,
+                              onClick: () => save('alias_thinking',
+                                                 { alias: t.name, thinking: thinkNext },
+                                                 `${t.name} thinking`, `thinking:${t.name}`),
+                              style: { ...S.pill(C.ok), cursor: 'pointer', background: 'transparent' },
+                              title: 'Click to cycle the thinking effort',
+                              children: saving === `thinking:${t.name}` ? '…' : tagLabel(thinkCur),
+                            })
+                          : jsx('span', { style: { ...S.pill(C.muted), opacity: 0.7 },
+                              title: thinkOpts.length === 1
+                                ? 'The only thinking effort this provider accepts'
+                                : 'This provider does not expose a thinking effort',
+                              children: thinkOpts.length === 1 ? tagLabel(thinkCur) : 'n/a' }) }),
+                        // BILLING: cycles the ordered set the backend reports, showing the human
+                        // label — the raw class token must never reach the rendered text.
+                        jsx('td', { style: { ...S.td, whiteSpace: 'nowrap' }, children: billingClasses
+                          ? jsx('button', {
+                              disabled: saving === `billing:${t.name}`,
+                              onClick: () => save('alias_billing',
+                                                 { alias: t.name, billing: billNext },
+                                                 `${t.name} billing`, `billing:${t.name}`),
+                              style: { ...S.pill(billingTone(billCur)), cursor: 'pointer', background: 'transparent' },
+                              title: 'Click to cycle the billing class',
+                              children: saving === `billing:${t.name}` ? '…' : tagLabel(billCur),
+                            })
+                          : jsx('span', { style: S.pill(billingTone(billCur)),
+                              title: 'Billing class — the backend did not report billing_classes, so this is display-only',
+                              children: tagLabel(billCur) }) }),
+                        // ENABLED: exactly ONE status control per row.
+                        jsx('td', { style: { ...S.td, whiteSpace: 'nowrap' }, children: jsx('button', {
+                          onClick: () => save('route_disable', { alias: t.name, disabled: !disabled }, `${t.name} route`, `route_disable:${t.name}`),
+                          style: { ...S.pill(disabled ? C.muted : C.ok), cursor: 'pointer', background: 'transparent', flexShrink: 0 },
+                          title: 'Click to toggle whether this route is enabled',
+                          children: saving === `route_disable:${t.name}` ? '…' : (disabled ? tagLabel('disabled') : tagLabel('enabled')),
+                        }) }),
+                        // ACTIONS: the controls that do not deserve a column. Parallel channels,
+                        // the per-alias category (assignable here, never a column), the single-shot
+                        // judge-only flag, the vision capability and remove all fit on the same line
+                        // as the rest of the row.
+                        jsx('td', { style: { ...S.td, whiteSpace: 'nowrap', textAlign: 'right' }, children: jsxs('div', {
+                          style: { display: 'flex', alignItems: 'center', gap: '6px', justifyContent: 'flex-end' },
+                          children: [
+                            jsxs('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '3px' }, children: [
+                              jsx('span', { style: microLabel, children: 'par' }),
+                              jsx('input', {
+                                value: draft[`channels:${t.name}`] ?? (t.channels ?? 1),
+                                onChange: (e) => setDraft((d) => ({ ...d, [`channels:${t.name}`]: e.target.value })),
+                                onBlur: () => {
+                                  const raw = draft[`channels:${t.name}`]
+                                  if (raw == null) return
+                                  const n = parseInt(raw, 10)
+                                  if (!Number.isFinite(n) || n === (t.channels ?? 1)) return
+                                  save('alias_channels', { [t.name]: n }, `${t.name} parallel tasks`,
+                                       `channels:${t.name}`)
+                                },
+                                style: { ...fieldStyle, ...S.mono, width: '38px', textAlign: 'right' },
+                                title: t.channels_source === 'endpoint'
+                                  ? 'Reported by the endpoint'
+                                  : 'Set in config',
+                              }),
+                            ] }),
+                            jsx('select', {
+                              'data-orch-alias-category': t.name,
+                              value: catCur,
                               disabled: saving === `category:${t.name}`,
-                              onClick: () => save('alias_category',
-                                                 { alias: t.name, category: catNext },
-                                                 `${t.name} category`, `category:${t.name}`),
-                              style: { ...S.pill(categoryTone(catCur)), cursor: 'pointer', background: 'transparent' },
-                              title: 'Click to cycle this alias category — local, supplemental, main',
-                              children: saving === `category:${t.name}` ? '…' : tagLabel(catCur),
-                            }) }),
-                      // STATUS: exactly ONE status control per row, lowercase like every other tag.
-                      jsx('td', { style: { ...S.td, whiteSpace: 'nowrap' }, children: jsx('button', {
-                        onClick: () => save('route_disable', { alias: t.name, disabled: !disabled }, `${t.name} route`, `route_disable:${t.name}`),
-                        style: { ...S.pill(disabled ? C.muted : C.ok), cursor: 'pointer', background: 'transparent', flexShrink: 0 },
-                        title: 'Click to toggle whether this route is enabled',
-                        children: saving === `route_disable:${t.name}` ? '…' : (disabled ? tagLabel('disabled') : tagLabel('enabled')),
-                      }) }),
-                      // DELETE. A muted text button, deliberately not a pill: this row carries
-                      // exactly ONE status pill (the enable/disable toggle), and a second pill here
-                      // was the duplicate that was removed. The backend refuses while a role chain,
-                      // an aux chain or `auxiliary.<task>` still names the alias and names every
-                      // referrer, so no confirmation dialog is needed — the refusal is reported in
-                      // the result area (`save()` sets it from the response) and the row is NOT
-                      // removed optimistically; the table re-renders from config.
-                      jsx('td', { style: { ...S.td, textAlign: 'right' }, children: jsx('button', {
-                        disabled: saving === `remove:${t.name}`,
-                        onClick: () => save('alias_remove',
-                                           { alias: t.name }, `${t.name} alias`, `remove:${t.name}`),
-                        style: { background: 'transparent', border: 'none', cursor: 'pointer',
-                          padding: '2px 4px', flexShrink: 0, fontSize: '10px',
-                          color: C.bad, opacity: 0.8, textDecoration: 'underline' },
-                        title: 'Delete this alias — destructive; refused while a role chain, an aux chain or an auxiliary route still names it',
-                        children: saving === `remove:${t.name}` ? '…' : 'remove',
-                      }) }),
-                    ],
-                  }, t.name)
+                              onChange: (e) => save('alias_category',
+                                { alias: t.name, category: e.target.value },
+                                `${t.name} category`, `category:${t.name}`),
+                              style: { ...selectStyle, minWidth: '84px', width: '84px', padding: '2px 4px',
+                                fontSize: '10px', color: catCur ? categoryTone(catCur) : C.muted },
+                              title: 'Category for this alias — local, supplemental or main',
+                              children: [
+                                catCur === '' && jsx('option', { value: '', style: optionStyle, children: '— none —' }, '__none'),
+                                ...catOpts.map((cat) => jsx('option', { value: cat, style: optionStyle,
+                                  children: tagLabel(cat) }, cat)),
+                              ],
+                            }),
+                            // SINGLE SHOT: a per-entry capability toggle in the actions cell, not a
+                            // column. Checked means judge-only — never spawned as a subagent, and
+                            // escalation skips it. The visible label says that in words, so the
+                            // meaning needs no tooltip.
+                            jsxs('label', {
+                              'data-orch-alias-single-shot': t.name,
+                              title: 'Single shot — judge only: never spawned as a subagent, skipped by escalation',
+                              style: { display: 'inline-flex', alignItems: 'center', gap: '3px',
+                                flexShrink: 0, fontSize: '10px', whiteSpace: 'nowrap', cursor: 'pointer',
+                                color: singleShot ? C.fg : C.muted },
+                              children: [
+                                jsx('input', {
+                                  type: 'checkbox',
+                                  checked: singleShot,
+                                  disabled: saving === `single_shot:${t.name}`,
+                                  onChange: (e) => save('alias_single_shot',
+                                    { alias: t.name, single_shot: e.target.checked },
+                                    `${t.name} single shot`, `single_shot:${t.name}`),
+                                  style: { margin: 0, width: '11px', height: '11px',
+                                    accentColor: C.ok, cursor: 'pointer', flexShrink: 0 },
+                                }),
+                                jsx('span', { children: 'judge only' }),
+                              ],
+                            }),
+                            jsx('button', {
+                              onClick: () => save('alias_vision',
+                                                 { alias: t.name, vision: !visionOk },
+                                                 `${t.name} vision`, `vision:${t.name}`),
+                              style: { background: 'transparent', border: 'none', cursor: 'pointer',
+                                padding: '2px 3px', fontSize: '10px', flexShrink: 0,
+                                color: visionOk ? C.fg : C.muted,
+                                opacity: saving === `vision:${t.name}` ? 0.5 : 0.85,
+                                textDecoration: visionOk ? 'none' : 'underline' },
+                              title: 'Click to toggle vision capability for this alias',
+                              children: saving === `vision:${t.name}` ? '…' : (visionOk ? 'vision' : 'no vision'),
+                            }),
+                            jsx('button', {
+                              disabled: saving === `remove:${t.name}`,
+                              onClick: () => save('alias_remove',
+                                                 { alias: t.name }, `${t.name} alias`, `remove:${t.name}`),
+                              style: { background: 'transparent', border: 'none', cursor: 'pointer',
+                                padding: '2px 4px', flexShrink: 0, fontSize: '10px',
+                                color: C.bad, opacity: 0.8, textDecoration: 'underline' },
+                              title: 'Delete this alias — destructive; refused while a role chain, an aux chain or an auxiliary route still names it',
+                              children: saving === `remove:${t.name}` ? '…' : 'remove',
+                            }),
+                          ],
+                        }) }),
+                      ],
+                    }, t.name)
                   }) }),
                 ] }) }),
               // ADD: one row beneath the entries, posting the whole definition in one intent. New
@@ -2149,8 +2309,7 @@ function ConfigView({ data, onSave }) {
                     style: { ...fieldStyle, ...S.mono, flex: 1, minWidth: '180px' },
                   }),
                   // The option VALUE is the index, not the class token: the raw identifier must not
-                  // reach the markup at all (a rendered-text test forbids it), and the label is the
-                  // only thing a reader needs.
+                  // reach the markup at all, and the label is the only thing a reader needs.
                   billingClasses && jsx('select', {
                     value: String(draft.add_billing_idx ?? ''),
                     onChange: (e) => setDraft((d) => ({ ...d, add_billing_idx: e.target.value })),
@@ -2200,29 +2359,27 @@ function ConfigView({ data, onSave }) {
             ] }),
       }),
 
-      // Role routing: the role ROWS flow two per line, each row still reading left to right.
-      //
-      // A fallback chain is directional: primary -> secondary -> tertiary. Stacking the selects
-      // vertically made the reader reconstruct the order, so each chain runs left to right with an
-      // arrow between hops. Six full-width rows left half of every line empty and each chain looked
-      // like a wide form, so the rows sit in a two-column grid — one chain per cell. Only the
-      // routing rows are two wide; the alias table above stays one row per alias.
+      // ONE routing box. Every entry — each role and each auxiliary task — is a cell in a
+      // two-wide grid and carries the same FOUR dropdowns: primary, secondary, tertiary,
+      // escalation. Escalation belongs to the entry it escalates FROM ("every model should have an
+      // escalation path"), so there is no separate escalation section, no aux card and no global
+      // ladder control anywhere on this page.
       jsx(Card, {
         title: 'Routing',
-        desc: 'The judge alias sits above the role chains. One chain per role, two per line, reading left to right: primary, then two fallbacks. Auxiliary routes have their own box below, chosen by alias name.',
-        children: jsxs('div', { style: { display: 'flex', flexDirection: 'column', gap: '14px' }, children: [
+        desc: 'Two per line. Each entry names its primary, its two fallbacks and the alias it escalates to; a change writes the whole four-slot chain. The judge is one alias, chosen above the grid.',
+        children: jsxs('div', { style: { display: 'flex', flexDirection: 'column', gap: '12px' }, children: [
           // THE JUDGE. One alias, one control: the release/plan judge is a model call in the judge
           // role, resolved from the alias table at call time, and it is never dispatched as a
           // subagent. Reusing the same `aliases` list keeps it in step with every other dropdown.
           jsxs('div', {
             'data-orch-judge': 'judge',
-            style: { border: `1px solid ${C.border}`, borderRadius: '8px', padding: '12px',
-              display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap' },
+            style: { border: `1px solid ${C.border}`, borderRadius: '8px', padding: '10px 12px',
+              display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' },
             children: [
-              jsxs('div', { style: { minWidth: 0, flex: '1 1 240px' }, children: [
+              jsxs('div', { style: { minWidth: 0, flex: '1 1 220px' }, children: [
                 jsx('div', { style: S.statLabel, children: 'Judge' }),
                 jsx('div', { style: { fontSize: '10px', color: C.muted, lineHeight: 1.5 },
-                  children: 'The release-gate and plan judge. It runs in the judge role as a single-shot call — never spawned as a subagent.' }),
+                  children: 'The release-gate and plan judge. One alias, called in the judge role — never spawned as a subagent.' }),
               ] }),
               jsx('select', {
                 value: judgeSelected,
@@ -2239,161 +2396,54 @@ function ConfigView({ data, onSave }) {
               }),
             ],
           }),
+          // THE GRID. Roles and auxiliary tasks are the same kind of entry — a name and four
+          // dropdowns — so they share one grid, two per line. Nothing else is laid inside it.
           jsx('div', {
-            'data-orch-chain': 'roles',
-            'data-orch-chain-grid': 'two',
+            'data-orch-routing-grid': 'two',
             style: { border: `1px solid ${C.border}`, borderRadius: '8px', padding: '12px',
-              display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '10px',
+              display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '8px',
               alignItems: 'stretch' },
-            children: chainRoles.map((role) => {
-              const current = chainFor(role)
-              const dft = draft[`chain:${role}`]
-              const slots = current.map((v, i) => (Array.isArray(dft) ? (dft[i] ?? '') : (v || '')))
-              const dirty = slots.some((v, i) => v !== current[i])
-              const onSlot = (i, v) => setDraft((d) => {
-                const base = Array.isArray(d[`chain:${role}`]) ? d[`chain:${role}`] : current
-                const next = [0, 1, 2].map((j) => (j === i ? v : (base[j] || '')))
-                return { ...d, [`chain:${role}`]: next }
-              })
-              const hopLabel = { fontSize: '9px', color: C.muted, textTransform: 'uppercase',
-                letterSpacing: '0.05em' }
-              const hops = []
-              CHAIN_SLOTS.forEach((slot, i) => {
-                hops.push(jsxs('div', {
-                  style: { display: 'flex', flexDirection: 'column', gap: '2px', minWidth: 0,
-                    flex: '1 1 88px' },
-                  children: [
-                    jsx('span', { style: hopLabel, children: slot }),
-                    jsx('select', {
-                      value: slots[i],
-                      onChange: (e) => onSlot(i, e.target.value),
-                      style: { ...selectStyle, minWidth: '88px', maxWidth: '100%' },
-                      children: [
-                        jsx('option', { value: '', style: optionStyle,
-                          children: i === 0 ? '— none —' : '— no fallback —' }, '__none'),
-                        ...aliasNames.map((tn) =>
-                          jsx('option', { value: tn, style: optionStyle, children: tn }, tn)),
-                      ],
-                    }),
-                  ],
-                }, `hop-${i}`))
-                if (i < CHAIN_SLOTS.length - 1) {
-                  hops.push(jsx('span', {
-                    style: { ...S.mono, color: C.muted, fontSize: '13px', flexShrink: 0 },
-                    children: '→',
-                  }, `arrow-${i}`))
-                }
-              })
-              return jsxs('div', {
-                'data-orch-chain-role': role,
-                style: { display: 'flex', flexDirection: 'row', alignItems: 'center', gap: '6px',
-                  border: `1px solid ${C.border}`, borderRadius: '7px', padding: '7px 9px',
-                  background: C.card, minWidth: 0 },
+            children: [
+              ...chainRoles.map((role) => routeEntry('role', role, role, 'role',
+                chainFor(role), 'role_chain', role)),
+              ...auxEntries.map((a) => routeEntry('aux', a.task, a.label,
+                a.calls ? `${a.calls} calls` : 'no calls',
+                auxChainFor(a.task), 'aux_chain', a.task)),
+            ],
+          }),
+          // ONE threshold per category: consecutive failures before the next rung is tried. The
+          // legacy `escalation` map was the same two decisions under an older name, which is why
+          // there is no second control for it.
+          jsxs('div', {
+            'data-orch-thresholds': 'categories',
+            style: { display: 'flex', alignItems: 'center', gap: '14px', flexWrap: 'wrap' },
+            children: [
+              jsx('span', { style: { ...S.statLabel, flexShrink: 0 }, children: 'Failures before escalating' }),
+              ...categoryCycle.map((cat) => jsxs('span', {
+                style: { display: 'inline-flex', alignItems: 'center', gap: '5px' },
                 children: [
-                  jsx('span', {
-                    style: { ...S.mono, fontSize: '11px', fontWeight: 600, width: '66px',
-                      flexShrink: 0, textTransform: 'capitalize' },
-                    children: role,
+                  jsx('span', { style: { ...S.mono, fontSize: '11px' }, children: tagLabel(cat) }),
+                  jsx('input', {
+                    type: 'number', min: 1, max: 20,
+                    'data-orch-threshold': cat,
+                    value: draft[`threshold:${cat}`] ?? (thresholds[cat] ?? ''),
+                    onChange: (e) => setDraft((d) => ({ ...d, [`threshold:${cat}`]: e.target.value })),
+                    onBlur: () => {
+                      const raw = draft[`threshold:${cat}`]
+                      if (raw == null) return
+                      const n = parseInt(raw, 10)
+                      if (!Number.isFinite(n) || n === Number(thresholds[cat])) return
+                      save('category_threshold', { category: cat, count: Number(n) },
+                           `${cat} threshold`, `threshold:${cat}`)
+                    },
+                    style: { ...fieldStyle, width: '46px', textAlign: 'right' },
                   }),
-                  ...hops,
-                  // The whole chain saves as ONE intent, so a primary edit cannot silently drop a
-                  // fallback the user set. Unused slots go back as null, the shape the backend reads.
-                  dirty && jsx('button', {
-                    disabled: saving === `chain:${role}`,
-                    onClick: () => save('role_chain',
-                                       { [role]: slots.map((v) => (v || null)) },
-                                       `${role} route`, `chain:${role}`),
-                    style: { ...S.tab(false), border: `1px solid ${C.ok}`, color: C.ok, flexShrink: 0 },
-                    children: saving === `chain:${role}` ? '…' : 'save',
-                  }),
+                  jsx('span', { style: { fontSize: '10px', color: C.muted }, children: 'consecutive failures' }),
                 ],
-              }, role)
-            }),
+              }, cat)),
+            ],
           }),
         ] }),
-      }),
-
-      // AUXILIARY ROUTES get their own card and their own bordered box — the same card + heading
-      // + border treatment the role routing box has, so the two kinds of route read as peers
-      // instead of one section with a stray tail behind a bare divider. Chosen BY ALIAS: first
-      // choice, then two fallbacks, one task per cell in the same two-wide grid the role chains use.
-      jsx(Card, {
-        title: 'Auxiliary routes',
-        desc: 'Single-shot calls made outside delegation, chosen by alias: first choice, then two fallbacks. Approval only runs on an approved alias — the router refuses any other alias for that task, whatever is set here. The judge is chosen above, not here: its alias is called directly, with a fixed fallback task only if the host refuses the provider override.',
-        children: jsxs('div', {
-          'data-orch-aux-box': 'one',
-          style: { border: `1px solid ${C.border}`, borderRadius: '8px', padding: '12px',
-            display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '10px' },
-          children: [
-            ...(data?.aux_routes || [])
-                // NO judge rows here. The judge is ONE setting, `judge_alias`, controlled above;
-                // the call path resolves that alias and passes it explicitly, so a second chain
-                // would be overridden and would read as a duplicate of the same decision. The
-                // fallback judge is a distinct fixed auxiliary task, not the next hop of this
-                // chain, so it must not be shown as one either.
-                .filter((a) => a.task !== 'judge_sol' && a.task !== 'judge_fallback')
-                .map((a) => {
-                  const raw = Array.isArray(auxChain[a.task]) ? auxChain[a.task] : null
-                  const current = [0, 1, 2].map((i) => (raw && raw[i] != null ? String(raw[i]) : ''))
-                  const dft = draft[`auxc:${a.task}`]
-                  const slots = current.map((v, i) => (Array.isArray(dft) ? (dft[i] ?? '') : v))
-                  const dirty = slots.some((v, i) => v !== current[i])
-                  const onSlot = (i, v) => setDraft((d) => {
-                    const base = Array.isArray(d[`auxc:${a.task}`]) ? d[`auxc:${a.task}`] : current
-                    const next = [0, 1, 2].map((j) => (j === i ? v : (base[j] || '')))
-                    return { ...d, [`auxc:${a.task}`]: next }
-                  })
-                  const hops = []
-                  CHAIN_SLOTS.forEach((slot, i) => {
-                    hops.push(jsxs('div', {
-                      style: { display: 'flex', flexDirection: 'column', gap: '2px', minWidth: 0,
-                        flex: '1 1 88px' },
-                      children: [
-                        jsx('span', { style: { fontSize: '9px', color: C.muted,
-                          textTransform: 'uppercase', letterSpacing: '0.05em' }, children: slot }),
-                        jsx('select', {
-                          value: slots[i],
-                          onChange: (e) => onSlot(i, e.target.value),
-                          style: { ...selectStyle, minWidth: '88px', maxWidth: '100%' },
-                          children: [
-                            jsx('option', { value: '', style: optionStyle,
-                              children: i === 0 ? '— none —' : '— no fallback —' }, '__none'),
-                            ...aliasNames.map((tn) =>
-                              jsx('option', { value: tn, style: optionStyle, children: tn }, tn)),
-                          ],
-                        }),
-                      ],
-                    }, `hop-${i}`))
-                    if (i < CHAIN_SLOTS.length - 1) {
-                      hops.push(jsx('span', {
-                        style: { ...S.mono, color: C.muted, fontSize: '13px', flexShrink: 0 },
-                        children: '→',
-                      }, `arrow-${i}`))
-                    }
-                  })
-                  return jsxs('div', {
-                    'data-orch-aux': a.task,
-                    style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' },
-                    children: [
-                      jsxs('div', { style: { width: '118px', flexShrink: 0 }, children: [
-                        jsx('div', { style: { ...S.mono, fontSize: '11px' }, children: a.label }),
-                        jsx('div', { style: { fontSize: '9.5px', color: C.muted },
-                          children: a.calls ? `${a.calls} calls` : 'no calls' }),
-                      ] }),
-                      ...hops,
-                      dirty && jsx('button', {
-                        disabled: saving === `auxc:${a.task}`,
-                        onClick: () => save('aux_chain',
-                                           { [a.task]: slots.map((v) => (v || null)) },
-                                           a.label, `auxc:${a.task}`),
-                        style: { ...S.tab(false), border: `1px solid ${C.ok}`, color: C.ok, flexShrink: 0 },
-                        children: saving === `auxc:${a.task}` ? '…' : 'save',
-                      }),
-                    ],
-                  }, a.task)
-                }),
-          ],
-        }),
       }),
 
       jsx(Card, {
@@ -2412,525 +2462,54 @@ function ConfigView({ data, onSave }) {
               },
               children: result.ok
                 ? `Saved ${result.label}${saveDelta(result.before, result.after)}${
-                    result.backup ? ` · backup ${result.backup.split(/[\\\\/]/).pop()}` : ''}`
+                    result.backup ? ` · backup ${String(result.backup).split(/[\\/]/).pop()}` : ''}`
                 : `Refused ${result.label}: ${result.error}`,
             }),
 
-            // Collapsed advanced settings keep the default view short.
-            jsx('details', { style: { border: `1px solid ${C.border}`, borderRadius: '6px', padding: '8px 10px' }, children: [
-              jsx('summary', { style: { cursor: 'pointer', fontWeight: 600, fontSize: '12px' }, children: 'Advanced settings' }),
-              jsxs('div', { style: { display: 'flex', flexDirection: 'column', gap: '16px', marginTop: '12px' }, children: [
+            // Every remaining setting is rendered plainly, in plain sight: no disclosure, no
+            // hidden "advanced" section the operator has to open first.
+            jsx('div', { style: { ...S.statLabel, marginTop: '2px' }, children: 'Defaults' }),
+            textRow('telemetry.primary_label', 'primary label', tel.primary_label),
+            selectRow('default_alias', 'default alias', c.default_alias, aliasOptions, null),
+            selectRow('free_alias_cap_overflow', 'free-alias overflow', c.free_alias_cap_overflow,
+                      aliasOptions, '— refuse work —'),
+            numberRow('max_parallel_subagents', 'max parallel', c.max_parallel_subagents, 1, 64, 1),
 
-            // --- category failure thresholds ---
-            // One row per category the payload REPORTS. A config without `failure_thresholds`
-            // renders nothing here: a threshold control for a key the writer does not read would be
-            // a knob that changes no behaviour.
-            thresholdCategories.length > 0 && jsxs('div', {
-              'data-orch-thresholds': 'categories',
+            jsx('div', { style: { ...S.statLabel, marginTop: '4px' }, children: 'Guardrails' }),
+            textRow('basalt_health_url', 'health url', c.basalt_health_url),
+            numberRow('basalt_probe_timeout_s', 'probe timeout (s)', c.basalt_probe_timeout_s, 0.05, 10, 0.05),
+            numberRow('basalt_probe_ttl_s', 'probe ttl (s)', c.basalt_probe_ttl_s, 0, 3600, 1),
+            boolRow('telemetry.loop_guard_enabled', 'loop guard', tel.loop_guard_enabled),
+            boolRow('telemetry.task_escalation_enabled', 'task escalation', tel.task_escalation_enabled),
+            numberRow('max_diff_chars', 'gate diff budget', c.max_diff_chars ?? 750000, 50000, 5000000, 50000),
+            numberRow('telemetry.soft_compact_ratio', 'soft compact', tel.soft_compact_ratio, 0, 1, 0.01),
+            numberRow('telemetry.hard_compact_ratio', 'hard compact', tel.hard_compact_ratio, 0, 1, 0.01),
+
+            jsx('div', { style: { ...S.statLabel, marginTop: '4px' }, children: 'Telemetry' }),
+            numberRow('telemetry.cache_ttl_seconds', 'cache ttl (s)', tel.cache_ttl_seconds, 0, 86400, 1),
+            numberRow('telemetry.rolling_window_seconds', 'rolling window (s)', tel.rolling_window_seconds, 60, 2592000, 60),
+            numberRow('telemetry.loop_repeat_threshold', 'loop repeat', tel.loop_repeat_threshold, 1, 100, 1),
+            numberRow('telemetry.loop_oscillation_window', 'loop osc window', tel.loop_oscillation_window, 1, 100, 1),
+            numberRow('telemetry.warn_cache_hit_rate', 'warn cache hit', tel.warn_cache_hit_rate, 0, 1, 0.01),
+            patternRow('telemetry.primary_model_patterns', 'primary patterns', tel.primary_model_patterns),
+
+            jsx('div', { style: { ...S.statLabel, marginTop: '4px' }, children: 'Tools' }),
+            listRow('edit_tools', 'edit tools', c.edit_tools),
+            listRow('shell_tools', 'shell tools', c.shell_tools),
+
+            cap && jsxs('div', {
+              style: { display: 'flex', flexDirection: 'column', gap: '5px',
+                paddingTop: '6px', borderTop: `1px solid ${C.border}` },
               children: [
-                jsx('div', { style: { ...S.statLabel, marginBottom: '6px' }, children: 'Category failure thresholds' }),
-                jsx('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px' },
-                  children: thresholdCategories.map((cat) => {
-                    const cur = Number(thresholds[cat])
-                    return jsxs('div', {
-                      style: { display: 'flex', alignItems: 'center', gap: '8px' },
-                      children: [
-                        jsx('span', { style: { ...S.mono, width: '180px', flexShrink: 0, fontSize: '11px' },
-                          children: tagLabel(cat) }),
-                        jsx('input', {
-                          type: 'number', min: 1, max: 20,
-                          value: draft[`threshold:${cat}`] ?? cur,
-                          onChange: (e) => setDraft((d) => ({ ...d, [`threshold:${cat}`]: e.target.value })),
-                          style: fieldStyle,
-                        }),
-                        jsx('button', {
-                          disabled: saving === `threshold:${cat}`,
-                          onClick: () => save('category_threshold',
-                                             { category: cat, count: Number(draft[`threshold:${cat}`] ?? cur) },
-                                             `${cat} threshold`, `threshold:${cat}`),
-                          style: { ...S.tab(false), border: `1px solid ${C.border}`, opacity: saving ? 0.5 : 1 },
-                          children: saving === `threshold:${cat}` ? '…' : 'save',
-                        }),
-                        jsx('span', { style: { fontSize: '10px', color: C.muted }, children: 'consecutive failures' }),
-                      ],
-                    }, cat)
-                  }) }),
+                jsxs('div', { style: { fontSize: '11px', color: C.muted, lineHeight: 1.6 }, children: [
+                  jsx('span', { style: { ...S.mono, color: C.fg }, children: String(num(cap.max_parallel_subagents)) }),
+                  ' may be assigned at once · ',
+                  jsx('span', { style: { ...S.mono, color: C.fg }, children: String(num(cap.local_ceiling)) }),
+                  ' run at once on Basalt',
+                  cap.local_exclusive ? '.' : ' (additive).',
+                ] }),
               ],
             }),
-
-            // --- escalation thresholds ---
-            jsxs('div', {
-              children: [
-                jsx('div', { style: { ...S.statLabel, marginBottom: '6px' }, children: 'Escalate after N consecutive failures' }),
-                jsx('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px' },
-                  children: Object.entries(c.escalation || {}).sort().map(([name, val]) =>
-                    jsxs('div', {
-                      style: { display: 'flex', alignItems: 'center', gap: '8px' },
-                      children: [
-                        jsx('span', { style: { ...S.mono, width: '180px', flexShrink: 0, fontSize: '11px' },
-                          title: name, children: humanLabel(name) }),
-                        jsx('input', {
-                          type: 'number', min: 1, max: 20,
-                          value: draft[`esc:${name}`] ?? val,
-                          onChange: (e) => setDraft((d) => ({ ...d, [`esc:${name}`]: e.target.value })),
-                          style: fieldStyle,
-                        }),
-                        jsx('button', {
-                          disabled: saving === 'escalation',
-                          onClick: () => save('escalation', { [name]: Number(draft[`esc:${name}`] ?? val) }, name),
-                          style: { ...S.tab(false), border: `1px solid ${C.border}`, opacity: saving ? 0.5 : 1 },
-                          children: saving === 'escalation' ? '…' : 'save',
-                        }),
-                        jsx('span', { style: { fontSize: '10px', color: C.muted }, children: '1-20' }),
-                      ],
-                    }, name)
-                  ) }),
-              ],
-            }),
-
-            // Auxiliary routes live in their OWN card above the Editing card (they were trailing
-            // inside the Routing card behind a divider), chosen by alias.
-
-            // --- routing & guardrails (collapsed) ---
-            jsxs('div', {
-              style: { display: 'flex', flexDirection: 'column', gap: '10px',
-                paddingTop: '8px', borderTop: `1px solid ${C.border}` },
-              children: [
-                jsx('div', { style: S.statLabel, children: 'Routing' }),
-
-                jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: '8px' } , children: [
-                  jsx('span', { style: { ...S.mono, width: '150px', flexShrink: 0 }, children: 'primary label' }),
-                  jsx('input', {
-                    type: 'text',
-                    value: draft.primary_label ?? (tel.primary_label ?? ''),
-                    onChange: (e) => setDraft((d) => ({ ...d, primary_label: e.target.value })),
-                    style: fieldStyle,
-                  }),
-                  jsx('button', {
-                    disabled: saving === 'telemetry.primary_label' || draft.primary_label == null,
-                    onClick: () => save('telemetry.primary_label', draft.primary_label, 'primary label'),
-                    style: { ...S.tab(false), border: `1px solid ${C.border}`,
-                      opacity: draft.primary_label == null ? 0.45 : 1 },
-                    children: saving === 'telemetry.primary_label' ? '…' : 'save',
-                  }),
-                ]}),
-
-                jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: '8px' } , children: [
-                  jsx('span', { style: { ...S.mono, width: '150px', flexShrink: 0 }, children: 'basalt health url' }),
-                  jsx('input', {
-                    type: 'text',
-                    value: draft.health_url ?? (c.basalt_health_url ?? ''),
-                    onChange: (e) => setDraft((d) => ({ ...d, health_url: e.target.value })),
-                    style: { ...fieldStyle, flex: 1 },
-                  }),
-                  jsx('button', {
-                    disabled: saving === 'basalt_health_url' || draft.health_url == null,
-                    onClick: () => save('basalt_health_url', draft.health_url, 'health url'),
-                    style: { ...S.tab(false), border: `1px solid ${C.border}`,
-                      opacity: draft.health_url == null ? 0.45 : 1 },
-                    children: saving === 'basalt_health_url' ? '…' : 'save',
-                  }),
-                ]}),
-
-                jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: '8px' } , children: [
-                  jsx('span', { style: { ...S.mono, width: '150px', flexShrink: 0 }, children: 'probe timeout (s)' }),
-                  jsx('input', {
-                    type: 'number', min: 0.05, max: 10, step: 0.05,
-                    value: draft.probe_timeout ?? (c.basalt_probe_timeout_s ?? ''),
-                    onChange: (e) => setDraft((d) => ({ ...d, probe_timeout: e.target.value })),
-                    style: fieldStyle,
-                  }),
-                  jsx('button', {
-                    disabled: saving === 'basalt_probe_timeout_s' || draft.probe_timeout == null,
-                    onClick: () => save('basalt_probe_timeout_s', Number(draft.probe_timeout), 'probe timeout'),
-                    style: { ...S.tab(false), border: `1px solid ${C.border}`,
-                      opacity: draft.probe_timeout == null ? 0.45 : 1 },
-                    children: saving === 'basalt_probe_timeout_s' ? '…' : 'save',
-                  }),
-                ]}),
-
-                jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: '8px' } , children: [
-                  jsx('span', { style: { ...S.mono, width: '150px', flexShrink: 0 }, children: 'local offline →' }),
-                  jsx('select', {
-                    value: draft.local_offline ?? (c.local_offline_alias || ''),
-                    onChange: (e) => setDraft((d) => ({ ...d, local_offline: e.target.value })),
-                    style: selectStyle,
-                    children: aliases.filter((t) => !/basalt/i.test(String(t.provider || ''))).map((t) =>
-                      jsx('option', { value: t.name, style: optionStyle, children: t.name }, t.name)),
-                  }),
-                  jsx('button', {
-                    disabled: saving === 'local_offline_alias' || draft.local_offline == null,
-                    onClick: () => save('local_offline_alias', draft.local_offline, 'local offline alias'),
-                    style: { ...S.tab(false), border: `1px solid ${C.border}`,
-                      opacity: draft.local_offline == null ? 0.45 : 1 },
-                    children: saving === 'local_offline_alias' ? '…' : 'save',
-                  }),
-                ]}),
-
-                jsx('div', { style: { ...S.statLabel, marginTop: '4px' }, children: 'Guardrails' }),
-
-                jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: '8px' } , children: [
-                  jsx('span', { style: { ...S.mono, width: '150px', flexShrink: 0 }, children: 'probe ttl (s)' }),
-                  jsx('input', {
-                    type: 'number', min: 0, max: 3600, step: 1,
-                    value: draft.probe_ttl ?? (c.basalt_probe_ttl_s ?? ''),
-                    onChange: (e) => setDraft((d) => ({ ...d, probe_ttl: e.target.value })),
-                    style: fieldStyle,
-                  }),
-                  jsx('button', {
-                    disabled: saving === 'basalt_probe_ttl_s' || draft.probe_ttl == null,
-                    onClick: () => save('basalt_probe_ttl_s', Number(draft.probe_ttl), 'probe ttl'),
-                    style: { ...S.tab(false), border: `1px solid ${C.border}`,
-                      opacity: draft.probe_ttl == null ? 0.45 : 1 },
-                    children: saving === 'basalt_probe_ttl_s' ? '…' : 'save',
-                  }),
-                ]}),
-
-                jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: '8px' } , children: [
-                  jsx('span', { style: { ...S.mono, width: '150px', flexShrink: 0 }, children: 'ctx len in route' }),
-                  jsx('input', {
-                    type: 'checkbox',
-                    checked: draft.ctx_route ?? !!c.pass_context_length_in_route,
-                    onChange: (e) => setDraft((d) => ({ ...d, ctx_route: e.target.checked })),
-                  }),
-                  jsx('button', {
-                    disabled: saving === 'pass_context_length_in_route' || draft.ctx_route == null,
-                    onClick: () => save('pass_context_length_in_route', Boolean(draft.ctx_route), 'ctx in route'),
-                    style: { ...S.tab(false), border: `1px solid ${C.border}`,
-                      opacity: draft.ctx_route == null ? 0.45 : 1 },
-                    children: saving === 'pass_context_length_in_route' ? '…' : 'save',
-                  }),
-                ]}),
-
-                jsx('div', { style: { ...S.statLabel, marginTop: '4px' }, children: 'Telemetry' }),
-
-                ...[
-                  ['telemetry.cache_ttl_seconds', 'cache ttl (s)', tel.cache_ttl_seconds, 0, 86400, 1],
-                  ['telemetry.rolling_window_seconds', 'rolling window (s)', tel.rolling_window_seconds, 60, 2592000, 60],
-                  ['telemetry.loop_repeat_threshold', 'loop repeat', tel.loop_repeat_threshold, 1, 100, 1],
-                  ['telemetry.loop_oscillation_window', 'loop osc window', tel.loop_oscillation_window, 1, 100, 1],
-                  ['telemetry.warn_cache_hit_rate', 'warn cache hit', tel.warn_cache_hit_rate, 0, 1, 0.01],
-                  ['sol_budget.per_day', 'judge budget / day', c.sol_budget_per_day, 0, 10000, 1],
-                  ['sol_budget.per_week', 'judge budget / week', c.sol_budget_per_week, 0, 100000, 1],
-                ].map(([key, label, current, min, max, step]) =>
-                  jsxs('div', {
-                    style: { display: 'flex', alignItems: 'center', gap: '8px' },
-                    children: [
-                    jsx('span', { style: { ...S.mono, width: '150px', flexShrink: 0 }, children: label }),
-                    jsx('input', {
-                      type: 'number', min, max, step,
-                      value: draft[key] ?? (current ?? ''),
-                      onChange: (e) => setDraft((d) => ({ ...d, [key]: e.target.value })),
-                      style: fieldStyle,
-                    }),
-                    jsx('button', {
-                      disabled: saving === key || draft[key] == null,
-                      onClick: () => save(key, Number(draft[key]), label),
-                      style: { ...S.tab(false), border: `1px solid ${C.border}`,
-                        opacity: draft[key] == null ? 0.45 : 1 },
-                      children: saving === key ? '…' : 'save',
-                    }),
-                    ],
-                  }, key)),
-
-                ...[
-                  ['telemetry.paid_model_patterns', 'paid model patterns', tel.paid_model_patterns],
-                  ['telemetry.primary_model_patterns', 'primary patterns', tel.primary_model_patterns],
-                ].map(([key, label, current]) =>
-                  jsxs('div', {
-                    style: { display: 'flex', alignItems: 'center', gap: '8px' },
-                    children: [
-                    jsx('span', { style: { ...S.mono, width: '150px', flexShrink: 0 }, children: label }),
-                    jsx('input', {
-                      type: 'text',
-                      value: draft[key] ?? (Array.isArray(current) ? current.join(', ') : ''),
-                      onChange: (e) => setDraft((d) => ({ ...d, [key]: e.target.value })),
-                      style: { ...fieldStyle, flex: 1 },
-                    }),
-                    jsx('button', {
-                      disabled: saving === key || draft[key] == null,
-                      onClick: () => save(key, String(draft[key] || '').split(',').map((x) => x.trim()).filter(Boolean), label),
-                      style: { ...S.tab(false), border: `1px solid ${C.border}`,
-                        opacity: draft[key] == null ? 0.45 : 1 },
-                      children: saving === key ? '…' : 'save',
-                    }),
-                    ],
-                  }, key)),
-
-                ...[
-                  ['edit_tools', 'edit tools', c.edit_tools],
-                  ['shell_tools', 'shell tools', c.shell_tools],
-                ].map(([key, label, current]) =>
-                  jsxs('div', {
-                    style: { display: 'flex', alignItems: 'flex-start', gap: '8px' },
-                    children: [
-                    jsx('span', { style: { ...S.mono, width: '150px', flexShrink: 0 }, children: label }),
-                    jsx('textarea', {
-                      rows: 3,
-                      value: draft[key] ?? (Array.isArray(current) ? current.join('\n') : ''),
-                      onChange: (e) => setDraft((d) => ({ ...d, [key]: e.target.value })),
-                      style: { ...fieldStyle, flex: 1, fontFamily: 'monospace', resize: 'vertical' },
-                    }),
-                    jsx('button', {
-                      disabled: saving === key || draft[key] == null,
-                      onClick: () => save(key, String(draft[key] || '').split(/[\s,]+/).map((x) => x.trim()).filter(Boolean), label),
-                      style: { ...S.tab(false), border: `1px solid ${C.border}`,
-                        opacity: draft[key] == null ? 0.45 : 1 },
-                      children: saving === key ? '…' : 'save',
-                    }),
-                    ],
-                  }, key)),
-
-                jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: '8px' } , children: [
-                  jsx('span', { style: { ...S.mono, width: '150px', flexShrink: 0 }, children: 'soft / hard compact' }),
-                  jsx('input', {
-                    type: 'number', min: 0, max: 1, step: 0.01,
-                    value: draft.soft ?? (tel.soft_compact_ratio ?? ''),
-                    onChange: (e) => setDraft((d) => ({ ...d, soft: e.target.value })),
-                    style: { ...fieldStyle, width: '80px' },
-                  }),
-                  jsx('input', {
-                    type: 'number', min: 0, max: 1, step: 0.01,
-                    value: draft.hard ?? (tel.hard_compact_ratio ?? ''),
-                    onChange: (e) => setDraft((d) => ({ ...d, hard: e.target.value })),
-                    style: { ...fieldStyle, width: '80px' },
-                  }),
-                  jsx('button', {
-                    disabled: saving === 'telemetry.soft_compact_ratio' || draft.soft == null,
-                    onClick: () => save('telemetry.soft_compact_ratio', Number(draft.soft), 'soft compact'),
-                    style: { ...S.tab(false), border: `1px solid ${C.border}`,
-                      opacity: draft.soft == null ? 0.45 : 1 },
-                    children: saving === 'telemetry.soft_compact_ratio' ? '…' : 'save soft',
-                  }),
-                  jsx('button', {
-                    disabled: saving === 'telemetry.hard_compact_ratio' || draft.hard == null,
-                    onClick: () => save('telemetry.hard_compact_ratio', Number(draft.hard), 'hard compact'),
-                    style: { ...S.tab(false), border: `1px solid ${C.border}`,
-                      opacity: draft.hard == null ? 0.45 : 1 },
-                    children: saving === 'telemetry.hard_compact_ratio' ? '…' : 'save hard',
-                  }),
-                ]}),
-
-                jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } , children: [
-                  jsx('span', { style: { ...S.mono, width: '150px', flexShrink: 0 }, children: 'loop guard' }),
-                  jsx('input', {
-                    type: 'checkbox',
-                    checked: draft.loop_guard ?? !!tel.loop_guard_enabled,
-                    onChange: (e) => setDraft((d) => ({ ...d, loop_guard: e.target.checked })),
-                  }),
-                  jsx('button', {
-                    disabled: saving === 'telemetry.loop_guard_enabled' || draft.loop_guard == null,
-                    onClick: () => save('telemetry.loop_guard_enabled', Boolean(draft.loop_guard), 'loop guard'),
-                    style: { ...S.tab(false), border: `1px solid ${C.border}`,
-                      opacity: draft.loop_guard == null ? 0.45 : 1 },
-                    children: saving === 'telemetry.loop_guard_enabled' ? '…' : 'save',
-                  }),
-                ]}),
-
-                jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } , children: [
-                  jsx('span', { style: { ...S.mono, width: '150px', flexShrink: 0 }, children: 'task escalation' }),
-                  jsx('input', {
-                    type: 'checkbox',
-                    checked: draft.task_esc ?? !!tel.task_escalation_enabled,
-                    onChange: (e) => setDraft((d) => ({ ...d, task_esc: e.target.checked })),
-                  }),
-                  jsx('button', {
-                    disabled: saving === 'telemetry.task_escalation_enabled' || draft.task_esc == null,
-                    onClick: () => save('telemetry.task_escalation_enabled', Boolean(draft.task_esc), 'task escalation'),
-                    style: { ...S.tab(false), border: `1px solid ${C.border}`,
-                      opacity: draft.task_esc == null ? 0.45 : 1 },
-                    children: saving === 'telemetry.task_escalation_enabled' ? '…' : 'save',
-                  }),
-                ]}),
-
-                // Escalation ladder
-                jsxs('div', {
-                  children: [
-                    jsx('div', { style: { ...S.statLabel, marginBottom: '4px' }, children: 'Escalation ladder' }),
-                    jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' },
-                      children: [
-                        jsx('span', { style: { ...S.mono, fontSize: '11px', color: C.fg },
-                          children: (draft.ladder ?? (c.escalation_ladder || []).join(' → ')) }),
-                        jsxs('select', {
-                          value: '',
-                          onChange: (e) => {
-                            const pick = e.target.value
-                            if (!pick) return
-                            const cur = draft.ladder ? draft.ladder.split(' → ') : (c.escalation_ladder || [])
-                            setDraft((d) => ({ ...d, ladder: [...cur, pick].join(' → ') }))
-                            e.target.value = ''
-                          },
-                          style: { ...selectStyle, width: '110px' },
-                          children: [jsx('option', { value: '', style: optionStyle, children: 'append…' }),
-                            ...aliases.map((t) =>
-                              jsx('option', { value: t.name, style: optionStyle, children: t.name }, t.name))],
-                        }),
-                        jsx('button', {
-                          onClick: () => setDraft((d) => { const n = { ...d }; delete n.ladder; return n }),
-                          style: { ...S.tab(false), border: `1px solid ${C.border}` },
-                          children: 'reset',
-                        }),
-                        jsx('button', {
-                          disabled: saving === 'telemetry.escalation_ladder',
-                          onClick: () => {
-                            const list = (draft.ladder ?? (c.escalation_ladder || []).join(' → '))
-                              .split('→').map((x) => x.trim()).filter(Boolean)
-                            save('telemetry.escalation_ladder', list, 'escalation ladder')
-                          },
-                          style: { ...S.tab(false), border: `1px solid ${C.border}`, opacity: saving ? 0.5 : 1 },
-                          children: saving === 'telemetry.escalation_ladder' ? '…' : 'save',
-                        }),
-                      ] }),
-                  ],
-                }),
-
-                // parallelism
-                jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }, children: [
-                  jsx('span', { style: { ...S.statLabel }, children: 'Max parallel subagents' }),
-                  jsx('input', {
-                    type: 'number', min: 1, max: 64,
-                    value: draft.max_parallel ?? c.max_parallel_subagents ?? 12,
-                    onChange: (e) => setDraft((d) => ({ ...d, max_parallel: e.target.value })),
-                    style: fieldStyle,
-                  }),
-                  jsx('button', {
-                    disabled: saving === 'max_parallel_subagents',
-                    onClick: () => save('max_parallel_subagents', Number(draft.max_parallel ?? c.max_parallel_subagents ?? 12), 'max parallel'),
-                    style: { ...S.tab(false), border: `1px solid ${C.border}`, opacity: saving ? 0.5 : 1 },
-                    children: saving === 'max_parallel_subagents' ? '…' : 'save',
-                  }),
-                ]}),
-
-                // gate review budget
-                //
-                // When a change is larger than this, the release gate sees a truncated diff and refuses
-                // — correctly, since it cannot vouch for code it did not read. Exposing the cap here is
-                // what lets a large audit be released without hand-editing config.yaml.
-                jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }, children: [
-                  jsx('span', { style: { ...S.statLabel }, children: 'Gate diff budget' }),
-                  jsx('input', {
-                    type: 'number', min: 50000, step: 50000,
-                    value: draft.max_diff_chars ?? c.max_diff_chars ?? 750000,
-                    onChange: (e) => setDraft((d) => ({ ...d, max_diff_chars: e.target.value })),
-                    style: fieldStyle,
-                    title: 'Characters of diff the release gate may review. A change larger than this is refused, not silently half-reviewed.',
-                  }),
-                  jsx('button', {
-                    disabled: saving === 'max_diff_chars',
-                    onClick: () => save('max_diff_chars', Number(draft.max_diff_chars ?? c.max_diff_chars ?? 750000), 'gate diff budget'),
-                    style: { ...S.tab(false), border: `1px solid ${C.border}`, opacity: saving ? 0.5 : 1 },
-                    children: saving === 'max_diff_chars' ? '…' : 'save',
-                  }),
-                ]}),
-
-                // compression provider + model (R20)
-                //
-                // The compaction model is a real, billable route that appears in `aux_routes`, so it
-                // needs a control: an editable key with no control is a feature that does not exist.
-                jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }, children: [
-                  jsx('span', { style: { ...S.statLabel }, children: 'Compression' }),
-                  jsx('input', {
-                    type: 'text', placeholder: 'provider',
-                    value: draft.compression_provider ?? (c.compression && c.compression.provider) ?? '',
-                    onChange: (e) => setDraft((d) => ({ ...d, compression_provider: e.target.value })),
-                    style: { ...fieldStyle, width: '110px' },
-                    title: 'Provider for the compaction model (e.g. commandcode).',
-                  }),
-                  jsx('input', {
-                    type: 'text', placeholder: 'model',
-                    value: draft.compression_model_name ?? (c.compression && c.compression.model) ?? '',
-                    onChange: (e) => setDraft((d) => ({ ...d, compression_model_name: e.target.value })),
-                    style: { ...fieldStyle, width: '220px' },
-                    title: 'Model used to compact long contexts. Shown in Routes under auxiliary routes.',
-                  }),
-                  jsx('button', {
-                    disabled: saving === 'compression_model',
-                    onClick: () => save('compression_model', {
-                      provider: draft.compression_provider ?? (c.compression && c.compression.provider) ?? '',
-                      model: draft.compression_model_name ?? (c.compression && c.compression.model) ?? '',
-                    }, 'compression model'),
-                    style: { ...S.tab(false), border: `1px solid ${C.border}`, opacity: saving === 'compression_model' ? 0.5 : 1 },
-                    children: saving === 'compression_model' ? '…' : 'save',
-                  }),
-                ]}),
-
-                // default alias
-                jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }, children: [
-                  jsx('span', { style: { ...S.statLabel }, children: 'Default alias' }),
-                  jsx('select', {
-                    value: draft.default_alias ?? (c.default_alias || ''),
-                    onChange: (e) => setDraft((d) => ({ ...d, default_alias: e.target.value })),
-                    style: selectStyle,
-                    children: aliases.map((t) =>
-                      jsx('option', { value: t.name, style: optionStyle, children: t.name }, t.name)),
-                  }),
-                  jsx('button', {
-                    disabled: saving === 'default_alias' || draft.default_alias == null,
-                    onClick: () => save('default_alias', draft.default_alias ?? '', 'default alias'),
-                    style: { ...S.tab(false), border: `1px solid ${C.border}`,
-                      opacity: draft.default_alias == null ? 0.45 : 1 },
-                    children: saving === 'default_alias' ? '…' : 'save',
-                  }),
-                ]}),
-
-                // local context window
-                jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }, children: [
-                  jsx('span', { style: { ...S.statLabel }, children: 'Local context window' }),
-                  jsx('input', {
-                    type: 'number', min: 1024, step: 1024,
-                    value: draft.local_ctx ?? (c.local_context_window ?? ''),
-                    onChange: (e) => setDraft((d) => ({ ...d, local_ctx: e.target.value })),
-                    style: fieldStyle,
-                  }),
-                  jsx('button', {
-                    disabled: saving === 'local_context_window' || draft.local_ctx == null,
-                    onClick: () => save('local_context_window', Number(draft.local_ctx), 'local context'),
-                    style: { ...S.tab(false), border: `1px solid ${C.border}`,
-                      opacity: draft.local_ctx == null ? 0.45 : 1 },
-                    children: saving === 'local_context_window' ? '…' : 'save',
-                  }),
-                ]}),
-
-                // free-alias overflow
-                jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }, children: [
-                  jsx('span', { style: { ...S.statLabel }, children: 'Free-alias overflow →' }),
-                  jsx('select', {
-                    value: draft.overflow ?? (c.free_alias_cap_overflow || ''),
-                    onChange: (e) => setDraft((d) => ({ ...d, overflow: e.target.value })),
-                    style: selectStyle,
-                    children: [
-                      jsx('option', { value: '', style: optionStyle, children: '— refuse work —' }, '__none'),
-                      ...aliases.map((t) => jsx('option', { value: t.name, style: optionStyle, children: t.name }, t.name)),
-                    ],
-                  }),
-                  jsx('button', {
-                    disabled: saving === 'free_alias_cap_overflow' || draft.overflow == null,
-                    onClick: () => save('free_alias_cap_overflow', draft.overflow ?? '', 'free-alias overflow'),
-                    style: { ...S.tab(false), border: `1px solid ${C.border}`,
-                      opacity: draft.overflow == null ? 0.45 : 1 },
-                    children: saving === 'free_alias_cap_overflow' ? '…' : 'save',
-                  }),
-                ]}),
-
-                cap && jsxs('div', {
-                  style: { display: 'flex', flexDirection: 'column', gap: '5px',
-                    paddingTop: '6px', borderTop: `1px solid ${C.border}` },
-                  children: [
-                    jsxs('div', { style: { fontSize: '11px', color: C.muted, lineHeight: 1.6 }, children: [
-                      jsx('span', { style: { ...S.mono, color: C.fg }, children: String(num(cap.max_parallel_subagents)) }),
-                      ' may be assigned at once · ',
-                      jsx('span', { style: { ...S.mono, color: C.fg }, children: String(num(cap.local_ceiling)) }),
-                      ' run at once on Basalt',
-                      cap.local_exclusive ? '.' : ' (additive).',
-                    ] }),
-                  ],
-                }),
-
-              ],
-            }),
-
-          ],
-        }),
 
             !write.supported && jsx('div', {
               style: { display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' },
@@ -2942,10 +2521,9 @@ function ConfigView({ data, onSave }) {
                 }, p)
               ),
             }),
-          ]}),
-      ],
-    }),
-  }),
+          ],
+        }),
+      }),
     ],
   })
 }

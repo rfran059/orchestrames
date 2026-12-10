@@ -50,8 +50,6 @@ class ContextProvenanceTests(unittest.TestCase):
         s.aliases = [dict(a) for a in aliases]
         s.served_context = dict(served_context or {})
         s.basalt_health_url = "http://127.0.0.1:8081/v1/models"
-        # keep the global from masquerading
-        s.local_context_window = 999999
         return s
 
     def test_props_n_ctx_beats_models_meta(self) -> None:
@@ -118,16 +116,23 @@ class ContextProvenanceTests(unittest.TestCase):
         self.assertEqual(eff, 12345)
         self.assertEqual(src, "config")
 
-    def test_local_context_window_never_returned_as_per_alias_answer(self) -> None:
-        for alias in ("qwen4", "deepseek"):
-            settings_mod.served_props_from_url = lambda url, timeout_s=0.75: {}
-            aliases = [{"name": alias, "provider": "custom:basalt" if alias == "qwen4" else "commandcode",
-                        "model": "m"}]  # no context_length
-            s = self._s(aliases, served_context={})
-            eff, src = s.effective_context_length(alias)
-            self.assertNotEqual(eff, s.local_context_window,
-                                f"local_context_window leaked for {alias}")
-            self.assertEqual(src, "unknown")
+    def test_a_configured_window_never_leaks_across_aliases(self) -> None:
+        """Context is a PER-MODEL property: one entry's declared window is not a global default.
+
+        `local_context_window` is gone; nothing may stand in for a missing per-alias window.
+        """
+        settings_mod.served_props_from_url = lambda url, timeout_s=0.75: {}
+        aliases = [
+            {"name": "deepseek", "provider": "commandcode", "model": "m", "context_length": 12345},
+            {"name": "qwen4", "provider": "custom:basalt", "model": "n"},  # no context_length
+        ]
+        s = self._s(aliases, served_context={})
+        eff, src = s.effective_context_length("qwen4")
+        self.assertEqual(src, "unknown", "a sibling's window must not answer for qwen4")
+        self.assertFalse(eff)
+        self.assertNotEqual(eff, 12345, "a per-route declaration leaked into another route")
+        self.assertFalse(hasattr(s, "local_context_window"),
+                         "the removed global context override must not exist")
 
     def test_props_reader_fail_soft_returns_empty_on_failure(self) -> None:
         # Any failure -> {} and never raises.

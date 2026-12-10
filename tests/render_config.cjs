@@ -94,25 +94,18 @@ const data =
     // (abbreviated, e.g. 524.3k). Without them the cell shows an em dash and the endpoint-rendering
     // regression test has nothing to look at.
     aliases: [{name:'qwen4',provider:'custom:basalt',billing:'unmetered',category:'local',
-               context_length:524288,context_source:'endpoint',
                // The local rig ignores thinking: an EMPTY set must render n/a, not a dead button.
                thinking_options:[]},
-            {name:'swift',provider:'custom:basalt',billing:'unmetered',category:'local',
-               context_length:262144,context_source:'endpoint',thinking_options:[]},
+            {name:'swift',provider:'custom:basalt',billing:'unmetered',category:'local',thinking_options:[]},
             {name:'flint',provider:'commandcode',billing:'request_cap',category:'supplemental',
-               context_length:262144,context_source:'endpoint',
                thinking:'medium',thinking_options:['off','low','medium','high']},
             {name:'beam',provider:'commandcode',billing:'request_cap',disabled:true,category:'supplemental',
-               context_length:1048576,context_source:'endpoint',
                thinking:'high',thinking_options:['off','low','medium','high']},
             {name:'solar',provider:'nous',billing:'usage_cap',category:'supplemental',
-               context_length:524288,context_source:'endpoint',
                thinking:'low',thinking_options:['low','medium']},
             {name:'deepseek',provider:'commandcode',billing:'metered',category:'main',
-               context_length:1048576,context_source:'endpoint',
                thinking:'medium',thinking_options:['off','low','medium','high']},
             {name:'sol',provider:'openai-codex',billing:'plan',category:'main',
-               context_length:1050000,context_source:'endpoint',
                thinking:'high',thinking_options:['low','medium','high']}],
     // The ordered set the billing control cycles. Raw tokens; the UI must render Human labels.
     billing_classes: ['unmetered','request_cap','usage_cap','metered','plan'],
@@ -123,16 +116,21 @@ const data =
     failure_thresholds: {local: 3, supplemental: 4, main: 2},
 
     // Ordered chains: primary, secondary, tertiary with null for an unused slot.
+    // FOUR slots per entry: primary, secondary, tertiary, escalation. The fourth IS the entry's
+    // escalation target; a null means the slot is unused.
     role_chain: {
-      scout: ['qwen4','flint',null], worker: ['qwen4','flint',null],
-      coder: ['qwen4','beam',null], thinker: ['beam','deepseek',null],
-      specialist: ['deepseek','beam',null], reviewer: ['deepseek','beam',null],
+      scout: ['qwen4','flint','beam','deepseek'], worker: ['qwen4','flint','beam',null],
+      coder: ['qwen4','beam','deepseek',null], thinker: ['beam','deepseek','sol',null],
+      specialist: ['deepseek','beam','sol',null], reviewer: ['deepseek','beam','sol',null],
     },
     aux_chain: {
-      approval: ['deepseek',null,null], compression: ['flint','beam',null],
-      judge_sol: ['sol','deepseek',null], judge_fallback: ['deepseek',null,null],
-      vision: ['deepseek',null,null], title_generation: ['flint',null,null],
+      approval: ['deepseek','beam',null,null], compression: ['flint','beam','deepseek',null],
+      judge_sol: ['sol','deepseek',null,null], judge_fallback: ['deepseek',null,null,null],
+      vision: ['deepseek','beam',null,null], title_generation: ['flint','beam',null,null],
     },
+    // The ordered alias categories, as the writer publishes them. The UI derives its category
+    // dropdown from this, and a fixture without it could never exercise an assignable category.
+    category_classes: ['local','supplemental','main'],
     // One alias explicitly disabled, so the Status column renders "Disabled" somewhere. The suite
     // asserts that the disabled STATE is visible; a fixture with every row enabled cannot show it.
     disabled_aliases: ['beam'],
@@ -150,15 +148,13 @@ const data =
     free_alias_cap_period: {flint: 'day', beam: 'day', solar: 'month'},
     offline_role_aliases: {scout:'flint',worker:'flint',coder:'beam',thinker:'beam',specialist:'beam',reviewer:'beam'},
     role_default_aliases: {scout:'qwen4',worker:'qwen4',coder:'qwen4',thinker:'beam',specialist:'deepseek',reviewer:'deepseek'},
-    escalation: {local_fail_threshold: 2, deepseek_fail_threshold: 2},
-    escalation_ladder: ['qwen4','beam','deepseek'],
-    max_parallel_subagents: 8, default_alias: 'qwen4', local_context_window: 262144,
+    max_parallel_subagents: 8, default_alias: 'qwen4',
     judge_alias: 'sol',
     free_alias_cap_overflow: 'deepseek',
     basalt_health_url: 'http://127.0.0.1:8081/v1/models', basalt_probe_timeout_s: 0.75,
-    basalt_probe_ttl_s: 15, local_offline_alias: 'flint', pass_context_length_in_route: false,
+    basalt_probe_ttl_s: 15, pass_context_length_in_route: false,
     edit_tools: ['write_file'], shell_tools: ['terminal'],
-    sol_budget_per_day: 0, sol_budget_per_week: 0, served_models: ['qwen4-35b-a3b-256k'],
+    served_models: ['qwen4-35b-a3b-256k'],
     telemetry: {cache_ttl_seconds:300,soft_compact_ratio:0.72,hard_compact_ratio:0.88,
                 loop_guard_enabled:true,task_escalation_enabled:true,loop_repeat_threshold:3,
                 loop_oscillation_window:6,rolling_window_seconds:86400,warn_cache_hit_rate:0.4,

@@ -29,7 +29,6 @@ class LiveWindowCopyTests(unittest.TestCase):
             {"name": "swift", "provider": "custom:basalt", "model": "swift15-nvfp4-lamina-256k",
              "context_length": 262144, "channels": 1},
         ]
-        s.local_context_window = 262144
         # The endpoint reports a DIFFERENT window than config stored — the re-provision case.
         s.served_context = {"qwen4": 524288, "swift": 262144}
         s.served_models = ["qwen4-35b-a3b-512k", "swift15-nvfp4-lamina-256k"]

@@ -95,7 +95,10 @@ NEW_BLOCK = {
 RENAMED_CASES = [
     ("tiers", "aliases", {"tiers": [dict(r) for r in ALIAS_ROWS]}, {"aliases": [dict(r) for r in ALIAS_ROWS]}),
     ("default_tier", "default_alias", {"default_tier": "beam"}, {"default_alias": "beam"}),
-    ("local_offline_tier", "local_offline_alias", {"local_offline_tier": "flint"}, {"local_offline_alias": "flint"}),
+    # RETIRED pair, not a rename: the old escalation numbers fold onto the ONE per-category knob.
+    ("escalation", "failure_thresholds",
+     {"escalation": {"local_fail_threshold": 3}},
+     {"failure_thresholds": {"local": 3}}),
     ("offline_role_tiers", "offline_role_aliases", {"offline_role_tiers": dict(OFFLINE_ROLE_MAP)}, {"offline_role_aliases": dict(OFFLINE_ROLE_MAP)}),
     ("role_default_tiers", "role_default_aliases", {"role_default_tiers": dict(ROLE_DEFAULT_MAP)}, {"role_default_aliases": dict(ROLE_DEFAULT_MAP)}),
     ("free_tier_monthly_cap", "free_alias_monthly_cap", {"free_tier_monthly_cap": {"flint": 250}}, {"free_alias_monthly_cap": {"flint": 250}}),
@@ -121,7 +124,8 @@ class LegacyKeyNormalizationTests(unittest.TestCase):
         the plugin defaults (which is what a dropped key would produce)."""
         s = load_settings(LEGACY_BLOCK)
         self.assertEqual(s.default_alias, "beam")
-        self.assertEqual(s.local_offline_alias, "flint")
+        # `local_offline_alias` no longer exists: the chain's later hops carry the fallback.
+        self.assertFalse(hasattr(s, "local_offline_alias"))
         self.assertEqual(s.offline_role_aliases, OFFLINE_ROLE_MAP)
         self.assertEqual(s.role_default_aliases, ROLE_DEFAULT_MAP)
         self.assertEqual(s.free_alias_monthly_cap["flint"], 250)
@@ -180,13 +184,13 @@ class LegacyKeyNormalizationTests(unittest.TestCase):
         out = normalize_legacy_keys(block)
         self.assertEqual(out["default_alias"], "beam")
         self.assertEqual(out["aliases"], [dict(r) for r in ALIAS_ROWS])
-        self.assertEqual(out["local_offline_alias"], "flint")
         self.assertEqual(out["free_alias_cap_overflow"], "")
-        for old in ("default_tier", "tiers", "local_offline_tier", "free_tier_cap_overflow"):
+        for old in ("default_tier", "tiers", "local_offline_tier", "free_tier_cap_overflow",
+                    "local_offline_alias"):
             self.assertNotIn(old, out, f"the legacy key {old!r} must be dropped")
         s = load_settings(block)
         self.assertEqual(s.default_alias, "beam")
-        self.assertEqual(s.local_offline_alias, "flint")
+        self.assertFalse(hasattr(s, "local_offline_alias"))
         self.assertEqual(s.free_alias_cap_overflow, "")
 
     # -- step 5: service_tier is not one of our keys -----------------------
@@ -212,7 +216,8 @@ class LegacyKeyNormalizationTests(unittest.TestCase):
             self.assertNotIn(old, out, f"the legacy key {old!r} must be rewritten away")
         self.assertEqual(out["aliases"], [dict(r) for r in ALIAS_ROWS])
         self.assertEqual(out["default_alias"], "beam")
-        self.assertEqual(out["local_offline_alias"], "flint")
+        for retired in ("local_offline_tier", "local_offline_alias"):
+            self.assertNotIn(retired, out, f"{retired!r} was removed from the Config surface")
         self.assertEqual(out["offline_role_aliases"], OFFLINE_ROLE_MAP)
         self.assertEqual(out["role_default_aliases"], ROLE_DEFAULT_MAP)
         self.assertEqual(out["free_alias_monthly_cap"], {"flint": 250, "beam": 0})

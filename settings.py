@@ -135,9 +135,10 @@ DEFAULT_ALIASES: list[dict[str, Any]] = [
 #: the release gate at any alias they already run — a local Basalt model, another provider, or the
 #: default Sol — without a code change.
 #:
-#: `sol` is deliberately NOT in DEFAULT_ALIASES: it never receives a delegated dispatch (Sol cannot
-#: be spawned as a subagent), so putting it in the routing table would advertise a route that does
-#: not exist. It is declared here and merged into the JUDGE's view of the alias table instead.
+#: `sol` is a shipped ENTRY, not a special case: it is an ordinary spawnable alias like any other,
+#: and it may also serve as judge, worker, escalation target or main orchestrator. Nothing in the
+#: dispatch path refuses it by name or provider; only an entry that DECLARES `single_shot` is kept
+#: out of spawning (see the `single_shot` note on DEFAULT_ALIAS_ENTRIES).
 #: This entry is the one place the default model id lives; everything else reads `judge_route()`.
 SOL_JUDGE_ALIAS: dict[str, Any] = {
     "name": "sol",
@@ -147,28 +148,31 @@ SOL_JUDGE_ALIAS: dict[str, Any] = {
     "billing": "plan",
     "allowance_unit": "plan",
     "supports_vision": False,
-    "single_shot": True,
     # The judge's ALIAS entry carries a category like any other row, but the judge itself is not a
     # rung: escalation never reaches it and its role is separate from the three categories.
     "category": "main",
-    # The judge is approved-by-policy for approvals but, being single-shot, it is never a
-    # dispatchable approver. Both facts are declared here so the role rule reads the capability.
+    # The judge is approved-by-policy for approvals and, being an ordinary spawnable entry, it is a
+    # dispatchable approver too. Both facts are declared here so the role rule reads the capability.
     "approval_capable": True,
     "approval_rank": 1,
     "description": (
-        "GPT 6.2 Sol via Codex OAuth, 1.05M ctx. Single-shot judge behind judge_plan / judge_check. "
-        "Never a delegated subagent."
+        "GPT 6.2 Sol via Codex OAuth, 1.05M ctx. Any alias may serve as judge; this entry is the "
+        "shipped default and is spawnable like any other unless an entry declares single_shot."
     ),
 }
 
 #: Default judge alias. `delegation.backends.orchestrate.judge_alias` overrides it.
 DEFAULT_JUDGE_ALIAS = "sol"
 
-#: THE shipped alias table: every dispatchable default plus the single-shot judge entry.
+#: THE shipped alias table: every dispatchable default plus the shipped judge entry.
 #:
 #: One source of truth for capability defaults (billing class, approval eligibility). A name is
 #: never special-cased in two places, and a config that omits an entry — including `sol` — can be
 #: seeded from here and then edited like any other alias.
+#:
+#: `single_shot` is a plain per-ENTRY capability, default FALSE: set it true to declare that an
+#: alias may be used as judge but never spawned as a delegated subagent. It is never keyed to a
+#: name or provider, so any alias can be judge, worker, escalation target or orchestrator.
 DEFAULT_ALIAS_ENTRIES: dict[str, dict[str, Any]] = {
     **{str(t["name"]): dict(t) for t in DEFAULT_ALIASES if t.get("name")},
     DEFAULT_JUDGE_ALIAS: dict(SOL_JUDGE_ALIAS),
@@ -404,9 +408,44 @@ def normalize_billing(value: Any) -> str:
 #: not a role a child is dispatched into.
 ROLES: tuple[str, ...] = ("scout", "worker", "coder", "thinker", "specialist", "reviewer")
 
-#: A chain is 1..3 hops. Three is the ceiling the router can honour (primary, fallback, last
-#: resort); a longer list would promise depths nothing walks.
-CHAIN_MAX_HOPS: int = 3
+#: A chain is 1..4 hops. The routing box renders FOUR dropdowns per entry — primary, secondary,
+#: tertiary, escalation — so the fourth hop IS the entry's escalation target. A longer list would
+#: promise a depth nothing walks (and the write path REFUSES a fifth rather than truncating it).
+CHAIN_MAX_HOPS: int = 4
+
+#: The three CHAIN slots a per-ALIAS entry declares; its escalation target is a separate field.
+#: Storage keeps plain lists so the YAML stays one line per route.
+CHAIN_SLOTS: tuple[str, ...] = ("primary", "secondary", "tertiary")
+
+
+def normalize_alias_chain(value: Any) -> list[str]:
+    """1..CHAIN_MAX_HOPS alias names from a stored/posted chain.
+
+    Accepts the payload shape (`{primary, secondary, tertiary}`), a list/tuple, or a single name.
+    Blanks are dropped and a repeated hop is collapsed (a chain naming one alias twice has no
+    second fallback), so the list the router walks is the list the file holds.
+    """
+    if isinstance(value, Mapping):
+        raw: Any = [value.get(slot) for slot in CHAIN_SLOTS]
+    elif isinstance(value, (list, tuple)):
+        raw = list(value)
+    else:
+        raw = [] if value is None else [value]
+    hops: list[str] = []
+    for item in raw:
+        name = str(item or "").strip()
+        if name and name not in hops:
+            hops.append(name)
+    return hops[:len(CHAIN_SLOTS)]
+
+
+def chain_payload(value: Any) -> dict[str, str | None]:
+    """A stored entry chain as the four-slot payload shape (`null` where a hop is unused)."""
+    hops = normalize_alias_chain(value)
+    return {
+        slot: (hops[i] if i < len(hops) else None)
+        for i, slot in enumerate(CHAIN_SLOTS)
+    }
 
 
 # ------------------------------------------------------------------------------------ thinking
@@ -594,21 +633,23 @@ def canonical_aux_task(name: str | None) -> str:
     return AUX_TASK_RENAMES.get(key, key)
 
 
-#: Failure-threshold keys that predate per-category thresholds, mapped onto the CATEGORY each one
-#: actually governed. `local_fail_threshold` was already neutral; the second was named after the one
-#: vendor alias that happened to sit on the top rung, and is read here (never decided on) so an
-#: existing config keeps its behaviour.
-LEGACY_THRESHOLD_KEYS: dict[str, str] = {
-    "local_fail_threshold": "local",
-    "deepseek_fail_threshold": "main",
-}
+#: Config keys that NO LONGER EXIST. They are dropped on load (never carried forward as a dead
+#: key): a local context override, a local->offline fallback (the chain's later hops cover it) and
+#: a judge budget cap (never imposed) were all removed from the Config surface.
+#: `escalation` is dropped too, after its two legacy numbers are folded into `failure_thresholds`.
+RETIRED_CONFIG_KEYS: frozenset[str] = frozenset({
+    "local_offline_tier",
+    "local_offline_alias",
+    "local_context_window",
+    "sol_budget",
+    "escalation",
+})
 
 #: Config keys renamed by the tier->alias rename, old -> new.
 #: `service_tier` is a provider API field and is deliberately NOT in this table.
 LEGACY_KEY_RENAMES: dict[str, str] = {
     "tiers": "aliases",
     "default_tier": "default_alias",
-    "local_offline_tier": "local_offline_alias",
     "offline_role_tiers": "offline_role_aliases",
     "role_default_tiers": "role_default_aliases",
     "free_tier_monthly_cap": "free_alias_monthly_cap",
@@ -641,6 +682,23 @@ def normalize_legacy_keys(block: dict[str, Any]) -> dict[str, Any]:
         if new not in out:
             out[new] = out[old]
         del out[old]
+    # RETIRED keys: fold anything still meaningful, then remove the key entirely. Leaving them in
+    # the block is how a dead control survives a reload and looks live again.
+    legacy_escalation = out.get("escalation")
+    if isinstance(legacy_escalation, Mapping):
+        thresholds = dict(out.get("failure_thresholds") or {})
+        for old_name, category in (("local_fail_threshold", "local"),
+                                    ("deepseek_fail_threshold", "main")):
+            try:
+                n = int(legacy_escalation.get(old_name))
+            except (TypeError, ValueError):
+                n = 0
+            if n > 0:
+                thresholds.setdefault(category, n)
+        if thresholds:
+            out["failure_thresholds"] = thresholds
+    for retired in RETIRED_CONFIG_KEYS:
+        out.pop(retired, None)
     return out
 
 
@@ -767,12 +825,11 @@ APPROVAL_FALLBACK_ORDER: tuple[str, ...] = tuple(sorted(
 
 #: Aliases from APPROVAL_ALLOWED_ALIASES that can actually EXECUTE an approval as a delegated subagent.
 #:
-#: Sol is allowed by POLICY but is single-shot only (`judge_plan`/`judge_check`), so it can never be
-#: dispatched through `route_task` — that path raises unconditionally. Picking candidates from the full
-#: fallback order therefore offered sol as the fix for a misrouted approval and then died with
-#: "GPT 6.2 Sol cannot run as a delegated subagent", a message that never mentions the operator's
-#: toggle. Selection must come from THIS set; the policy set above still governs whether an alias is
-#: allowed at all. Derived from the entry's `single_shot` capability, not from its name.
+#: Membership is the entry's own `single_shot` capability: an alias that declares it can judge but
+#: cannot be spawned through `route_task`, so offering it as the fix for a misrouted approval would
+#: die at dispatch. Selection must come from THIS set; the policy set above still governs whether
+#: an alias is allowed at all. Never keyed to a name — set `single_shot` on any entry and it leaves
+#: this set, clear it and it rejoins.
 APPROVAL_DISPATCHABLE_ALIASES: frozenset[str] = frozenset(
     name for name in APPROVAL_ALLOWED_ALIASES
     if not DEFAULT_ALIAS_ENTRIES[name].get("single_shot")
@@ -911,7 +968,6 @@ class OrchestrateSettings:
     qwen4_context: int = 131072
     swift1_channels: int = 1
     swift1_context: int = 262144
-    local_context_window: int = 262144
     #: Live context windows REPORTED BY THE ENDPOINT: {alias: tokens}.
     #:
     #: The endpoint owns this number, not config. A stored per-entry `context_length` goes stale the
@@ -931,8 +987,10 @@ class OrchestrateSettings:
     basalt_health_url: str = "http://127.0.0.1:8081/v1/models"
     basalt_probe_timeout_s: float = 0.75
     basalt_probe_ttl_s: float = 15.0
-    local_offline_alias: str = "solar"
     offline_role_aliases: dict[str, str] = field(default_factory=lambda: dict(OFFLINE_ROLE_ALIASES))
+    #: FILE-ONLY flag, not a Config control: when true the route advertises the ENDPOINT's live
+    #: context window. Context is a model property, so the page has no knob for it; an operator can
+    #: still set it in config.yaml. The removed surface was the per-route override, not this.
     pass_context_length_in_route: bool = False
     aliases: list[dict[str, Any]] = field(default_factory=lambda: [dict(t) for t in DEFAULT_ALIASES])
     role_default_aliases: dict[str, str] = field(default_factory=lambda: dict(ROLE_DEFAULT_ALIASES))
@@ -986,6 +1044,10 @@ class OrchestrateSettings:
     # quota is the only ceiling that should apply. A local counter silently degrades reviews to
     # DeepSeek once spent, which trades away exactly the thing the gate exists to buy. Do not ship a
     # non-zero default here.
+    #: Judge spend counters' call signature. BOTH ARE ALWAYS 0: the plugin never imposes a judge
+    #: budget cap, and `store.budget_status(0, 0)` means "count only, never refuse". Config cannot
+    #: raise them (a `sol_budget:` block is ignored with a warning), so the judge's own route/cost
+    #: accounting survives without a second knob.
     sol_budget_per_day: int = 0
     sol_budget_per_week: int = 0
     # Auto-run the release review at the proof checkpoint (a green test/build). This spends Sol
@@ -1034,10 +1096,10 @@ class OrchestrateSettings:
         """The alias table as the JUDGE sees it: the configured aliases plus, under ONE rule
         (`judge_seed_applies`), the shipped `sol` entry.
 
-        `sol` is not a dispatchable alias (it is single-shot and never a subagent), so it does not
-        live in `self.aliases`. It is resolved through `effective_alias_entries`, the same helper
-        the dashboard payload and its writer validate against — so removing or replacing the judge
-        takes it out of this candidate set too, instead of a synthetic row resurrecting it.
+        `sol` is a shipped ENTRY that the config may omit, so it is resolved through
+        `effective_alias_entries` — the same helper the dashboard payload and its writer validate
+        against — so removing or replacing the judge takes it out of this candidate set too,
+        instead of a synthetic row resurrecting it. Any alias in this table may judge.
         """
         table: dict[str, dict[str, Any]] = {}
         for entry in effective_alias_entries(self.aliases, judge_alias=self.judge_alias):
@@ -1112,6 +1174,26 @@ class OrchestrateSettings:
         primary = str(self.role_default_aliases.get(str(role)) or "").strip()
         offline = str(self.offline_role_aliases.get(str(role)) or "").strip()
         return [a for a in (primary, offline) if a][:CHAIN_MAX_HOPS]
+
+    def alias_chain_for(self, alias: str) -> list[str]:
+        """The routing chain DECLARED on one alias ENTRY (primary/secondary/tertiary), else [].
+
+        A chain is a per-entry route, not a role note: the Config routing box writes it on the
+        entry, and the offline walk consults it after the role's own hops. Empty is a real answer
+        (the entry declares no chain) — never a fabricated `[self]`.
+        """
+        entry = self.alias_map().get(canonical_alias(str(alias))) or {}
+        return normalize_alias_chain(entry.get("chain"))
+
+    def declared_escalation(self, alias: str) -> str:
+        """The alias entry's declared escalation TARGET, or "" for category-order escalation.
+
+        `escalation` is a field on the entry now; there is no separate top-level routing block.
+        The value is returned verbatim so a caller can report a dangling target rather than
+        silently falling back to the category ladder.
+        """
+        entry = self.alias_map().get(canonical_alias(str(alias))) or {}
+        return str(entry.get("escalation") or "").strip()
 
     def basalt_alias_names(self) -> list[str]:
         """Every configured alias served by the local Basalt endpoint.
@@ -1285,7 +1367,19 @@ class OrchestrateSettings:
     def escalation_successor(
         self, current: Any, *, eligible: Callable[[str], bool] | None = None
     ) -> str | None:
-        """The next rung for an exhausted/tripped alias, or None when it is already on `main`."""
+        """The next rung for an exhausted/tripped alias, or None when there is nowhere to go.
+
+        A DECLARED `escalation` on the entry wins: it is the operator's explicit target, and the
+        Config routing box writes it there. It must still name a real, different, eligible alias —
+        a dangling or self-referential target falls back to category order instead of dead-ending.
+        """
+        key = canonical_alias(str(current or "").strip())
+        declared = self.declared_escalation(key)
+        if declared:
+            target = canonical_alias(declared)
+            if target and target != key and target in self.alias_map():
+                if eligible is None or eligible(target):
+                    return target
         candidates = self.escalation_candidates(current, eligible=eligible)
         return candidates[0] if candidates else None
 
@@ -1909,6 +2003,17 @@ def _with_live_catalogue(s: "OrchestrateSettings") -> "OrchestrateSettings":
 
 def load_settings(raw_config: Any = None) -> OrchestrateSettings:
     block = extract_backend_block(raw_config)
+    # Retired surfaces are MIGRATED OUT below, so capture what the operator actually wrote before
+    # that happens: the warning for an ignored key has to see the key it is warning about.
+    retired_present = {k: block.get(k) for k in RETIRED_CONFIG_KEYS if k in block}
+    # Say so BEFORE the empty-block early return: a config that carried ONLY a retired key must
+    # still hear that the key is gone rather than load silently with built-in defaults.
+    if retired_present.get("sol_budget"):
+        warnings.warn(
+            "orchestrate: `sol_budget` was removed and is ignored — the plugin never imposes a "
+            "judge budget cap. Judge spend is still counted; the provider quota is the only limit.",
+            stacklevel=2,
+        )
     # A legacy block is rewritten onto the current key names before defaults are
     # applied, so the rest of the loader sees one spelling only.
     block = normalize_legacy_keys(block)
@@ -1926,8 +2031,6 @@ def load_settings(raw_config: Any = None) -> OrchestrateSettings:
         s.max_parallel_subagents = max(1, min(16, int(block["local_max_parallel"])))
     if "qwen4_channels" in block:
         s.qwen4_channels = max(1, int(block["qwen4_channels"]))
-    if "local_context_window" in block:
-        s.local_context_window = max(4096, int(block["local_context_window"]))
     if block.get("basalt_health_url"):
         s.basalt_health_url = str(block["basalt_health_url"])
     if "basalt_probe_timeout_s" in block:
@@ -1948,8 +2051,6 @@ def load_settings(raw_config: Any = None) -> OrchestrateSettings:
                 RuntimeWarning,
                 stacklevel=2,
             )
-    if block.get("local_offline_alias"):
-        s.local_offline_alias = str(block["local_offline_alias"])
     if isinstance(block.get("offline_role_aliases"), dict):
         merged_off = dict(OFFLINE_ROLE_ALIASES)
         for k, v in block["offline_role_aliases"].items():
@@ -1981,6 +2082,16 @@ def load_settings(raw_config: Any = None) -> OrchestrateSettings:
         # `approval_capable` existed still gets it for the shipped aliases, and an entry that already
         # declares the field (including a renamed or repointed one) keeps its own value.
         for _entry in s.aliases:
+            # RETIRED per-entry keys are read for nothing. `paid` duplicates the billing class and a
+            # per-route context cap duplicates the MODEL property, so neither may survive as a live
+            # field; `chain` is normalized once, here, so every reader sees the same list shape.
+            for _dead in ("paid", "ctx_len"):
+                _entry.pop(_dead, None)
+            _chain = normalize_alias_chain(_entry.get("chain"))
+            if _chain:
+                _entry["chain"] = _chain
+            else:
+                _entry.pop("chain", None)
             _shipped = DEFAULT_ALIAS_ENTRIES.get(canonical_alias(str(_entry.get("name"))))
             if not _shipped:
                 continue
@@ -2010,11 +2121,6 @@ def load_settings(raw_config: Any = None) -> OrchestrateSettings:
                 s.basalt_health_url = str(primary["health_url"])
             elif primary.get("base_url"):
                 s.basalt_health_url = str(primary["base_url"]).rstrip("/") + "/models"
-        # Respect an explicit top-level `local_context_window`. This used to run unconditionally
-        # and silently overwrite it, so the documented key was dead for any config that also
-        # listed `aliases` — and the wrong window was reported to the user and the turn context.
-        if primary and primary.get("context_length") and "local_context_window" not in block:
-            s.local_context_window = int(primary["context_length"])
     elif block.get("basalt_health_url"):
         for t in s.aliases:
             if str(t.get("provider") or "") == BASALT_PROVIDER:
@@ -2075,13 +2181,10 @@ def load_settings(raw_config: Any = None) -> OrchestrateSettings:
     # `free_alias_request_cap` was display-only and is superseded by free_alias_monthly_cap.
     # Accepted and ignored so an existing config does not fail to load.
 
-    sol_budget = block.get("sol_budget")
-    if isinstance(sol_budget, dict):
-        if "per_day" in sol_budget:
-            s.sol_budget_per_day = max(0, int(sol_budget["per_day"]))
-        if "per_week" in sol_budget:
-            s.sol_budget_per_week = max(0, int(sol_budget["per_week"]))
-
+    # A judge BUDGET CAP is never imposed. The provider quota is the only ceiling; a local counter
+    # only makes the gate refuse to try the judge at all, silently reviewing with a weaker model.
+    # The counters themselves stay (the judge's own route/cost accounting is intact) — only the
+    # brake is gone, so an old `sol_budget:` block is read for nothing and does not cap a call.
     if "auto_review_enabled" in block:
         s.auto_review_enabled = _as_bool(block["auto_review_enabled"], default=True)
     if "auto_review_min_files" in block:
@@ -2112,18 +2215,8 @@ def load_settings(raw_config: Any = None) -> OrchestrateSettings:
             stacklevel=2,
         )
 
-    esc = block.get("escalation")
-    if isinstance(esc, dict):
-        # LEGACY key shapes, folded onto the CATEGORY each one actually governed. The old block had
-        # one neutral knob and one named after a vendor model; both are now per-category numbers, and
-        # a config still carrying them loads with the same behaviour instead of being ignored.
-        for _legacy in ("local_fail_threshold", "deepseek_fail_threshold"):
-            _category = LEGACY_THRESHOLD_KEYS.get(_legacy)
-            if _category and _legacy in esc:
-                try:
-                    s.failure_thresholds[_category] = max(1, int(esc[_legacy]))
-                except (TypeError, ValueError):
-                    pass
+    # The old `escalation:` block is GONE: one threshold per category lives in
+    # `failure_thresholds`, and a stale block must not become a second knob.
     raw_thresholds = block.get("failure_thresholds")
     if isinstance(raw_thresholds, Mapping):
         # The current shape: {local: N, supplemental: N, main: N}. An unknown category is DROPPED

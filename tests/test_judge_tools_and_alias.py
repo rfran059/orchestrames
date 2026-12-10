@@ -330,22 +330,35 @@ class TestJudgeFollowsConfiguredAlias(unittest.TestCase):
         self.assertEqual(rel["judge_alias"], "qwen4")
         self.assertEqual(rel["verdict"], "release")
 
-    def test_judge_is_not_the_subagent_path_so_sol_still_refuses_dispatch(self) -> None:
-        # Sol cannot be SPAWNED as a subagent. That is a fact about the subagent path, not judging.
+    def test_sol_judges_and_also_spawns_as_a_subagent(self) -> None:
+        # The operator ruling: an alias may be judge AND worker. Nothing may refuse `sol` by name
+        # or by its provider; only an ENTRY that declares `single_shot` is kept out of spawning.
+        block = {
+            "basalt_health_url": "http://127.0.0.1:1/v1/models",
+            "basalt_probe_timeout_s": 0.05,
+            "basalt_probe_ttl_s": 0.0,
+            "basalt_load_probe": False,
+            "judge_alias": "sol",
+            "aliases": [
+                {"name": "qwen4", "provider": "custom:basalt", "model": "qwen4-35b-a3b"},
+                {"name": "sol", "provider": "openai-codex", "model": "gpt-6.2-sol"},
+            ],
+        }
+        cfg = {"delegation": {"backend": "orchestrate", "backends": {"orchestrate": block}}}
         provider = OrchestrateDelegationProvider()
-        with self.assertRaises(DelegationRouteError) as caught:
-            provider.route_task({"alias": "sol", "goal": "do work"}, _cfg()["delegation"])
-        self.assertIn("subagent", str(caught.exception).lower())
+        route = provider.route_task({"alias": "sol", "goal": "do work"}, cfg["delegation"])
+        self.assertEqual(route["provider"], "openai-codex")
+        self.assertEqual(route["model"], "gpt-6.2-sol")
 
-        # The JUDGE call with Sol as the configured alias works, because it never calls route_task.
-        settings = load_settings(_cfg(judge_alias="sol"))
+        # The JUDGE call with the same alias works too — it never calls route_task.
+        settings = load_settings(cfg)
         llm = FakeLlm([SimpleNamespace(
             parsed={"verdict": "run", "summary": "sol ruled", "findings": []},
             model="gpt-6.2-sol",
             provider="openai-codex",
             usage={"total_tokens": 11},
         )])
-        gates = GateHandlers(ctx=FakeCtx(_cfg(judge_alias="sol"), llm), store=self.store,
+        gates = GateHandlers(ctx=FakeCtx(cfg, llm), store=self.store,
                              get_settings=lambda: settings)
         out = json.loads(gates.judge_plan(
             {"gate": "plan", "goal": "g", "plan": "1. do it", "repo_path": str(self.tmp)},
@@ -355,6 +368,26 @@ class TestJudgeFollowsConfiguredAlias(unittest.TestCase):
         self.assertEqual(out["judge_alias"], "sol")
         self.assertEqual(llm.calls[0]["provider"], "openai-codex")
         self.assertEqual(llm.calls[0]["model"], "gpt-6.2-sol")
+
+    def test_an_entry_declaring_single_shot_is_refused_and_a_plain_entry_spawns(self) -> None:
+        block = {
+            "basalt_health_url": "http://127.0.0.1:1/v1/models",
+            "basalt_probe_timeout_s": 0.05,
+            "basalt_probe_ttl_s": 0.0,
+            "basalt_load_probe": False,
+            "aliases": [
+                {"name": "judgeonly", "provider": "custom:basalt", "model": "qwen4",
+                 "single_shot": True},
+                {"name": "worker", "provider": "commandcode", "model": "deepseek-v4.1-flash"},
+            ],
+        }
+        cfg = {"delegation": {"backend": "orchestrate", "backends": {"orchestrate": block}}}
+        provider = OrchestrateDelegationProvider()
+        with self.assertRaises(DelegationRouteError) as caught:
+            provider.route_task({"alias": "judgeonly", "goal": "do work"}, cfg["delegation"])
+        self.assertIn("single_shot", str(caught.exception))
+        route = provider.route_task({"alias": "worker", "goal": "do work"}, cfg["delegation"])
+        self.assertEqual(route["model"], "deepseek-v4.1-flash")
 
     def test_default_judge_alias_is_todays_sol_alias(self) -> None:
         settings = load_settings(_cfg())

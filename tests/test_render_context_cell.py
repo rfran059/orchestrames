@@ -1,15 +1,16 @@
-"""The Config table must RENDER the live context number, not just receive it.
+"""The Config alias row must NOT render a context figure.
 
-A `jsx`/`jsxs` call takes `(type, props, key)` — the third argument is the React KEY. Passing a
-children array there compiles, renders, and produces an EMPTY cell, so the API could report 524288
-while the table showed nothing. This asserts the rendered markup for the re-provision case.
+Context length is a PER-MODEL property reported by the endpoint; the per-route `ctx_len` and the
+global `local_context_window` were both removed, and the row no longer carries a Context cell. This
+pins the rendered markup: seven cells, no context number, no context label.
+
+A regression that reintroduces a ctx figure would put it back inside the row, which is exactly what
+this asserts against.
 """
 from __future__ import annotations
 
-import json
 import re
 import subprocess
-import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -18,7 +19,7 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 @unittest.skipUnless((ROOT / "tests" / "render_config.cjs").exists(), "render harness missing")
-class RenderedContextCellTests(unittest.TestCase):
+class RenderedAliasRowTests(unittest.TestCase):
     def _render(self) -> str:
         out = Path(tempfile.mkdtemp(prefix="orch-html-")) / "cfg.html"
         env = {"ORCH_CONFIG_DUMP": str(out), "PATH": "/usr/bin:/bin:/usr/local/bin"}
@@ -30,15 +31,20 @@ class RenderedContextCellTests(unittest.TestCase):
             self.skipTest(f"render harness unavailable: {proc.stderr[:200]}")
         return out.read_text(encoding="utf-8", errors="replace")
 
-    def test_the_context_cell_shows_a_number(self) -> None:
+    def test_the_alias_row_shows_no_context_figure(self) -> None:
         html = self._render()
-        # The table ABBREVIATES (`524.3k`), so assert the rendered form rather than raw digits.
-        # Keep the failure message short: the HTML is ~78KB and printing it buries the result.
-        self.assertIsNotNone(
-            re.search(r"endpoint\"><span>\d+(?:\.\d+)?k</span>", html),
-            "the live context window never rendered — children were likely passed as the React "
-            "KEY argument instead of props.children",
+        self.assertIn('<tr data-orch-alias="qwen4">', html)
+        row = html.split('<tr data-orch-alias="qwen4">', 1)[1].split("</tr>", 1)[0]
+        self.assertEqual(row.count("<td"), 7, "the alias row must carry exactly seven cells")
+        # The removal: no rendered context figure (the table used to abbreviate, e.g. `524.3k`) and
+        # no context label. A model id may contain `256k` inside a datalist, so match TEXT nodes.
+        self.assertIsNone(
+            re.search(r">\d+(?:\.\d+)?k<", row),
+            "a context figure reappeared inside the alias row",
         )
+        self.assertNotIn("ctx", row.lower(), "a context control reappeared inside the alias row")
+        self.assertNotIn(">context<", row.lower(),
+                         "a Context cell reappeared in the alias row")
 
     def test_the_alias_names_still_render(self) -> None:
         html = self._render()

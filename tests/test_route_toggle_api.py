@@ -102,15 +102,18 @@ class RouteToggleApiTests(unittest.TestCase):
         res = AGG.apply_setting("route_disable", {"alias": "nope", "disabled": True})
         self.assertFalse(res.get("ok"), res)
         self.assertIn("unknown alias", str(res.get("error", "")).lower())
-        self.assertEqual(res.get("configured"), ["qwen4", "swift"])
+        self.assertEqual(res.get("configured"), ["qwen4", "sol", "swift"])
         # file unchanged
         self.assertEqual(self.path.read_text(encoding="utf-8"), before_text)
 
     def test_empty_ladder_rail_refuses_last_enabled(self):
         cfg = _cfg(["qwen4"])
         self._write(cfg)
+        # `sol` is an ordinary shipped route now, so qwen4 is not the last enabled alias.
+        first = AGG.apply_setting("route_disable", {"alias": "qwen4", "disabled": True})
+        self.assertTrue(first.get("ok"), first)
         before_text = self.path.read_text(encoding="utf-8")
-        res = AGG.apply_setting("route_disable", {"alias": "qwen4", "disabled": True})
+        res = AGG.apply_setting("route_disable", {"alias": "sol", "disabled": True})
         self.assertFalse(res.get("ok"), res)
         err = str(res.get("error", "")).lower()
         self.assertTrue("zero enabled" in err or "last" in err, err)
@@ -122,7 +125,10 @@ class RouteToggleApiTests(unittest.TestCase):
         r1 = AGG.apply_setting("route_disable", {"alias": "qwen4", "disabled": True})
         self.assertTrue(r1.get("ok"), r1)
         r2 = AGG.apply_setting("route_disable", {"alias": "swift", "disabled": True})
-        self.assertFalse(r2.get("ok"), r2)
+        self.assertTrue(r2.get("ok"), r2)
+        # `sol` is the last enabled route, so emptying the ladder is refused on it.
+        r3 = AGG.apply_setting("route_disable", {"alias": "sol", "disabled": True})
+        self.assertFalse(r3.get("ok"), r3)
 
     def test_bulk_form(self):
         cfg = _cfg(["qwen4", "swift", "flint"])

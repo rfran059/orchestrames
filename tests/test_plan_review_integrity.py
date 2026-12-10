@@ -593,18 +593,27 @@ class SingleCaptureFingerprintTests(unittest.TestCase):
 class SingleShotExclusionTests(unittest.TestCase):
     """A late fallback must never pick an alias that cannot be dispatched."""
 
-    def test_sol_is_not_a_delegation_candidate(self) -> None:
-        """The cooldown scan walks every configured alias, so `sol` was reachable as a destination."""
+    def test_single_shot_is_the_only_exclusion_and_never_a_provider(self) -> None:
+        """The cooldown scan walks every configured alias, so only a DECLARED single_shot excludes.
+
+        A Codex-OAuth alias is excluded only when its own entry says so — the provider name alone
+        proves nothing about whether it can be spawned.
+        """
         from orchestrate.delegation import OrchestrateDelegationProvider
 
         aliases = {
             "qwen4": {"provider": "custom:basalt", "model": "q"},
             "sol": {"provider": "openai-codex", "model": "gpt-6.2-sol"},
+            "judgeonly": {"provider": "commandcode", "model": "d", "single_shot": True},
             "deepseek": {"provider": "commandcode", "model": "d"},
         }
         self.assertTrue(
+            OrchestrateDelegationProvider._is_single_shot_alias("judgeonly", aliases, None),
+            "an entry that declares single_shot cannot run as a subagent and must be excluded",
+        )
+        self.assertFalse(
             OrchestrateDelegationProvider._is_single_shot_alias("sol", aliases, None),
-            "sol cannot run as a subagent and must be excluded",
+            "an openai-codex alias that does not declare single_shot IS spawnable",
         )
         self.assertFalse(
             OrchestrateDelegationProvider._is_single_shot_alias("deepseek", aliases, None),

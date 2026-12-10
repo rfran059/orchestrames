@@ -143,9 +143,17 @@ class LedgerRequestsVisibleInMarkup(unittest.TestCase):
 
     # -- R8 -----------------------------------------------------------------
     def test_r8_the_fallback_chain_is_one_horizontal_box(self) -> None:
-        markup = self.pages["ConfigView"]
-        self.assertIn("data-orch-chain='roles'", markup.replace('"', "'"),
-                      "the role/fallback chain is not a single chain box")
+        """Routing is ONE grid, and every entry in it carries the same FOUR slots.
+
+        This replaced the old `data-orch-chain="roles"` box: roles and auxiliary tasks now share a
+        single grid, and each cell renders primary/secondary/tertiary/escalation.
+        """
+        markup = self.pages["ConfigView"].replace('"', "'")
+        self.assertIn("data-orch-routing-grid='two'", markup,
+                      "the routing entries are not one grid")
+        for slot in ("primary", "secondary", "tertiary", "escalation"):
+            self.assertIn(f"data-orch-route-slot='{slot}'", markup,
+                          f"the routing entries do not render the {slot} dropdown")
 
     # -- R9 -----------------------------------------------------------------
     def test_r9_a_hairline_separates_paid_from_workhorse_usage(self) -> None:

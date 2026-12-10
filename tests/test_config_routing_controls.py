@@ -1,20 +1,20 @@
-"""The Config page's entry, role-chain, aux-route and cycling controls, against real markup.
+"""The Config page's entry, routing, category and cycling controls, against real markup.
 
 These pin the shape an operator actually sees and the write intents behind it:
 
-* alias entries are ONE per row in a single table (name, provider/model, billing, thinking, vision,
-  category, status, remove) so one alias reads left to right on one line;
-* a disabled route carries exactly ONE status control (a second greyed "disabled" pill read as a
-  dead button and said nothing new), and every tag is lowercase (`enabled`, `metered`, `plan`);
-* each role is a single horizontal box of three alias dropdowns — primary, secondary, tertiary —
-  saved as one `role_chain` intent with `null` in unused slots, and the role ROWS flow two per line;
-* auxiliary routes have their own card and their own bordered box, chosen BY ALIAS, with the same
-  three slots, saved as `aux_chain`;
-* billing and thinking are cycling buttons that post `alias_billing` / `alias_thinking`, and a
-  thinking set of 0 or 1 values renders text (never a button that cannot do anything);
-* an alias category cycles local → supplemental → main (`alias_category`) and a per-category
-  failure threshold saves `category_threshold`, both rendered ONLY when the payload carries the
-  key, so a config that predates them shows no dead control.
+* alias entries are ONE per row in a single SEVEN-column table (alias, provider, model, thinking,
+  billing, status, actions) — there is NO category column; the category is a select inside the
+  actions cell, saved as `alias_category`;
+* a disabled route carries exactly ONE status control, and every tag is lowercase;
+* routing is ONE grid: each role AND each auxiliary task is a cell carrying the SAME four
+  dropdowns — primary, secondary, tertiary, escalation — saved as one `role_chain` / `aux_chain`
+  intent with `null` in unused slots. There is no aux card and no `local -> offline` control;
+* the judge is one alias dropdown above the grid;
+* a per-category failure threshold saves `category_threshold` — one number per category, with no
+  second `main_escalation_threshold` knob and no legacy `escalation` block;
+* billing and thinking are cycling buttons, and a thinking set of 0 or 1 values renders text;
+* with no `failure_thresholds` key the page shows NO threshold control and NO category COLUMN, but
+  the per-row category select still renders (it is assignable per entry, not a column).
 
 Like the rest of the desktop suite this is a contract over the rendered markup and the source: the
 page is a React tree built with `jsx()` calls, so there is no component to instantiate.
@@ -30,6 +30,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 PLUGIN_JS = ROOT / "desktop" / "plugin.js"
+
+#: The four slots the routing grid renders, in order. The fourth IS the escalation target.
+SLOTS = ("primary", "secondary", "tertiary", "escalation")
 
 
 def _src() -> str:
@@ -61,11 +64,14 @@ class ConfigControlsMarkup(unittest.TestCase):
         # ONE row per alias: the entries must be <tr> cells, so a row reads left to right.
         entries = re.findall(r'<tr data-orch-alias="([a-z0-9_]+)"', self.html)
         self.assertGreaterEqual(len(entries), 6, f"alias rows did not render: {entries}")
-        # Each row carries name / provider-model / billing / thinking / vision / status / remove.
+        # alias / provider / model / thinking / billing / status / actions = 7 cells. Category is
+        # NOT one of them: it is assigned from the actions cell.
         block = self.html.split('<tr data-orch-alias="', 1)[1]
         block = block.split("</tr>", 1)[0]
-        self.assertEqual(block.count("<td"), 8,
-                         "a row does not carry one cell per column (category included)")
+        self.assertEqual(block.count("<td"), 7,
+                         "a row does not carry exactly seven cells (no Category column)")
+        self.assertNotRegex(self.html, r"<th[^>]*>\s*Category\s*</th>",
+                            "the removed Category column reappeared as a header")
 
     # -- change 3: tags are lowercase ---------------------------------------
     def test_every_status_tag_is_lowercase(self) -> None:
@@ -84,25 +90,23 @@ class ConfigControlsMarkup(unittest.TestCase):
                          "expected exactly one status control per alias entry")
 
 
-    # -- change 3: three slots per role, two-wide rows -----------------------
-    def test_each_role_chain_is_one_box_with_three_slots(self) -> None:
-        self.assertIn('data-orch-chain="roles"', self.html,
-                      "the role chain is not a single box")
-        # The role ROWS are the thing that is two wide: two columns of chain rows, not six
-        # full-width rows that leave each chain squashed against a wide empty half.
-        self.assertIn('data-orch-chain-grid="two"', self.html,
-                      "the role rows are not in a two-column grid")
+    # -- ONE routing grid: four slots per entry, roles AND aux --------------
+    def test_every_routing_entry_renders_four_slots_in_one_grid(self) -> None:
+        self.assertIn('data-orch-routing-grid="two"', self.html,
+                      "the routing entries are not one two-wide grid")
         self.assertIn("grid-template-columns:repeat(2, minmax(0, 1fr))", self.html,
-                      "the role chain box must be exactly two columns wide")
-        blocks = re.split(r'<div data-orch-chain-role="', self.html)[1:]
-        self.assertGreaterEqual(len(blocks), 6, "not every role rendered a chain block")
+                      "the routing grid must be exactly two columns wide")
+        self.assertNotIn('data-orch-chain="roles"', self.html,
+                         "the old role-chain box is still rendered")
+        blocks = re.split(r'<div data-orch-route-entry="', self.html)[1:]
+        self.assertEqual(len(blocks), 10,
+                         f"expected 6 roles + 4 aux entries, got {len(blocks)}")
         for block in blocks:
-            role = block.split('"', 1)[0]
-            # The block ends at the next role (or the aux card); count its selects there.
-            body = re.split(r'<div data-orch-chain-role="|Auxiliary routes', block)[0]
-            self.assertEqual(body.count("<select"), 3,
-                             f"{role} does not render primary/secondary/tertiary dropdowns")
-            self.assertEqual(body.count("→"), 2, f"{role} chain has no arrows between hops")
+            entry = block.split('"', 1)[0]
+            body = re.split(r'<div data-orch-route-entry="|data-orch-thresholds=', block)[0]
+            slots = re.findall(r'data-orch-route-slot="([a-z]+)"', body)
+            self.assertEqual(tuple(slots), SLOTS,
+                             f"{entry} does not render primary/secondary/tertiary/escalation")
         self.assertIn("'role_chain'", self.src,
                       "the role chain is not written through the role_chain intent")
 
@@ -111,7 +115,7 @@ class ConfigControlsMarkup(unittest.TestCase):
         self.assertEqual(self.html.count('data-orch-judge="judge"'), 1,
                          "the judge control is missing or rendered twice")
         block = self.html.split('data-orch-judge="judge"', 1)[1]
-        block = block.split('data-orch-chain="roles"', 1)[0]
+        block = block.split('data-orch-routing-grid', 1)[0]
         self.assertIn("<select", block, "the judge is not chosen from an alias dropdown")
         self.assertNotIn("<input", block, "the judge must be picked from the alias table, not typed")
         self.assertIn("never spawned as a subagent", block,
@@ -121,24 +125,20 @@ class ConfigControlsMarkup(unittest.TestCase):
         self.assertIn("saving === 'judge_alias'", self.src,
                       "the judge control has no matching busy token")
 
-    def test_aux_routes_have_their_own_card_and_box(self) -> None:
-        roles_at = self.html.find('data-orch-chain="roles"')
-        # Locate the ROW, not the words: the routing card description also names auxiliary routes.
-        aux_at = self.html.find('data-orch-aux="')
+    def test_aux_routes_sit_inside_the_single_routing_grid(self) -> None:
+        grid_at = self.html.find('data-orch-routing-grid="two"')
+        self.assertGreater(grid_at, -1, "the routing grid did not render")
+        thresholds_at = self.html.find('data-orch-thresholds="categories"')
         editing_at = self.html.find(">Editing<")
-        self.assertGreater(roles_at, -1, "the routing section did not render")
-        self.assertGreater(aux_at, roles_at, "aux routes did not render after the role chains")
+        self.assertGreater(thresholds_at, grid_at, "the thresholds do not follow the grid")
+        # NO card/box of their own any more: the aux rows are cells of the SAME grid as the roles.
+        self.assertNotIn('data-orch-aux-box', self.html,
+                         "aux routes still have their own card instead of sitting in the grid")
+        aux_at = self.html.find('data-orch-aux="')
+        self.assertGreater(aux_at, grid_at, "aux routes did not render inside the routing grid")
+        self.assertLess(aux_at, thresholds_at, "aux routes drifted out of the routing grid")
         self.assertLess(aux_at, editing_at, "aux routes drifted into the editing card")
-        # Their OWN container box, not a bare divider inside the Routing card: the aux rows must sit
-        # inside `data-orch-aux-box`, and that box must be inside a card whose heading is the
-        # section title (the same card + heading + border treatment the role box gets).
-        box_at = self.html.find('data-orch-aux-box="one"')
-        self.assertGreater(box_at, -1, "aux routes have no container box of their own")
-        self.assertLess(box_at, aux_at, "the aux rows render outside their container box")
-        heading_at = self.html.rfind("Auxiliary routes", 0, box_at)
-        self.assertGreater(heading_at, roles_at,
-                           "the aux box is not under its own 'Auxiliary routes' heading")
-        self.assertIn("<select", self.html[box_at:editing_at],
+        self.assertIn("<select", self.html[aux_at:thresholds_at],
                       "aux rows are not chosen from an alias dropdown")
         tasks = re.findall(r'data-orch-aux="([a-z_]+)"', self.html)
         self.assertEqual(sorted(tasks), ["approval", "compression",
@@ -151,19 +151,18 @@ class ConfigControlsMarkup(unittest.TestCase):
         self.assertIn("'aux_chain'", self.src, "aux routes are not written through aux_chain")
 
     # -- change 5: category per alias, threshold per category ----------------
-    def test_each_alias_can_cycle_its_category(self) -> None:
+    def test_each_alias_can_assign_its_category(self) -> None:
         self.assertIn("save('alias_category'", self.src,
                       "the alias category control is not wired to the alias_category intent")
         self.assertIn("`category:${t.name}`", self.src,
                       "the category control has no per-target draft/busy key")
-        self.assertIn("{ alias: t.name, category: catNext }", self.src,
+        self.assertIn("{ alias: t.name, category: e.target.value }", self.src,
                       "the alias_category payload is not { alias, category }")
-        # The cycle order is the fixed contract, and every value renders lowercase.
-        self.assertIn("local", self.html)
-        self.assertIn(">supplemental<", self.html)
-        self.assertIn(">main<", self.html)
-        self.assertEqual(len(re.findall(r'title="Click to cycle this alias category', self.html)),
-                         7, "not every alias row renders a category control")
+        # A SELECT per row, not a cycling button: the value the operator picks is the value saved.
+        selects = re.findall(r'data-orch-alias-category="([a-z0-9_]+)"', self.html)
+        self.assertEqual(len(selects), 7, f"not every alias renders a category select: {selects}")
+        for cat in ("local", "supplemental", "main"):
+            self.assertIn(f">{cat}<", self.html, f"category option {cat!r} is missing")
 
     def test_each_category_can_set_its_failure_threshold(self) -> None:
         self.assertIn("save('category_threshold'", self.src,
@@ -174,19 +173,24 @@ class ConfigControlsMarkup(unittest.TestCase):
                       "the category_threshold payload is not { category, count }")
         self.assertIn('data-orch-thresholds="categories"', self.html,
                       "no category threshold control rendered")
-        # One row per REPORTED category, and the label is the lowercase tag.
+        # ONE input per REPORTED category, and the label is the lowercase tag.
         for cat in ("local", "main", "supplemental"):
-            self.assertIn(f">{cat}<", self.html, f"threshold row for {cat} is missing")
-        # Count INSIDE the threshold block: the escalation section's heading also ends in
-        # "consecutive failures", and counting the whole page would hide a missing unit note.
+            self.assertIn(f'data-orch-threshold="{cat}"', self.html,
+                          f"threshold row for {cat} is missing")
         block_at = self.html.find('data-orch-thresholds="categories"')
-        end_at = self.html.find('Escalate after', block_at)
-        block = self.html[block_at:end_at if end_at > 0 else block_at + 2000]
+        end_at = self.html.find(">Editing<", block_at)
+        block = self.html[block_at:end_at if end_at > 0 else block_at + 4000]
+        self.assertEqual(len(re.findall(r'data-orch-threshold="', block)), 3,
+                         "there must be exactly one threshold per category")
         self.assertEqual(block.count("consecutive failures"), 3,
                          "a threshold row is missing its unit note")
+        # The separate escalation / main_escalation_threshold surface is GONE.
+        self.assertNotIn("main_escalation_threshold", self.src)
+        self.assertNotIn("save('escalation'", self.src,
+                         "the removed escalation-ladder intent is still wired")
 
-    def test_both_optional_controls_degrade_when_the_keys_are_absent(self) -> None:
-        """No `category` on an alias and no `failure_thresholds` ⇒ NO control, not a dead one."""
+    def test_the_thresholds_render_empty_when_the_key_is_absent(self) -> None:
+        """No `failure_thresholds` ⇒ one EMPTY input per category, never an invented number."""
         out = Path(tempfile.mkdtemp(prefix="orch-nocat-")) / "cfg.html"
         proc = subprocess.run(
             ["node", "tests/render_config.cjs"], cwd=str(ROOT), capture_output=True, text=True,
@@ -196,11 +200,16 @@ class ConfigControlsMarkup(unittest.TestCase):
         if proc.returncode != 0 or not out.exists():
             self.skipTest(f"render harness unavailable: {proc.stderr[:200]}")
         html = out.read_text(encoding="utf-8", errors="replace")
-        self.assertNotIn('title="Click to cycle this alias category', html,
-                         "a category control rendered for aliases that carry no category")
-        self.assertNotIn(">Category<", html, "an empty category column rendered")
-        self.assertNotIn('data-orch-thresholds', html,
-                         "a threshold control rendered for a config with no failure_thresholds")
+        # One input per category, all EMPTY: the page must not fabricate a default count.
+        self.assertEqual(len(re.findall(r'data-orch-threshold="', html)), 3,
+                         "the per-category threshold controls did not render")
+        self.assertNotRegex(html, r'data-orch-threshold="[a-z]+"[^>]*value="\d+"',
+                            "a threshold rendered an invented value for a missing config key")
+        self.assertNotRegex(html, r"<th[^>]*>\s*Category\s*</th>",
+                            "an empty category column rendered")
+        # The per-row category control is NOT a column and is still rendered as assignable.
+        self.assertEqual(len(re.findall(r'data-orch-alias-category="', html)), 7,
+                         "the assignable per-alias category select vanished")
 
     # -- change 1: add an alias ----------------------------------------------
     def test_the_alias_section_can_add_an_alias(self) -> None:
@@ -224,6 +233,8 @@ class ConfigControlsMarkup(unittest.TestCase):
         # Billing classes are raw tokens; the rendered label must be the human form.
         for raw in ("request_cap", "usage_cap"):
             self.assertNotIn(raw, self.html, f"raw billing token {raw!r} leaked into markup")
+        # The removed derived `paid` flag must not render as a separate box.
+        self.assertNotIn(">paid<", self.html, "a paid model box reappeared")
 
     def test_a_thinking_set_that_cannot_cycle_renders_text(self) -> None:
         # Two fixture aliases declare an EMPTY thinking_options set.
