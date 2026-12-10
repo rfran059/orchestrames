@@ -36,13 +36,14 @@ in `## Requests`.
 
 | Item | Now |
 |---|---|
-| **Current candidate** | **ONE**: commit `1217728` **plus its pending uncommitted fix**. Nothing earlier is a candidate. R40's 835-test tree, R41's tree, the 881/823/741 trees and `7c23cca` are HISTORICAL and bound to their own trees (R43.1) |
-| **Release state** | **No release verdict exists for this candidate.** `origin/main` is at `7c23cca`; `1217728` is local. **Nine commits (`6100a92`..`7c23cca`) were pushed before any release verdict, on operator instruction** — recorded, not approved (R42.3, R43.1) |
+| **Current candidate** | R46: standalone dashboard import repair only, on `be90c44`. Broader config, routing, gate and desktop work is deferred to separately reviewed slices. Candidates named in R43–R45 are historical. |
+| **Release state** | `be90c44` is the base. The import repair is not released until an explicit `judge_check` verdict for its exact diff. |
 | **Open findings — round 14** | (1) `INTEGRATION.md` §5's preflight overclaimed -> three steps (PRELIMINARY / EFFECTIVE / CONTROL PAIR) with the evidence actually run, and the claim narrowed to `terminal` + `execute_code` (R43.2, `INTEGRATION.md` §5.1–§5.2). (2) This ledger's index was stale and its dispatch statements disagreed with the wiring -> **R43.3 was the ONE dispatch acceptance contract; R45 now supersedes its conflicting clauses**. (3) A truncated ledger cannot be reviewed -> this block, plus R43.4's tree-bound proof rule |
 | **Open findings — round 15** | (1) The docs still asserted an assurance that was never obtained: §5.1 read as if terminal/execute_code denial were established on this host. Now stated as EXPECTED behaviour, with the recorded probe labelled resolver-only and the effective observation + control pair marked UNVERIFIED (R45.2, `INTEGRATION.md` §5.1/§5.2, `README.md`, `skills/orchestrate/SKILL.md`). (2) This ledger was truncated by its own reviewer -> the historical entries R31–R42 now live in `docs/REQUEST-LEDGER-ARCHIVE.md` and this file is ~55 KB instead of ~151 KB, with every moved range listed one line at a time in the index. (3) Two contracts disagreed on `ok` for unverified data -> **R45 is the ONE reconciled contract**, with a proof-record block bound at review time |
-| **Slice policy** | One root cause per slice (R42.2 — archived). The `1217728` slice is a recorded EXCEPTION carrying five fixes, with its reason stated in R43.1. A slice must MEASURE under the 500,000-character judge cap (`git diff <base> <head> \| wc -c`) before it is submitted |
+| **Slice policy** | One root cause per slice (R42.2 — archived). The `1217728` slice was a historical exception (R43.1). The 500,000-character cap applies to the collector snapshot, not the raw Git patch's byte count. R46 defines the current proof protocol and supersedes the measurement shorthand in R43.4 and R45.3. |
 | **Dispatch contract** | exact `dispatch_id` pairs only; legacy id-less rows are `unverified` with `ok: null` — no remedy, counting as neither pass nor contradiction; totals count every contradiction including advisory ones; acknowledgements bind exact ids and are revalidated at write time. One contract: **R45** |
-| **Verification status of the candidate** | `BUILD` at most. The fix is uncommitted and its tree was under edit while this was written; nothing in rounds 14–15 is `VERIFIED-LIVE`, and O1–O4 remain OPEN. The proof record R45.3 binds is filled at review time from the submitted bytes — it is EMPTY until then, by design |
+| **R46 source verification** | Use the external proof submitted with `judge_check`: exact staged tree and patch measurements, cold-load regression, and full-suite result. Results for earlier trees are historical. |
+| **R46 live deployment** | OPEN. Verify that the running gateway serves settings, pairing, and health without the `store` import error. Source tests and a release verdict do not establish this. |
 | **Historical detail** | R31–R42 (judge rounds 2–13) moved verbatim to `docs/REQUEST-LEDGER-ARCHIVE.md`; this file keeps the index, the contract tables, the verification protocol and R43–R45. Nothing deleted |
 
 **Where the history went, one line per archived range** — the detail is in
@@ -167,7 +168,7 @@ which is why this is stated as a git-pinned baseline rather than claimed as byte
 | R28 | More health checks | `BUILD` — see the check contract below |
 | R29 | Routes must show current routes only | `VERIFIED-MARKUP` |
 | R30a | A draft over the diff cap is REFUSED | `VERIFIED-TEST` — threshold `DEFAULT_MAX_DIFF_CHARS = 500_000` (minimum 40_000), enforced in the release gate; an oversized draft is refused with an instruction to split by subsystem. Test: the release-gate size test asserts refusal at the threshold |
-| R30b | The work is DELIVERED as several smaller reviewed commits | `TODO` — NOT delivered. Every `Ran ...` figure this row ever described is HISTORICAL and bound to its own tree; NONE of them is the current candidate: SLICE 1 ran `Ran 741 tests, OK` on the round-5 tree; the round-8 tree ran 823 and the round-9 tree ran 881. The 881 tree still contained the Config-page rework, which is NOT in this candidate (those tests were shelved before the accounting-only tree was measured), so 881 is not comparable with it. The 835-test run belongs to the round-11 accounting-only tree recorded in **R40**, which is HISTORICAL. **The CURRENT candidate is `1217728` plus its pending fix — R43.1, not R40** — and commits HAVE been made since: `1217728` is local, `origin/main` is `7c23cca`, and nine commits were pushed before any release verdict on operator instruction (R42.3, R43.1). SLICE 2 remains dashboard/commands/desktop-UI + cross-layer tests + README |
+| R30b | Deliver the work in smaller independently tested and reviewed commits | `TODO` — R46 on `be90c44` is the current loader-only candidate. Later slices require their own evidence and verdict. The 741-, 823-, 881-, and 835-test reports and the `1217728` candidate belong to earlier work and are historical (R40, R42.3, R43.1). |
 
 **Required checks — the ACTUAL 23 registered ids** (read from `dashboard/_aggregate.py`, so this list is
 verifiable rather than asserted). Pass/fail uses one rule everywhere: **pass = the invariant is
@@ -297,6 +298,8 @@ them is how "I could not read the evidence" became either a pass or a false defe
 | LEDGER-dependent | the route/stop/usage checks | `unverified` when the LEDGER ITSELF cannot be read | the subject is unknown: an unreadable ledger is never a pass and never a contradiction for these rows. A row that IS read and is unusable (an undateable or oversized route/stop timestamp) is a `contradicted` datum, not an unreadable source — see the pairing table above. |
 | SETTINGS- or ENDPOINT-only | `aliases_have_models`, `alias_in_ladder`, `ladder_*`, `roles_resolve`, `routes_fully_described`, `disabled_routes`, `local_*`, `billing_classes_valid` | judged from their OWN evidence | an unreadable LEDGER does not make a settings check unverified, and a settings defect is still a contradiction. |
 
+> **Historical paragraph below:** Its `ok: true` rule is superseded by R45.1. R46 does not verify or change the dispatch and health outcome implementation.
+
 So the verdict vocabulary is exactly: `demonstrated` (established), `contradicted` (violated),
 `unverified` (could not be established). `ok: false` iff `verdict == "contradicted"`; `unverified`
 is `ok: true` and `advisory: true`. The distinction is between an UNREADABLE SOURCE and UNUSABLE
@@ -378,7 +381,9 @@ own.
 
 ### R43.1 — ONE current candidate; the slice policy, and the exception it carries
 
-**The current candidate is `1217728` plus its pending fix** — that commit plus the uncommitted working tree
+> **Historical record.** The candidate, release claims, and slice exception in this section describe round 14 only. The current candidate is R46; this section grants no release authorization.
+
+**The round-14 candidate was `1217728` plus its pending fix** — that commit plus the uncommitted working tree
 above it. ONE. Everything else is historical and bound to the tree that produced it:
 
 | Tree | State |
@@ -588,7 +593,7 @@ legacy-row clause below), and this entry does not report that fix as done, exerc
 | **`ok`** | `true` when `verdict == "demonstrated"`, `false` when `verdict == "contradicted"`, and **`null` when `verdict == "unverified"`**. `null`, never `true`: "we could not judge this" is not "nothing is broken". `ok` may never be the only carrier of an outcome | **supersedes R43.3 clause 2 (which had `ok` stay TRUE) and clause 4 (which had `ok: false` exactly when contradicted)**, and the `ok: true` bullet in the health section above. Those clauses are marked HISTORICAL there and kept verbatim, not rewritten |
 | **Totals** | `demonstrated`, `contradicted` and `unverified` are counted once per check; the contradiction total counts **every** contradiction including `advisory` ones; the blocking (`failed`) figure is the NON-advisory subset and is what drives `status`; `status` is `ok` / `warn` / `fail` from the blocking count only | replaces the pre-R44 aggregate paragraph, which counted only non-advisory contradictions in the total |
 | **Legacy `silent_count` rows** | historical telemetry ONLY. Such a row can never reduce the open loss set, never closes a named dispatch, and never contributes a pass or a contradiction: its dispatch is `unverified` with `ok: null`. The code change that removes the reduction lands in parallel with this entry and is NOT claimed here | supersedes R43.3 clause 2 (`ok` true) and clause 3's "grandfathered for COUNTING only", which let an unnamed count close an open loss |
-| **Acknowledgements** | bound to exact `dispatch_id`s, never a count, and revalidated at WRITE time: an id already matched, never existing, or already acknowledged is refused, and the write persists `dispatch_ids`. A dispatch that completed between render and write stays open; a DIFFERENT dispatch that became overdue is not silently closed | restates and hardens R43.3 clause 3 (which R44 already implemented) |
+| **Acknowledgements** | bound to exact `dispatch_id`s, never a count, and revalidated at WRITE time: an id already matched, never existing, or already acknowledged is refused, and accepted IDs are persisted as `dispatch_ids`. If a dispatch completes between render and write, its stale acknowledgement is refused and it remains matched, not open. A different dispatch that becomes overdue and was not submitted stays open. | Clarifies the existing exact-ID rule; no implementation change in R46. The dispatch race fixture must assert refusal of the stale ID, the completed dispatch remaining matched, and the newly overdue unsubmitted dispatch remaining open. That fixture is separate from the R46 loader proof. |
 | **Pairing** | exact `dispatch_id`, one to one; a stop with no id is `unattributed`, a start past the grace window with no stop is `lost`, and arrival order never pairs anything | UNCHANGED from R43.3 clause 1 |
 
 **Marked, not edited.** R43.3 sits above with its conflicting clauses intact; the health section carries
@@ -647,3 +652,21 @@ markers, the index), `docs/REQUEST-LEDGER-ARCHIVE.md` (created by moving R31–R
 `INTEGRATION.md` §5.1–§5.2, `README.md` and `skills/orchestrate/SKILL.md`. No `.py` file is touched, so
 no behaviour and no test count is claimed. Unit status at most; O1–O4 remain OPEN and no live gateway
 was observed.
+
+### R46 — Restore standalone dashboard loading
+
+- Cold loader: remove both the plugin directory and its parent from `sys.path`. Load the dashboard
+  by file path and resolve `telemetry.config` and its sibling store. Expected: settings, pairing,
+  and health data are returned without changing global import paths.
+- Release checks: pass the cold-load regression (`tests.test_dashboard_standalone_load`), the
+  complete suite on the isolated candidate, and `git diff --check HEAD`. Outside the tree, record
+  the base commit, staged tree, and suite result. Record character count, UTF-8 byte count, and
+  SHA-256 separately for the raw Git patch and the collector snapshot. For this staged-only slice,
+  verify that the snapshot equals the collector's fixed heading plus the raw patch decoded as
+  UTF-8. Match the judge receipt's fingerprint to the recomputed collector fingerprint and require
+  the receipt's seen and total character counts to equal the measured snapshot count, with no
+  truncation. The cap is 500,000 snapshot characters; UTF-8 bytes identify the artifacts, not the cap.
+- Scope: dashboard module loading, its test, and candidate identification in this ledger. Config,
+  routing, release guards, dispatch contracts, and desktop UI changes are deferred. Desktop
+  rendering and bundle sync are not release checks for this Python-only fix. Live gateway
+  deployment verification remains open separately.

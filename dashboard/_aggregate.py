@@ -545,19 +545,22 @@ def _plugin_module(relative: str) -> Any:
     except Exception:
         pass
 
-    import importlib.util
+    import hashlib
+    from importlib.machinery import ModuleSpec
+    from types import ModuleType
 
-    path = Path(__file__).resolve().parent.parent / f"{relative}.py"
-    spec = importlib.util.spec_from_file_location(
-        "_orchestrate_plugin_" + relative.replace("/", "_"), path
-    )
-    if spec is None or spec.loader is None:
-        raise ImportError(f"cannot load {relative} from {path}")
-    module = importlib.util.module_from_spec(spec)
-    # Registered BEFORE exec: `dataclasses` resolves a module's annotations through
-    # `sys.modules[cls.__module__]`, and `settings.py` defines dataclasses at import time.
-    sys.modules.setdefault(spec.name, module)
-    spec.loader.exec_module(module)
+    root = Path(__file__).resolve().parent.parent
+    # Anchor a private package to this checkout without executing the plugin entry point or
+    # modifying sys.path. Nested modules retain their package context (e.g. `..store`).
+    package_name = "_orchestrate_dashboard_plugin_" + hashlib.sha256(
+        str(root).encode("utf-8")
+    ).hexdigest()[:16]
+    package = ModuleType(package_name)
+    package.__package__ = package_name
+    package.__spec__ = ModuleSpec(package_name, loader=None, is_package=True)
+    package.__path__ = package.__spec__.submodule_search_locations = [str(root)]
+    sys.modules.setdefault(package_name, package)
+    module = importlib.import_module("." + relative.replace("/", "."), package_name)
     _PLUGIN_MODULES[relative] = module
     return module
 

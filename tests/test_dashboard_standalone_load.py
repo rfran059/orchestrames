@@ -1,8 +1,8 @@
 """The dashboard must work when the HOST loads it by path, with no package parent on sys.path.
 
 The host loads `dashboard/_aggregate.py` TWO ways: as ``orchestrate.dashboard._aggregate`` (package
-parent present) and STANDALONE by absolute path. In the standalone mode the plugin directory is
-importable but its parent is not, so ``orchestrate`` itself does not exist. A bare
+parent present) and STANDALONE by absolute path. In the standalone mode neither the plugin
+directory nor its parent needs to be on sys.path. A bare
 ``from orchestrate.settings import ...`` inside a request handler therefore succeeded under this
 suite and raised ``ModuleNotFoundError`` in the running plugin: the Config page 500s on every call
 and reads as a page that vanished.
@@ -33,10 +33,10 @@ import sys
 plugin_dir = os.path.abspath(sys.argv[1])
 parent = os.path.dirname(plugin_dir)
 
-# The host's standalone load mode: the plugin DIR on sys.path, its PARENT absent. A .pth file can
-# put the parent back on this machine, so remove it explicitly and drop any package already loaded.
+# Model the standalone host: neither the plugin directory nor its parent is importable.
+# A .pth file can put either back on this machine, so remove both explicitly.
 sys.path = [p for p in sys.path if os.path.abspath(p or ".") not in (parent, plugin_dir)]
-sys.path.insert(0, plugin_dir)
+expected_path = tuple(sys.path)
 for name in [n for n in sys.modules if n == "orchestrate" or n.startswith("orchestrate.")]:
     del sys.modules[name]
 
@@ -47,6 +47,7 @@ spec = importlib.util.spec_from_file_location(
 )
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
+assert tuple(sys.path) == expected_path, "standalone import modified sys.path"
 
 out["package"] = mod.__package__
 out["module_imported"] = mod.__name__
@@ -57,6 +58,9 @@ out["read_settings_type"] = type(settings).__name__
 out["read_settings_keys"] = sorted(settings)
 out["judge_name"] = mod._default_judge_entry()["name"]
 out["legacy_key"] = mod._legacy_key_for("role_default_aliases")
+
+# Resolve a subpackage module with a dependency at the plugin root.
+assert mod._plugin_module("telemetry/config").TelemetryConfig().resolved_data_dir().name == "orchestrate"
 
 # 2. PAIRING: the health row and its remedy load telemetry/dispatch_pairing.py.
 pairing = mod._pairing_module().pair_dispatches([])
@@ -71,6 +75,7 @@ out["write_judge"] = mod.apply_setting("judge_alias", "sol")
 health = mod._health(mod.read_settings(), {}, [], {})
 out["health_type"] = type(health).__name__
 out["health_checks"] = len(health.get("checks") or [])
+assert tuple(sys.path) == expected_path, "lazy dashboard imports modified sys.path"
 
 print("__RESULT__" + json.dumps(out, default=str))
 """
