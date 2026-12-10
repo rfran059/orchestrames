@@ -101,7 +101,7 @@ class UiNoRawUnderscoreTagsTests(unittest.TestCase):
         # `alias_assignment` / `offline_role_aliases` were replaced by the single `role_chain`
         # intent (primary/secondary/tertiary); aux routes, billing and thinking are their own keys.
         for key in ("alias_rename", "alias_model", "alias_channels", "alias_vision",
-                    "alias_add", "alias_billing", "alias_thinking",
+                    "alias_move", "alias_add", "alias_billing", "alias_thinking",
                     "role_chain", "aux_chain", "escalation",
                     "free_alias_cap_overflow"):
             self.assertIn(f"'{key}'", self.src,

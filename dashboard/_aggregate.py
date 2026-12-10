@@ -401,6 +401,11 @@ SETTINGS_WRITE_INTENT = {
         # without hand-editing config.yaml.
         "alias_channels",
         "alias_rename",
+        # REORDER the persisted alias table, one position at a time. The order of the `aliases`
+        # list in config.yaml IS the order the payload emits, so moving an entry here moves the
+        # table row and every dropdown that reads that list. No second ordering key to keep in
+        # sync, and no derived sort that a reload could reshuffle.
+        "alias_move",
         "route_disable",
         "free_alias_monthly_cap",
         # offline_role_aliases is settable on its own; role_default_aliases is NOT, because it is only
@@ -2381,6 +2386,53 @@ def apply_setting(key: str, value: Any,
                     return {"ok": False,
                             "error": (f"refusing to rename: usage migration failed ({exc}); the "
                                       "config was not changed")}
+
+        elif key == "alias_move":
+            # REORDER the alias table by one position. `{alias, direction}` is the page's shape —
+            # the row's up arrow sends direction "up". The ORDER IS THE LIST: `read_settings()`
+            # emits `aliases` in the same order the file holds it, so swapping two list entries
+            # moves the table row and every dropdown with no extra work and nothing to recompute
+            # on reload.
+            #
+            # Refusals write NOTHING. A boundary press (the first row's up arrow) must say so and
+            # leave the file byte-identical; reporting success for a no-op would leave the operator
+            # pressing a control that does not move, unable to tell it apart from a broken one.
+            if not isinstance(value, Mapping):
+                return {"ok": False, "error": "alias_move must be an object {alias, direction}"}
+            name = str(value.get("alias") or value.get("name") or "").strip()
+            if not name:
+                return {"ok": False, "error": "alias_move needs an alias name"}
+            direction = str(value.get("direction") or "").strip().lower()
+            if direction not in ("up", "down"):
+                return {"ok": False,
+                        "error": (f"alias_move direction must be 'up' or 'down', got "
+                                  f"{value.get('direction')!r}")}
+            aliases = list(block.get(block_alias_key) or [])
+            by_name = {str(t.get("name")): i for i, t in enumerate(aliases)}
+            if name not in by_name:
+                return {"ok": False, "error": f"unknown alias {name!r}",
+                        "configured": sorted(by_name)}
+            idx = by_name[name]
+            target = idx - 1 if direction == "up" else idx + 1
+            order_now = [str(t.get("name")) for t in aliases]
+            if target < 0:
+                return {"ok": False,
+                        "error": (f"alias {name!r} is already first in the alias order; "
+                                  "it cannot move up"),
+                        "order": order_now}
+            if target >= len(aliases):
+                return {"ok": False,
+                        "error": (f"alias {name!r} is already last in the alias order; "
+                                  "it cannot move down"),
+                        "order": order_now}
+            aliases[idx], aliases[target] = aliases[target], aliases[idx]
+            block[block_alias_key] = aliases
+            # Report the ORDER, not the entry: the transition the operator asked for is a position
+            # change, and the generic before/after block diff cannot show it.
+            _alias_ops.setdefault("alias_move", {}).update(
+                {"alias": name, "direction": direction,
+                 "before": order_now,
+                 "after": [str(t.get("name")) for t in aliases]})
 
         elif key == "route_disable":
             # Flip membership of `disabled_aliases`. Cascades NOTHING else: it is not a

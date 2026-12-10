@@ -1821,9 +1821,6 @@ function ConfigView({ data, onSave }) {
     colorScheme: 'dark',
   }
   const optionStyle = { background: C.bg, color: C.fg }
-  // Micro-labels inside a table cell ('par'): lowercase and NOT uppercase-transformed, so a row of
-  // readings reads as a row rather than as a second header.
-  const microLabel = { fontSize: '10px', color: C.muted, whiteSpace: 'nowrap' }
 
   // ---- routing data -------------------------------------------------------------------------
   // One ordered chain per route entry, from the backend:
@@ -2012,24 +2009,26 @@ function ConfigView({ data, onSave }) {
 
   const aliasOptions = aliasNames.map((tn) => [tn, tn])
 
+  // The per-row controls the operator moved into their own columns. A fixed width with exactly
+  // one bare control inside means no row can shift against another: nothing in these cells is
+  // variable-length text, so every row's judge/vision/parallel cell lines up with the next.
+  const ctrlCol = { width: '84px', minWidth: '84px', maxWidth: '84px' }
+  const ctrlTh = { ...S.th, ...ctrlCol, textAlign: 'center', padding: '6px 4px' }
+  const ctrlTd = { ...S.td, ...ctrlCol, textAlign: 'center', verticalAlign: 'middle', padding: '6px 4px' }
+  const checkStyle = { margin: 0, width: '13px', height: '13px', accentColor: C.ok, cursor: 'pointer' }
+  // The leftmost reorder cell is fixed too, so inserting it cannot resize any other column.
+  const arrowCol = { width: '30px', minWidth: '30px', maxWidth: '30px' }
+  const arrowTh = { ...S.th, ...arrowCol, padding: '6px 2px' }
+  const arrowTd = { ...S.td, ...arrowCol, textAlign: 'center', verticalAlign: 'middle', padding: '6px 2px' }
+
   return jsxs('div', {
     style: VSTACK,
     children: [
-      jsx(Card, {
-        title: 'Effective configuration',
-        desc: c.config_found
-          ? `Read from ${c.config_path}. These are the values the router is actually using.`
-          : 'config.yaml not found — showing built-in defaults.',
-        children: jsxs('div', { style: S.grid(180), children: [
-          jsx(Stat, { label: 'Main model', value: c.main_model || '—', note: c.main_provider || '' }),
-          jsx(Stat, { label: 'Backend', value: c.backend || '—', note: `default alias ${c.default_alias || '—'}` }),
-          jsx(Stat, { label: 'Max parallel', value: num(c.max_parallel_subagents), note: 'subagents' }),
-        ] }),
-      }),
-
+      // NO "effective configuration" summary. The model that orchestrates is the model of the
+      // session that is running — chosen at run time — so this page must not claim to know it.
       jsx(Card, {
         title: 'Model aliases',
-        desc: 'One line per alias: name, provider, model, thinking effort, billing and the row actions. The category is assigned per alias in the actions cell — there is no column for it — and vision, parallel channels and the single-shot judge-only flag sit there too. Every value shown is the value the router reads.',
+        desc: 'One line per alias: name, provider, model, thinking effort, billing, status, judge-only, vision, parallel channels and the row actions. The category is assigned per alias in the actions cell — there is no column for it. Every value shown is the value the router reads.',
         children: aliases.length === 0
           ? jsx(Empty, { children: 'No aliases array in config — the plugin defaults apply.' })
           : jsxs('div', { style: { display: 'flex', flexDirection: 'column', gap: '12px' }, children: [
@@ -2039,6 +2038,8 @@ function ConfigView({ data, onSave }) {
                 style: S.table,
                 children: [
                   jsx('thead', { children: jsxs('tr', { children: [
+                    // Empty header for the reorder column: the arrow explains itself in place.
+                    jsx('th', { style: arrowTh, children: '' }),
                     jsx('th', { style: S.th, children: 'Alias' }),
                     jsx('th', { style: S.th, children: 'Provider' }),
                     jsx('th', { style: S.th, children: 'Model' }),
@@ -2047,9 +2048,14 @@ function ConfigView({ data, onSave }) {
                     // NOT headed "Enabled": every status word on this page is a lowercase tag, and a
                     // capitalised header would collide with that rule. The pill itself says enabled.
                     jsx('th', { style: S.th, children: 'Status' }),
+                    // The per-row controls are HEADED here, next to status and actions; each cell
+                    // below holds exactly one bare control and no word, so nothing shifts a row.
+                    jsx('th', { style: ctrlTh, children: 'Judge only' }),
+                    jsx('th', { style: ctrlTh, children: 'Vision' }),
+                    jsx('th', { style: ctrlTh, children: 'Parallel' }),
                     jsx('th', { style: { ...S.th, textAlign: 'right' }, children: 'Actions' }),
                   ] }) }),
-                  jsx('tbody', { children: aliases.map((t) => {
+                  jsx('tbody', { children: aliases.map((t, idx) => {
                     const provDraft = draft[`provider:${t.name}`]
                     const modelDraft = draft[`model:${t.name}`]
                     const pending = (provDraft != null && provDraft !== t.provider) || (modelDraft != null && modelDraft !== t.model)
@@ -2083,6 +2089,26 @@ function ConfigView({ data, onSave }) {
                       'data-orch-alias': t.name,
                       style: disabled ? { opacity: 0.5 } : undefined,
                       children: [
+                        // MOVE: one compact up-arrow, leftmost so it reads as a handle. The first
+                        // row cannot move above the top, so its arrow renders disabled AND dimmed.
+                        jsx('td', { 'data-orch-alias-move': t.name, style: arrowTd, children: jsx('button', {
+                          type: 'button',
+                          'aria-label': `move ${t.name} up`,
+                          title: idx === 0
+                            ? 'Already first — cannot move up'
+                            : 'Move this alias up one row',
+                          disabled: idx === 0 || saving === `alias_move:${t.name}`,
+                          onClick: () => save('alias_move',
+                            { alias: t.name, direction: 'up' },
+                            `${t.name} move up`, `alias_move:${t.name}`),
+                          style: { background: 'transparent', border: `1px solid ${C.border}`,
+                            borderRadius: '4px', padding: '0 3px', margin: 0, flexShrink: 0,
+                            fontSize: '11px', lineHeight: '16px', fontFamily: C.mono,
+                            color: idx === 0 ? C.muted : C.fg,
+                            opacity: idx === 0 ? 0.35 : 0.9,
+                            cursor: idx === 0 ? 'not-allowed' : 'pointer' },
+                          children: '↑',
+                        }) }),
                         // NAME. Rename on Enter, or with the button that appears once the field
                         // differs from the saved name.
                         jsx('td', { style: { ...S.td, whiteSpace: 'nowrap' }, children: jsxs('div', {
@@ -2189,32 +2215,54 @@ function ConfigView({ data, onSave }) {
                           title: 'Click to toggle whether this route is enabled',
                           children: saving === `route_disable:${t.name}` ? '…' : (disabled ? tagLabel('disabled') : tagLabel('enabled')),
                         }) }),
-                        // ACTIONS: the controls that do not deserve a column. Parallel channels,
-                        // the per-alias category (assignable here, never a column), the single-shot
-                        // judge-only flag, the vision capability and remove all fit on the same line
-                        // as the rest of the row.
+                        // JUDGE ONLY: the words live in the column header, so the cell is a bare
+                        // checkbox. Checked means never spawned as a subagent and skipped by
+                        // escalation. One fixed-size control, so no row can shift.
+                        jsx('td', { 'data-orch-alias-judge': t.name, style: ctrlTd, children: jsx('input', {
+                          type: 'checkbox',
+                          checked: singleShot,
+                          disabled: saving === `single_shot:${t.name}`,
+                          onChange: (e) => save('alias_single_shot',
+                            { alias: t.name, single_shot: e.target.checked },
+                            `${t.name} single shot`, `single_shot:${t.name}`),
+                          style: checkStyle,
+                          title: 'Single shot — never spawned as a subagent, skipped by escalation',
+                        }) }),
+                        // VISION: a checkbox beside judge's, headed above. No inline word, so the
+                        // former 'no vision' / 'vision' width difference cannot pull a row left.
+                        jsx('td', { 'data-orch-alias-vision': t.name, style: ctrlTd, children: jsx('input', {
+                          type: 'checkbox',
+                          checked: visionOk,
+                          disabled: saving === `vision:${t.name}`,
+                          onChange: () => save('alias_vision',
+                            { alias: t.name, vision: !visionOk },
+                            `${t.name} vision`, `vision:${t.name}`),
+                          style: checkStyle,
+                          title: 'Vision capability for this alias',
+                        }) }),
+                        // PARALLEL: the number box is the whole cell — the header says what it is.
+                        jsx('td', { 'data-orch-alias-parallel': t.name, style: ctrlTd, children: jsx('input', {
+                          value: draft[`channels:${t.name}`] ?? (t.channels ?? 1),
+                          onChange: (e) => setDraft((d) => ({ ...d, [`channels:${t.name}`]: e.target.value })),
+                          onBlur: () => {
+                            const raw = draft[`channels:${t.name}`]
+                            if (raw == null) return
+                            const n = parseInt(raw, 10)
+                            if (!Number.isFinite(n) || n === (t.channels ?? 1)) return
+                            save('alias_channels', { [t.name]: n }, `${t.name} parallel tasks`,
+                                 `channels:${t.name}`)
+                          },
+                          style: { ...fieldStyle, ...S.mono, width: '52px', minWidth: '52px',
+                            padding: '2px 4px', textAlign: 'center' },
+                          title: t.channels_source === 'endpoint'
+                            ? 'Parallel channels — reported by the endpoint'
+                            : 'Parallel channels — set in config',
+                        }) }),
+                        // ACTIONS: the per-alias category (assignable here, never a column) and
+                        // remove. The other controls now have columns of their own.
                         jsx('td', { style: { ...S.td, whiteSpace: 'nowrap', textAlign: 'right' }, children: jsxs('div', {
                           style: { display: 'flex', alignItems: 'center', gap: '6px', justifyContent: 'flex-end' },
                           children: [
-                            jsxs('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '3px' }, children: [
-                              jsx('span', { style: microLabel, children: 'par' }),
-                              jsx('input', {
-                                value: draft[`channels:${t.name}`] ?? (t.channels ?? 1),
-                                onChange: (e) => setDraft((d) => ({ ...d, [`channels:${t.name}`]: e.target.value })),
-                                onBlur: () => {
-                                  const raw = draft[`channels:${t.name}`]
-                                  if (raw == null) return
-                                  const n = parseInt(raw, 10)
-                                  if (!Number.isFinite(n) || n === (t.channels ?? 1)) return
-                                  save('alias_channels', { [t.name]: n }, `${t.name} parallel tasks`,
-                                       `channels:${t.name}`)
-                                },
-                                style: { ...fieldStyle, ...S.mono, width: '38px', textAlign: 'right' },
-                                title: t.channels_source === 'endpoint'
-                                  ? 'Reported by the endpoint'
-                                  : 'Set in config',
-                              }),
-                            ] }),
                             jsx('select', {
                               'data-orch-alias-category': t.name,
                               value: catCur,
@@ -2230,42 +2278,6 @@ function ConfigView({ data, onSave }) {
                                 ...catOpts.map((cat) => jsx('option', { value: cat, style: optionStyle,
                                   children: tagLabel(cat) }, cat)),
                               ],
-                            }),
-                            // SINGLE SHOT: a per-entry capability toggle in the actions cell, not a
-                            // column. Checked means judge-only — never spawned as a subagent, and
-                            // escalation skips it. The visible label says that in words, so the
-                            // meaning needs no tooltip.
-                            jsxs('label', {
-                              'data-orch-alias-single-shot': t.name,
-                              title: 'Single shot — judge only: never spawned as a subagent, skipped by escalation',
-                              style: { display: 'inline-flex', alignItems: 'center', gap: '3px',
-                                flexShrink: 0, fontSize: '10px', whiteSpace: 'nowrap', cursor: 'pointer',
-                                color: singleShot ? C.fg : C.muted },
-                              children: [
-                                jsx('input', {
-                                  type: 'checkbox',
-                                  checked: singleShot,
-                                  disabled: saving === `single_shot:${t.name}`,
-                                  onChange: (e) => save('alias_single_shot',
-                                    { alias: t.name, single_shot: e.target.checked },
-                                    `${t.name} single shot`, `single_shot:${t.name}`),
-                                  style: { margin: 0, width: '11px', height: '11px',
-                                    accentColor: C.ok, cursor: 'pointer', flexShrink: 0 },
-                                }),
-                                jsx('span', { children: 'judge only' }),
-                              ],
-                            }),
-                            jsx('button', {
-                              onClick: () => save('alias_vision',
-                                                 { alias: t.name, vision: !visionOk },
-                                                 `${t.name} vision`, `vision:${t.name}`),
-                              style: { background: 'transparent', border: 'none', cursor: 'pointer',
-                                padding: '2px 3px', fontSize: '10px', flexShrink: 0,
-                                color: visionOk ? C.fg : C.muted,
-                                opacity: saving === `vision:${t.name}` ? 0.5 : 0.85,
-                                textDecoration: visionOk ? 'none' : 'underline' },
-                              title: 'Click to toggle vision capability for this alias',
-                              children: saving === `vision:${t.name}` ? '…' : (visionOk ? 'vision' : 'no vision'),
                             }),
                             jsx('button', {
                               disabled: saving === `remove:${t.name}`,
@@ -2294,19 +2306,19 @@ function ConfigView({ data, onSave }) {
                     value: draft.add_name ?? '',
                     placeholder: 'alias name',
                     onChange: (e) => setDraft((d) => ({ ...d, add_name: e.target.value })),
-                    style: { ...fieldStyle, ...S.mono, width: '110px' },
+                    style: { ...fieldStyle, ...S.mono, width: '130px' },
                   }),
                   jsx('input', {
                     value: draft.add_provider ?? '',
                     placeholder: 'provider',
                     onChange: (e) => setDraft((d) => ({ ...d, add_provider: e.target.value })),
-                    style: { ...fieldStyle, ...S.mono, width: '120px' },
+                    style: { ...fieldStyle, ...S.mono, width: '150px' },
                   }),
                   jsx('input', {
                     value: draft.add_model ?? '',
                     placeholder: 'model',
                     onChange: (e) => setDraft((d) => ({ ...d, add_model: e.target.value })),
-                    style: { ...fieldStyle, ...S.mono, flex: 1, minWidth: '180px' },
+                    style: { ...fieldStyle, ...S.mono, width: '160px', minWidth: '160px' },
                   }),
                   // The option VALUE is the index, not the class token: the raw identifier must not
                   // reach the markup at all, and the label is the only thing a reader needs.

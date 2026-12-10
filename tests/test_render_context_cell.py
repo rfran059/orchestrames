@@ -2,7 +2,8 @@
 
 Context length is a PER-MODEL property reported by the endpoint; the per-route `ctx_len` and the
 global `local_context_window` were both removed, and the row no longer carries a Context cell. This
-pins the rendered markup: seven cells, no context number, no context label.
+pins the rendered markup: eleven cells (move, name, provider, model, thinking, billing, status,
+judge, vision, parallel, actions), no context number, no context label.
 
 A regression that reintroduces a ctx figure would put it back inside the row, which is exactly what
 this asserts against.
@@ -35,7 +36,8 @@ class RenderedAliasRowTests(unittest.TestCase):
         html = self._render()
         self.assertIn('<tr data-orch-alias="qwen4">', html)
         row = html.split('<tr data-orch-alias="qwen4">', 1)[1].split("</tr>", 1)[0]
-        self.assertEqual(row.count("<td"), 7, "the alias row must carry exactly seven cells")
+        self.assertEqual(row.count("<td"), 11,
+                         "the alias row must carry exactly eleven cells (move + ten data/action cells)")
         # The removal: no rendered context figure (the table used to abbreviate, e.g. `524.3k`) and
         # no context label. A model id may contain `256k` inside a datalist, so match TEXT nodes.
         self.assertIsNone(

@@ -1510,6 +1510,10 @@ class OrchestrateDelegationProvider(DelegationProvider):
                     # then refused at dispatch. This reads the entry's capability only — no alias
                     # name or provider is compared anywhere on the path.
                     eligible=lambda n: not self._is_single_shot_alias(n, aliases, settings),
+                    # The climb follows what each ENTRY declares: the category reader is the same
+                    # one used by every other routing decision, so escalation never picks a target
+                    # by name and never moves into the failing alias's own category.
+                    category_of=lambda n: _alias_category(n, settings),
                 )
                 if was_esc and esc_alias in aliases:
                     chosen_alias = esc_alias

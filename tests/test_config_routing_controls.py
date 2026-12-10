@@ -2,9 +2,14 @@
 
 These pin the shape an operator actually sees and the write intents behind it:
 
-* alias entries are ONE per row in a single SEVEN-column table (alias, provider, model, thinking,
-  billing, status, actions) — there is NO category column; the category is a select inside the
-  actions cell, saved as `alias_category`;
+* alias entries are ONE per row in a single ELEVEN-cell table (move, alias, provider, model,
+  thinking, billing, status, judge, vision, parallel, actions) — there is NO category column; the
+  category is a select inside the actions cell, saved as `alias_category`;
+* the per-row judge-only, vision and parallel controls sit in their OWN columns, headed above, and
+  every one of those cells is a fixed width holding exactly one bare control — no variable-length
+  text can shift a row;
+* the leftmost cell is a compact move-up arrow; the first row's arrow is disabled, and it posts
+  `alias_move` with `{ alias, direction: 'up' }` and nothing else;
 * a disabled route carries exactly ONE status control, and every tag is lowercase;
 * routing is ONE grid: each role AND each auxiliary task is a cell carrying the SAME four
   dropdowns — primary, secondary, tertiary, escalation — saved as one `role_chain` / `aux_chain`
@@ -64,14 +69,118 @@ class ConfigControlsMarkup(unittest.TestCase):
         # ONE row per alias: the entries must be <tr> cells, so a row reads left to right.
         entries = re.findall(r'<tr data-orch-alias="([a-z0-9_]+)"', self.html)
         self.assertGreaterEqual(len(entries), 6, f"alias rows did not render: {entries}")
-        # alias / provider / model / thinking / billing / status / actions = 7 cells. Category is
-        # NOT one of them: it is assigned from the actions cell.
+        # move / alias / provider / model / thinking / billing / status / judge / vision /
+        # parallel / actions = 11 cells. Category is NOT one of them: it is assigned from the
+        # actions cell.
         block = self.html.split('<tr data-orch-alias="', 1)[1]
         block = block.split("</tr>", 1)[0]
-        self.assertEqual(block.count("<td"), 7,
-                         "a row does not carry exactly seven cells (no Category column)")
+        self.assertEqual(block.count("<td"), 11,
+                         "a row does not carry exactly eleven cells (move + ten controls, no Category column)")
         self.assertNotRegex(self.html, r"<th[^>]*>\s*Category\s*</th>",
                             "the removed Category column reappeared as a header")
+
+    # -- change 1: the controls live in headed, fixed-width columns -----------
+    def test_control_columns_are_headed_above_the_table(self) -> None:
+        head = self.html.split("<thead>", 1)[1].split("</thead>", 1)[0]
+        words = re.findall(r"<th[^>]*>(.*?)</th>", head)
+        self.assertEqual(
+            words, ["", "Alias", "Provider", "Model", "Thinking", "Billing", "Status",
+                    "Judge only", "Vision", "Parallel", "Actions"],
+            "the judge/vision/parallel controls must be headed above, next to status and actions")
+
+    def test_control_cells_are_one_fixed_width_control_with_no_text(self) -> None:
+        """Every judge/vision/parallel cell is the same width and holds only a control.
+
+        A bare glyph/label of variable length ('judge only' vs nothing, 'no vision' vs 'vision')
+        used to pull rows left. Here any text node in the cell — or any width that differs between
+        rows — fails the test.
+        """
+        rows = re.findall(r'<tr data-orch-alias="[a-z0-9_]+".*?</tr>', self.html, re.S)
+        self.assertGreaterEqual(len(rows), 7, "alias rows did not render")
+        widths = {"judge": set(), "vision": set(), "parallel": set()}
+        for row in rows:
+            for col in widths:
+                cell = re.search(
+                    r'<td[^>]*data-orch-alias-%s="[^"]*"[^>]*>(.*?)</td>' % col, row, re.S)
+                if cell is None:
+                    self.fail(f"{col} cell missing from an alias row")
+                tag = cell.group(0).split(">", 1)[0]
+                w = re.search(r"width:(\d+)px", tag)
+                if w is None:
+                    self.fail(f"{col} cell has no fixed width")
+                widths[col].add(w.group(1))
+                self.assertEqual(cell.group(1).count("<input"), 1,
+                                 f"{col} cell must hold exactly one control")
+                text = re.sub(r"<[^>]+>", "", cell.group(1)).strip()
+                self.assertEqual(text, "",
+                                 f"{col} cell carries variable-length text: {text!r}")
+        for col, vals in widths.items():
+            self.assertEqual(len(vals), 1,
+                             f"{col} cells differ in width between rows: {sorted(vals)}")
+
+    def test_the_effective_configuration_bar_is_gone(self) -> None:
+        # The orchestrating model is the session's own model, chosen at run time. The page must
+        # not claim to know it, so the whole summary (and its Main model stat) is gone.
+        cfg = self.html.split("<!--timeline-->", 1)[0]
+        self.assertNotIn("Effective configuration", cfg,
+                         "the removed effective-configuration bar is still rendered")
+        self.assertNotIn("Effective configuration", self.src,
+                         "the effective-configuration bar survived in the source")
+        self.assertNotIn("config.yaml not found", cfg)
+        self.assertNotIn("These are the values the router is actually using", cfg)
+        self.assertNotIn("Main model", cfg,
+                         "the page still claims to render the orchestrating model")
+
+    def test_each_row_has_a_move_up_control_and_only_the_first_is_disabled(self) -> None:
+        entries = re.findall(r'<tr data-orch-alias="([a-z0-9_]+)"', self.html)
+        moves = re.findall(r'data-orch-alias-move="([a-z0-9_]+)"', self.html)
+        self.assertEqual(moves, entries,
+                         "every alias row must carry exactly one move control, in row order")
+        rows = re.findall(r'<tr data-orch-alias="[a-z0-9_]+".*?</tr>', self.html, re.S)
+        first = re.search(r'data-orch-alias-move="[^"]*"[^>]*>.*?</td>', rows[0], re.S)
+        if first is None:
+            self.fail("the first row has no move control")
+        first = first.group(0)
+        self.assertIn('disabled=""', first,
+                      "the first row's move-up control must be disabled")
+        # Disabled must be VISIBLE, not merely non-functional.
+        self.assertIn("opacity:0.35", first, "the disabled arrow must be dimmed")
+        self.assertIn("not-allowed", first, "the disabled arrow must not look clickable")
+        for row in rows[1:]:
+            btn = re.search(r'data-orch-alias-move="[^"]*"[^>]*>.*?</td>', row, re.S)
+            if btn is None:
+                self.fail("an alias row below the first has no move control")
+            self.assertNotIn('disabled=""', btn.group(0),
+                             "only the first row's move-up control may be disabled")
+        # The exact write intent: alias_move with alias+direction and nothing else.
+        self.assertIn("save('alias_move'", self.src,
+                      "the move control is not wired to the alias_move intent")
+        self.assertIn("{ alias: t.name, direction: 'up' }", self.src,
+                      "the alias_move payload is not { alias, direction: 'up' }")
+        self.assertIn("`alias_move:${t.name}`", self.src,
+                      "the move control has no per-target busy token")
+
+    def test_the_add_alias_model_input_shrank_for_the_other_fields(self) -> None:
+        model = re.search(r'<input[^>]*placeholder="model"[^>]*>', self.html)
+        if model is None:
+            self.fail("no add-alias model input rendered")
+        w = re.search(r"width:(\d+)px", model.group(0))
+        if w is None:
+            self.fail("the add-alias model input has no fixed width")
+        self.assertLessEqual(int(w.group(1)), 160,
+                             "the add-alias model input did not shrink")
+        self.assertNotIn("flex:1", model.group(0),
+                         "the model input still flexes to take the row's spare width")
+        for placeholder, floor in (("alias name", 120), ("provider", 140)):
+            peer = re.search(r'<input[^>]*placeholder="%s"[^>]*>' % re.escape(placeholder),
+                             self.html)
+            if peer is None:
+                self.fail(f"no add-alias {placeholder!r} input")
+            pw = re.search(r"width:(\d+)px", peer.group(0))
+            if pw is None:
+                self.fail(f"the {placeholder!r} input has no width")
+            self.assertGreaterEqual(int(pw.group(1)), floor,
+                                    f"the {placeholder!r} input did not gain the freed width")
 
     # -- change 3: tags are lowercase ---------------------------------------
     def test_every_status_tag_is_lowercase(self) -> None:

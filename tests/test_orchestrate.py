@@ -455,10 +455,12 @@ class TestDashboardAggregate(unittest.TestCase):
         self.assertIn("8081", s.basalt_health_url)
 
     def test_escalation_skips_the_sibling_local_alias(self) -> None:
-        """qwen4x4 and swiftx1 are the same box: a failure climbs provider, not window.
+        """Two aliases in the SAME category are alternatives: never escalate into the twin.
 
-        Escalating a failed local task onto the other local model would spend the retry on the same
-        hardware that just failed, so the ladder steps over Swift to Flint.
+        qwen4x4 and swiftx1 are the same box, and both declare themselves `local`, so escalating a
+        failed local task onto the other profile would spend the retry on the same hardware that
+        just failed. The climb leaves the category instead. The same rule is what makes a failure
+        on an alias that is NOT on the ladder (a stand-in worker class) still reach a rung.
         """
         from orchestrate.telemetry import TaskEscalationTracker, TelemetryConfig, TelemetryLedger
 
@@ -466,14 +468,16 @@ class TestDashboardAggregate(unittest.TestCase):
         ledger = TelemetryLedger(cfg)
         self.addCleanup(ledger.close)
         tracker = TaskEscalationTracker(cfg, ledger)
-        # qwen4 -> flint. The sibling rule still holds even though swift is no longer ON the ladder:
-        # the pair must never bounce a retry onto the other profile, because the rig only holds one
+        # qwen4 and swift are both `local`; the first ladder alias in a LATER category wins. The
+        # pair must never bounce a retry onto the other profile, because the rig only holds one
         # at a time and the other request 500s.
         self.assertEqual(tracker.next_alias("qwen4"), "beam")
         self.assertEqual(tracker.next_alias("swift"), "beam",
-                         "a swift failure must climb to a DIFFERENT provider, never to qwen4")
-        self.assertEqual(tracker.next_alias("flint"), "beam",
-                         "flint is an ALTERNATIVE to qwen4, never a rung: it climbs provider-side")
+                         "a swift failure must climb to a DIFFERENT category, never to qwen4")
+        # flint declares `supplemental`, so its climb leaves that category for `main` instead of
+        # moving sideways onto another supplemental alias.
+        self.assertEqual(tracker.next_alias("flint"), "deepseek",
+                         "flint is off the ladder but must still be retried, in a LATER category")
         # Legacy names still resolve, so a config written before the rename keeps working.
         self.assertEqual(tracker.next_alias("qwen4x4"), "beam")
         self.assertEqual(tracker.next_alias("swiftx1"), "beam")
@@ -2063,11 +2067,11 @@ class TestDashboardAggregate(unittest.TestCase):
                          "no role may default to flint; it is the OFFLINE alternative")
 
         tracker = TaskEscalationTracker(cfg, None)
-        self.assertEqual(tracker.next_alias("flint"), "beam",
-                         "a failed flint task must still be retried, and not on a local sibling")
+        self.assertEqual(tracker.next_alias("flint"), "deepseek",
+                         "a failed flint task must still be retried, in a LATER category")
         for local in ("qwen4", "swift"):
             self.assertNotEqual(tracker.next_alias(local), "flint",
-                                f"a {local} failure must climb providers, not to flint")
+                                f"a {local} failure must climb out of its own category, not to flint")
 
     def test_specialist_and_reviewer_fall_to_beam_not_flint(self) -> None:
         """Basalt going down must not downgrade the strongest roles to the weakest free alias.
@@ -3953,7 +3957,9 @@ class OrchestrateV3TelemetryTests(unittest.TestCase):
                 {"agent_role": "coder", "goal": "Hard bug", "escalate_from": "flint", "conversation_id": "c-esc"},
                 cfg_dict,
             )
-            self.assertEqual(r3["model"], "reflection/beam-contributor:free")
+            # flint declares `supplemental`, so its climb leaves that category and lands on the
+            # next one (main) instead of moving sideways onto another supplemental alias.
+            self.assertEqual(r3["model"], "deepseek/deepseek-v4.1-flash")
 
             r4 = provider.route_task(
                 {"agent_role": "thinker", "goal": "Harder bug", "escalate_from": "beam", "conversation_id": "c-esc"},
@@ -5901,7 +5907,7 @@ class ConfigRenderHarnessTests(unittest.TestCase):
                                   env={**os.environ, "ORCH_CONFIG_DUMP": str(_dump)})
         self.assertEqual(html_all.returncode, 0)
         dump = _dump.read_text(encoding="utf-8", errors="replace")
-        self.assertIn("Click to toggle vision capability", dump,
+        self.assertIn("Vision capability for this alias", dump,
                       "the vision toggle pill must still render per alias")
         self.assertIn("Click to toggle whether this route is enabled", dump,
                       "the per-route enable/disable toggle must still render")

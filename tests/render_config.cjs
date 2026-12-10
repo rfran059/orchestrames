@@ -93,11 +93,17 @@ const data =
     // `context_length` + `context_source:'endpoint'` so the Context column renders a LIVE number
     // (abbreviated, e.g. 524.3k). Without them the cell shows an em dash and the endpoint-rendering
     // regression test has nothing to look at.
+    // `single_shot` on the first alias so the judge-only checkbox renders CHECKED somewhere;
+    // `trust_supports_vision` and a `channels` count on flint so the vision checkbox is checked and
+    // the parallel number box shows a real configured value. A fixture where every control is in
+    // its default-off state could not prove the new columns render their values.
     aliases: [{name:'qwen4',provider:'custom:basalt',billing:'unmetered',category:'local',
+               single_shot:true,
                // The local rig ignores thinking: an EMPTY set must render n/a, not a dead button.
                thinking_options:[]},
             {name:'swift',provider:'custom:basalt',billing:'unmetered',category:'local',thinking_options:[]},
             {name:'flint',provider:'commandcode',billing:'request_cap',category:'supplemental',
+               trust_supports_vision:true,channels:3,channels_source:'config',
                thinking:'medium',thinking_options:['off','low','medium','high']},
             {name:'beam',provider:'commandcode',billing:'request_cap',disabled:true,category:'supplemental',
                thinking:'high',thinking_options:['off','low','medium','high']},

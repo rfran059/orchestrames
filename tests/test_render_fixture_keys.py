@@ -89,13 +89,19 @@ class RenderFixtureUsesLiveKeysTests(unittest.TestCase):
                 re.search(rf"\b{re.escape(key)}\s*:", code),
                 f"the fixture still feeds {key}, which the backend no longer emits")
 
-    def test_the_rendered_default_alias_is_not_blank(self) -> None:
-        """The concrete symptom of the defect: a live key renders its value, a dead key renders '—'."""
+    def test_the_rendered_default_alias_select_is_not_blank(self) -> None:
+        """The concrete symptom of the defect: the default-alias select must show qwen4.
+
+        The removed "Effective configuration" bar used to print `default alias qwen4`; without
+        that bar the same proof lives in the Guardrails select — a dead payload key would leave the
+        select on its first option instead of the configured `default_alias`.
+        """
         html = self._render()
-        self.assertIn("default alias qwen4", html,
-                      "the Config header must show the configured default alias, not an em dash")
-        self.assertNotIn("default alias —", html,
-                         "a blank default alias means the fixture fed a key the UI cannot read")
+        self.assertIsNotNone(
+            re.search(r'default alias</span>\s*<select[^>]*>\s*<option value="qwen4"[^>]*selected=""',
+                      html),
+            "the default-alias select must render the configured qwen4 as selected; a first-option "
+            "fallback means the fixture fed a key the UI cannot read")
 
     def test_the_rendered_selects_keep_their_selected_option(self) -> None:
         """With dead keys every dropdown fell back to its first option."""

@@ -6,9 +6,15 @@ import hashlib
 import threading
 import time
 from dataclasses import dataclass
-from typing import Any, Callable, Iterable
+from typing import Any, Callable
 
-from ..settings import BASALT_SIBLING_ALIASES, ROLE_DEFAULT_ALIASES, canonical_alias
+from ..settings import (
+    CATEGORIES,
+    DEFAULT_ALIAS_CATEGORY,
+    ROLE_DEFAULT_ALIASES,
+    canonical_alias,
+    normalize_category,
+)
 from .config import TelemetryConfig
 from .ledger import TelemetryLedger
 
@@ -21,7 +27,7 @@ class _TaskFailure:
 
 
 class TaskEscalationTracker:
-    """Promotes retries of failed delegated tasks up the alias ladder (local -> flint -> beam -> deepseek)."""
+    """Promotes retries of failed delegated tasks up the CATEGORY ladder (local -> supplemental -> main)."""
 
     def __init__(self, config: TelemetryConfig, ledger: TelemetryLedger) -> None:
         self._config = config
@@ -164,70 +170,93 @@ class TaskEscalationTracker:
             ok=ok,
         )
 
-    def next_alias(
-        self, current_alias: str, eligible: Callable[[str], bool] | None = None
+    @staticmethod
+    def _resolved_category(
+        alias: str, category_of: Callable[[str], str] | None
+    ) -> str:
+        """The category the alias ENTRY declares, or "" when nothing defines it.
+
+        ``category_of`` is the caller's own ``settings.category_of``, so the category is read off
+        the entry exactly as every other routing decision reads it. When a caller has no settings
+        object (this class used on its own), the shipped seed table answers — still a field on each
+        shipped entry, never a name comparison.
+        """
+        key = canonical_alias(str(alias or "").strip().lower())
+        if not key:
+            return ""
+        if category_of is not None:
+            try:
+                declared = normalize_category(category_of(key))
+            except Exception:
+                declared = ""
+            if declared:
+                return declared
+        return DEFAULT_ALIAS_CATEGORY.get(key, "")
+
+    def _climb(
+        self,
+        category: str,
+        ladder: tuple[str, ...],
+        eligible: Callable[[str], bool] | None,
+        category_of: Callable[[str], str] | None,
     ) -> str | None:
-        """The rung above ``current_alias``, or None when there is nowhere to go.
+        """First eligible ladder alias in a category ordered AFTER *category*.
+
+        CATEGORY ORDER IS THE ESCALATION ORDER. Every alias the failing alias's own category
+        contains is skipped, so two aliases that are alternatives of each other — same category,
+        often the same box — never select one another: a retry always leaves the constrained
+        resource instead of re-running the failure on its twin.
+        """
+        try:
+            start = CATEGORIES.index(category)
+        except ValueError:
+            return None
+        for later in CATEGORIES[start + 1:]:
+            for candidate in ladder:
+                if self._resolved_category(candidate, category_of) != later:
+                    continue
+                if eligible is not None and not eligible(candidate):
+                    continue
+                return candidate
+        return None
+
+    def next_alias(
+        self,
+        current_alias: str,
+        eligible: Callable[[str], bool] | None = None,
+        category_of: Callable[[str], str] | None = None,
+    ) -> str | None:
+        """The next rung above ``current_alias``, or None when there is nowhere to go.
+
+        The climb is derived from the ENTRY's ``category``, never from its name or provider:
+        escalation moves to the first eligible alias on the ladder whose category comes AFTER the
+        failing alias's own, and never into that own category. This holds whether or not the failing
+        alias itself sits on the configured ladder, so an alias that is deliberately off it (an
+        alternative worker class, an offline fallback, a bare role name) is still retried somewhere
+        instead of dead-ending — and never onto a peer that shares its constrained resource.
 
         ``eligible`` is the CAPABILITY filter: a candidate that fails it (for example an entry that
         declares ``single_shot`` and so cannot be spawned) is skipped and the walk continues to the
         next rung, so a marked alias never becomes a dead end at dispatch. It is never a check on
         the alias NAME or provider.
 
-        An unrecognised name (a bare role like ``scout`` that leaked in as a alias) is resolved to
-        that role's default alias first. It must never fall through to the END of the ladder, which
-        would silently jump a local failure straight to the most expensive alias.
-
-        SIBLING aliases are skipped. ``qwen4`` and ``swift`` are two 262,144-context profiles on the
-        SAME local box; neither is a bigger window for the other, and a failure of one is not fixed
-        by the other — it climbs PROVIDER-side to ``beam`` instead.
+        An unrecognised name (a bare role like ``scout`` that leaked in as an alias) is resolved to
+        that role's default alias first. If the category still cannot be resolved — an alias no
+        entry defines — this returns None: there is no rung to climb from, and inventing one is how
+        a failed cheap task gets retried on the most expensive model.
         """
-        def _take(candidates: Iterable[str]) -> str | None:
-            for candidate in candidates:
-                if eligible is not None and not eligible(candidate):
-                    continue
-                return candidate
-            return None
-
         ladder = self._config.escalation_ladder
-        alias = str(current_alias or "").strip().lower()
-        # Resolve a PRE-RENAME name first. A config or ledger written before the qwen4x4->qwen4
-        # rename still says the old word; without this it is an unknown alias and escalation refuses
-        # to move at all (returns None), so a failing local task is never retried anywhere.
-        alias = canonical_alias(alias)
+        # Resolve a PRE-RENAME name first: a config or ledger written before a rename still says the
+        # old word, and without this it would be an unknown alias that refuses to move at all.
+        alias = canonical_alias(str(current_alias or "").strip().lower())
         if alias not in ladder:
             role_alias = ROLE_DEFAULT_ALIASES.get(alias)
             if role_alias:
                 alias = canonical_alias(role_alias)
-        if alias == "flint" and "flint" not in ladder:
-            # flint is the OFFLINE / parallelism ALTERNATIVE to the local aliases, not a rung. A task
-            # that fails there still has to be retried somewhere, and the honest place is the next
-            # rung ABOVE the local alias it stands in for — beam — not another local model.
-            # Without this, `flint` was an unknown alias and next_alias() returned None, so a failed
-            # flint task was never retried at all.
-            after_local = [r for r in ladder if r != "qwen4" and r != "swift"]
-            return _take(after_local)
-        if alias not in ladder:
-            # A sibling that is deliberately OFF the ladder. `swift` is not a rung — it is an
-            # alternative worker class, chosen rather than escalated into — but a FAILED swift task
-            # still has to go somewhere, and where it must NOT go is `qwen4` (same box, mutually
-            # exclusive, so the retry would 500 on the KV pool). Climb from the point its sibling
-            # sits on the ladder instead: swift -> flint -> beam -> deepseek.
-            for peer, sibs in BASALT_SIBLING_ALIASES.items():
-                if alias not in sibs:
-                    continue
-                if peer in ladder:
-                    alias = peer
-                    break
-        try:
-            idx = ladder.index(alias)
-        except ValueError:
-            # Returning ladder[0] here meant an unrecognised alias "escalated" to `local` — the
-            # CHEAPEST rung — so a failing beam task was retried on the weakest model. Refuse to
-            # guess: None means "cannot escalate", and the caller keeps the requested alias.
+        category = self._resolved_category(alias, category_of)
+        if not category:
             return None
-        siblings = BASALT_SIBLING_ALIASES.get(alias, frozenset())
-        return _take(nxt for nxt in ladder[idx + 1:] if nxt not in siblings)
+        return self._climb(category, ladder, eligible, category_of)
 
     def resolve_route(
         self,
@@ -238,13 +267,15 @@ class TaskEscalationTracker:
         requested_alias: str,
         role_hint: str | None = None,
         eligible: Callable[[str], bool] | None = None,
+        category_of: Callable[[str], str] | None = None,
     ) -> tuple[str, bool]:
         """Return (effective_alias, was_escalated) for OrchestrateDelegationProvider.route_task.
 
         ``eligible`` filters ESCALATION CANDIDATES by the entry's declared capability — an alias
         marked single-shot is never selected (let alone selected and then refused at dispatch).
-        There is no name or provider check: any alias the ladder offers and the entry allows can be
-        the escalation target.
+        ``category_of`` is the caller's own category reader (`settings.category_of`), so the climb
+        follows the categories the alias ENTRIES declare. There is no name or provider check: any
+        alias on the ladder, in a later category, that the entry allows can be the target.
         """
         if not self._config.task_escalation_enabled:
             return requested_alias, False
@@ -268,7 +299,9 @@ class TaskEscalationTracker:
         if not failed_alias:
             return requested_alias, False
 
-        upgraded = self.next_alias(failed_alias, eligible=eligible)
+        upgraded = self.next_alias(
+            failed_alias, eligible=eligible, category_of=category_of
+        )
         if not upgraded or upgraded == requested_alias:
             return requested_alias, False
 
