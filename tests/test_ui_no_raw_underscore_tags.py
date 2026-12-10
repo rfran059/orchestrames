@@ -60,8 +60,13 @@ class UiNoRawUnderscoreTagsTests(unittest.TestCase):
             self.assertNotIn(raw, self.html, f"raw kind {raw!r} still leaks into rendered UI")
 
     def test_config_billing_human_labels_present(self) -> None:
-        for label in ("Request cap", "Metered", "Plan", "Unmetered"):
+        # Tags and status pills are LOWERCASE by design (`metered`, not `Metered`): they are status
+        # words, not sentence starts. The humanisation still happens — it is the raw `request_cap`
+        # token that must never reach the page, and `request cap` proves it did not.
+        for label in ("request cap", "metered", "plan", "unmetered"):
             self.assertIn(label, self.html, f"billing label {label!r} missing from rendered UI")
+        for label in ("Request cap", "Metered", "Plan", "Unmetered"):
+            self.assertNotIn(label, self.html, f"capitalised tag {label!r} still renders")
 
     def test_config_billing_raw_classes_absent_from_rendered_text(self) -> None:
         for raw in ("request_cap", "usage_cap", "free_alias_monthly_cap",

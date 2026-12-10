@@ -19,15 +19,13 @@ from .settings import (
     APPROVAL_FALLBACK_ORDER,
     APPROVAL_ROLES,
     BUSY_POLICIES,
+    CATEGORIES,
+    DEFAULT_ALIAS_CATEGORY,
     DEFAULT_BILLING,
     DEFAULT_FREE_ALIAS_CAP_PERIOD,
     DEFAULT_JUDGE_ALIAS,
-    EXCLUSIVE_LOCAL_ALIASES,
-    FREE_HOSTED_ALIASES,
-    LOCAL_PREFERENCE_ORDER,
-    VISION_CAPABLE_ALIASES,
-    VISION_FALLBACK_ALIAS,
     OrchestrateSettings,
+    VISION_CAPABLE_ALIASES,
     canonical_alias,
     exclusive_conflicts,
     load_settings,
@@ -111,6 +109,67 @@ def _usable_id(task: "dict[str, Any]") -> str | None:
         if text and text.lower() not in ("none", "null"):
             return text
     return None
+
+
+def _alias_category(name: Any, settings: Any = None) -> str:
+    """The category *name* is designated into, resolved through *settings* when available.
+
+    One reader for every routing decision: a category is a field on the alias entry, so nothing here
+    compares a model or provider name. Falls back to the shipped designation table when a caller has
+    no settings object (pure-function helpers used directly by tests).
+    """
+    key = canonical_alias(str(name or "").strip())
+    if settings is not None:
+        getter = getattr(settings, "category_of", None)
+        if callable(getter):
+            try:
+                cat = str(getter(key) or "")
+            except Exception:
+                cat = ""
+            if cat:
+                return cat
+    return DEFAULT_ALIAS_CATEGORY.get(key, "")
+
+
+def _approval_allowed(settings: Any = None) -> frozenset[str]:
+    """Aliases that may run an approval: the shipped capability table plus the config's declarations.
+
+    Both sides are DERIVED from `approval_capable` on the alias entry — the module set from the shipped
+    entries, the settings set from the operator's own table — so a user who declares the capability on
+    a new alias is honoured without editing a name list. Read at CALL time (never cached) so a
+    deliberate override of the module table is respected.
+    """
+    base = frozenset(APPROVAL_ALLOWED_ALIASES)
+    if settings is None:
+        return base
+    try:
+        return base | frozenset(settings.approval_allowed_aliases())
+    except Exception:
+        return base
+
+
+def _approval_dispatchable(settings: Any = None) -> frozenset[str]:
+    """Approval-capable aliases that can actually be spawned (never single-shot)."""
+    base = frozenset(APPROVAL_DISPATCHABLE_ALIASES)
+    if settings is None:
+        return base
+    try:
+        return base | frozenset(settings.approval_dispatchable_aliases())
+    except Exception:
+        return base
+
+
+def _approval_order(settings: Any = None) -> tuple[str, ...]:
+    """Approval candidates in declared rank order, config first then the shipped table."""
+    allowed = _approval_allowed(settings)
+    order: list[str] = []
+    if settings is not None:
+        try:
+            order.extend(n for n in settings.approval_fallback_order() if n in allowed)
+        except Exception:
+            pass
+    order.extend(n for n in APPROVAL_FALLBACK_ORDER if n in allowed and n not in order)
+    return tuple(order)
 
 
 def _is_approval_task(agent_role: Any) -> bool:
@@ -230,7 +289,7 @@ class OrchestrateDelegationProvider(DelegationProvider):
         alias_desc = "; ".join(f"{t['name']}: {t.get('description', '')}" for t in settings.aliases)
         role_names = list(settings.role_default_aliases.keys())
         role_desc = ", ".join(f"{r}->{t}" for r, t in settings.role_default_aliases.items())
-        vision_names = ", ".join(VISION_CAPABLE_ALIASES)
+        vision_names = ", ".join(settings.vision_capable_aliases()) or "an alias declaring vision"
         caps = settings.free_alias_monthly_cap or {}
         periods = settings.free_alias_cap_period or {}
         # The cap's UNIT and WINDOW must come from settings, not from a hardcoded "/month".
@@ -292,10 +351,10 @@ class OrchestrateDelegationProvider(DelegationProvider):
     def description(self, config: dict[str, Any]) -> str:
         settings = self._load(config)
         cap = settings.max_parallel_subagents
-        local_names = ", ".join(f"`{n}`" for n in settings.basalt_alias_names()) or "`qwen4`"
+        local_names = ", ".join(f"`{n}`" for n in settings.local_alias_names()) or "`qwen4`"
         vision_names = " or ".join(
-            f"`{n}`" for n in settings.basalt_alias_names()
-        ) or " or ".join(f"`{n}`" for n in VISION_CAPABLE_ALIASES)
+            f"`{n}`" for n in settings.vision_capable_aliases()
+        ) or "an alias with `supports_vision: true`"
         return (
             f"Orchestrate routing is active (max {cap} parallel subagents). Pick `agent_role` per task. "
             f"The ladder runs low intelligence first: {local_names} (Qwen-class, local) -> "
@@ -377,25 +436,33 @@ class OrchestrateDelegationProvider(DelegationProvider):
 
     @staticmethod
     def _avoidable_free_spend(
-        *, alias: str, requested_alias: str, basalt_offline: bool, basalt_busy: bool = False
+        *,
+        alias: str,
+        requested_alias: str,
+        basalt_offline: bool,
+        basalt_busy: bool = False,
+        settings: Any = None,
     ) -> bool:
-        """True when a metered free alias was chosen although the local rig was healthy.
+        """True when a supplemental alias was chosen although the local rung was healthy.
 
-        flint and beam are capped at 1000 API REQUESTS a month, counted per tool call, so choosing
-        one while qwen4 could have taken the work is the failure mode that drained 243 requests on a
-        single audit batch. It is legitimate only for light parallelism, so this classifies rather
-        than blocks: a Basalt-offline reroute is never avoidable, and explicitly asking for flint is
-        a deliberate parallelism choice.
+        A supplemental alias is capped (requests or tokens), counted per tool call, so choosing one
+        while a local alias could have taken the work is the failure mode that drained a month of
+        allowance on a single audit batch. It is legitimate only for light parallelism, so this
+        classifies rather than blocks: an offline reroute is never avoidable, and explicitly asking
+        for the alias is a deliberate parallelism choice.
 
-        A BUSY reroute is deliberately NOT flagged. The label already says `basalt-busy-rerouted`,
-        and a deliberate parallelism spill is this path's whole purpose — flagging it would make the
-        signal fire on the one case it is designed for and drown out the accidental one.
+        Both sides are read from the alias CATEGORY, never from a name: "the local rung was healthy
+        and this task asked for it" is the whole condition.
+
+        A BUSY reroute is deliberately NOT flagged. The label already says the rung was busy, and a
+        deliberate parallelism spill is this path's whole purpose — flagging it would make the signal
+        fire on the one case it is designed for and drown out the accidental one.
         """
         if basalt_offline:
             return False
-        if alias not in ("flint", "beam", "solar"):
+        if _alias_category(alias, settings) != "supplemental":
             return False
-        return requested_alias in ("qwen4", "swift") and not basalt_busy
+        return _alias_category(requested_alias, settings) == "local" and not basalt_busy
 
     def _guard_approval_alias(
         self,
@@ -421,21 +488,23 @@ class OrchestrateDelegationProvider(DelegationProvider):
         """
         if not _is_approval_task(agent_role):
             return None
-        if chosen_alias in APPROVAL_ALLOWED_ALIASES:
+        allowed = _approval_allowed(settings)
+        dispatchable = _approval_dispatchable(settings)
+        if chosen_alias in allowed:
             return None
-        for candidate in APPROVAL_FALLBACK_ORDER:
+        for candidate in _approval_order(settings):
             # Dispatchable, not merely allowed: sol passes the policy check but `route_task` refuses it
             # unconditionally (single-shot only), so offering it as the correction turned a disabled
             # deepseek into "GPT 6.2 Sol cannot run as a delegated subagent" instead of a clear message.
             if (candidate in aliases and candidate != chosen_alias
-                    and candidate in APPROVAL_DISPATCHABLE_ALIASES):
+                    and candidate in dispatchable):
                 return candidate
         # No allowlisted alias is configured at all. Silently keeping the disallowed
         # choice is the violation this guard exists to prevent, so this is the one
         # case where failing loudly is correct: there is no legal alias to move to.
         disabled_approved = [
             a for a in (settings.disabled_alias_set() or set())
-            if a in {x.lower() for x in APPROVAL_ALLOWED_ALIASES}
+            if a in {x.lower() for x in allowed}
         ]
         _hint = ""
         if disabled_approved:
@@ -446,7 +515,7 @@ class OrchestrateDelegationProvider(DelegationProvider):
             )
         raise DelegationRouteError(
             f"Task for approval role {agent_role!r} has no allowlisted alias that can run as a"
-            f" subagent ({', '.join(sorted(APPROVAL_DISPATCHABLE_ALIASES))})." + _hint
+            f" subagent ({', '.join(sorted(dispatchable))})." + _hint
             + f" Configured aliases: {', '.join(aliases)}."
         )
 
@@ -482,7 +551,7 @@ class OrchestrateDelegationProvider(DelegationProvider):
           * this is not an approval (that guard has its own allowlist).
         Returns None to leave the route untouched.
         """
-        if chosen_alias not in FREE_HOSTED_ALIASES:
+        if _alias_category(chosen_alias, settings) != "supplemental":
             return None
         if basalt_offline or basalt_busy or task_escalated:
             return None
@@ -501,10 +570,14 @@ class OrchestrateDelegationProvider(DelegationProvider):
         *,
         require_vision: bool,
     ) -> str | None:
-        """The best local alias that can take this task, or None. qwen4 is preferred (fastest)."""
-        for candidate in LOCAL_PREFERENCE_ORDER:
+        """The best LOCAL-category alias that can take this task, or None.
+
+        Membership is the entry's `category`, not a provider string and not a preference name list:
+        any alias the operator designates `local` is eligible, ordered cheapest capability first.
+        """
+        for candidate in settings.local_alias_names():
             cfg = aliases.get(candidate)
-            if not cfg or not settings.is_basalt_alias(candidate):
+            if not cfg:
                 continue
             if require_vision and not self._alias_supports_vision(candidate, cfg, settings):
                 continue
@@ -532,7 +605,7 @@ class OrchestrateDelegationProvider(DelegationProvider):
         can pick an alias that cannot run and the route dies at dispatch instead of degrading.
         """
         key = canonical_alias(name)
-        if key in APPROVAL_ALLOWED_ALIASES and key not in APPROVAL_DISPATCHABLE_ALIASES:
+        if key in _approval_allowed(settings) and key not in _approval_dispatchable(settings):
             return True
         cfg = aliases.get(name) or {}
         if bool(cfg.get("single_shot")):
@@ -547,22 +620,33 @@ class OrchestrateDelegationProvider(DelegationProvider):
                                    require_vision: bool = False) -> str:
         """Deterministic alias to use while *alias* is rate-limited, or "".
 
-        Order: the configured overflow target, then the other free aliases, then the paid alias last.
-        Same-intelligence-class free capacity first, because a cooldown is precisely the moment not
-        to start paying. Vision tasks may only move to a vision-capable alias; a task that needs an
-        image must never be rerouted somewhere that cannot read one.
+        Order: the configured overflow target, then the CATEGORY order — same rung first (a peer free
+        alias), then upward to the paid rung. A cooldown is precisely the moment not to start paying,
+        so nothing is bought while same-class free capacity exists. Local aliases are never chosen
+        here: a local 429 means the rig, not the request, and swapping profiles to dodge it costs a
+        20-25s reload. Vision tasks may only move to a vision-capable alias.
         """
         cands: list[str] = []
         overflow = str(settings.free_alias_cap_overflow or "").strip().lower()
-        if overflow and overflow not in ("refuse", "sol") and overflow in aliases:
+        # The configured overflow leads only when it is not the paid `main` rung: a cooldown is
+        # precisely the moment not to start paying.
+        if (overflow and overflow not in ("refuse", "sol") and overflow in aliases
+                and _alias_category(overflow, settings) != "main"):
             cands.append(overflow)
-        for name in ("flint", "solar", "beam"):
-            if name in aliases and name not in cands:
-                cands.append(name)
-        if "deepseek" in aliases and "deepseek" not in cands:
-            cands.append("deepseek")
+        category = _alias_category(alias, settings)
+        if category in CATEGORIES:
+            idx = CATEGORIES.index(category)
+            cat_order = [category, *CATEGORIES[idx + 1:], *CATEGORIES[:idx]]
+        else:
+            cat_order = list(CATEGORIES)
+        for cat in cat_order:
+            if cat == "local":
+                continue
+            for name in settings.aliases_in_category(cat):
+                if name in aliases and name not in cands:
+                    cands.append(name)
         for name in aliases:
-            if name not in cands and not settings.is_basalt_alias(name):
+            if name not in cands:
                 cands.append(name)
 
         # SINGLE-SHOT ALIASES ARE NEVER DELEGATION CANDIDATES.
@@ -604,9 +688,10 @@ class OrchestrateDelegationProvider(DelegationProvider):
         def _dispatchable(name: str) -> bool:
             if not name or name not in aliases:
                 return False
-            # "Basalt is down" must not reroute onto another Basalt alias: they share the endpoint,
-            # so the reroute would land on the thing that just failed.
-            if settings.is_basalt_alias(name):
+            # "The local rung is down" must not reroute onto ANOTHER alias on that same rung: a local
+            # alias shares the residency/availability fact, so the reroute would land on the thing
+            # that just failed. Membership is the category, not a provider string.
+            if _alias_category(name, settings) == "local":
                 return False
             return not self._is_single_shot_alias(name, aliases, settings)
 
@@ -629,14 +714,18 @@ class OrchestrateDelegationProvider(DelegationProvider):
         # weakest free model with no notice.
         if agent_role:
             intended = settings.role_default_aliases.get(agent_role)
-            if intended and intended in aliases and not settings.is_basalt_alias(intended):
+            if intended and intended in aliases and _alias_category(intended, settings) != "local":
                 return intended
         if _dispatchable(settings.local_offline_alias):
             return settings.local_offline_alias
-        # solar before flint: same free class, double the window. flint then beam.
-        for fallback_name in ("solar", "flint", "beam"):
-            if _dispatchable(fallback_name):
-                return fallback_name
+        # Then the ladder ABOVE the local rung, cheapest capability first — supplemental, then main.
+        # Never a name list: any alias the operator designated into those rungs is eligible.
+        for category in CATEGORIES:
+            if category == "local":
+                continue
+            for fallback_name in settings.aliases_in_category(category):
+                if _dispatchable(fallback_name):
+                    return fallback_name
         raise DelegationRouteError(
             "Local Basalt is offline and no dispatchable fallback alias is configured "
             "(a single-shot judge alias cannot be used to delegate work)."
@@ -890,7 +979,7 @@ class OrchestrateDelegationProvider(DelegationProvider):
             occupied = len(self._local_lease.get(key, {}))
             if ceiling > 0 and occupied >= ceiling:
                 return False, "", occupied
-            for peer in sorted(EXCLUSIVE_LOCAL_ALIASES.get(key, frozenset())):
+            for peer in sorted(settings.exclusive_peers(key)):
                 if self._local_lease.get(canonical_alias(peer)):
                     return False, "", occupied
             # A ZERO TTL IS AN EXPLICIT OPT-OUT FROM CLAIM TRACKING, not an accident.
@@ -1003,16 +1092,20 @@ class OrchestrateDelegationProvider(DelegationProvider):
             return endpoint, "endpoint"
         return ceiling, "config"
 
-    def _exclusive_peer_with_claims(self, alias: str) -> str:
-        """The exclusive local sibling holding a live claim, or "".
+    def _exclusive_peer_with_claims(
+        self, alias: str, settings: OrchestrateSettings | None = None
+    ) -> str:
+        """The exclusive local peer holding a live claim, or "".
 
-        qwen4 and swift share ONE resident profile — `EXCLUSIVE_LOCAL_ALIASES` names the pairs. A
-        claim on either means the other must wait: swapping the profile in costs ~20-25s and still
-        serialises, so treating the two as parallel lanes would trade a real reload for fake
-        concurrency. Only LIVE claims count; an expired one is pruned by `_local_occupancy`.
+        Two LOCAL aliases on the same provider share ONE resident profile. A claim on either means
+        the other must wait: swapping the profile in costs ~20-25s and still serialises, so treating
+        them as parallel lanes would trade a real reload for fake concurrency. Membership comes from
+        the alias table (`settings.exclusive_peers`), never from a name. Only LIVE claims count; an
+        expired one is pruned by `_local_occupancy`.
         """
         key = canonical_alias(alias)
-        for peer in sorted(EXCLUSIVE_LOCAL_ALIASES.get(key, frozenset())):
+        peers = settings.exclusive_peers(key) if settings is not None else frozenset()
+        for peer in sorted(peers):
             if self._local_occupancy(peer) > 0:
                 return peer
         return ""
@@ -1020,14 +1113,14 @@ class OrchestrateDelegationProvider(DelegationProvider):
     def _advisory_parallel_limit(
         self, alias: str, settings: OrchestrateSettings
     ) -> dict[str, Any] | None:
-        """Advisory for a NON-Basalt alias that is at or over its configured channel count.
+        """Advisory for a NON-LOCAL alias that is at or over its configured channel count.
 
-        The operator's rule: only the local rig's lanes are HARD (they cost a 20-25s reload and
+        The operator's rule: only the local rung's lanes are HARD (they cost a 20-25s reload and
         share one profile); every hosted alias is ADVISORY — its provider queues extra requests and
         blocking would strand work on a pool that is actually fine. So this returns a note to attach
         to the route and NEVER changes the decision.
         """
-        if settings.is_basalt_alias(alias):
+        if settings.is_local_alias(alias):
             return None
         try:
             limit, _source = settings.effective_channels(alias)
@@ -1051,49 +1144,52 @@ class OrchestrateDelegationProvider(DelegationProvider):
         settings: OrchestrateSettings,
         aliases: dict[str, dict[str, Any]],
         *,
-        allow_basalt: bool = False,
         require_vision: bool = False,
     ) -> list[str]:
-        """The deterministic order overflow candidates are tried in, cheapest-intelligence first.
+        """The deterministic order overflow candidates are tried in, cheapest rung first.
 
-        This is the ladder the user asked for, stated ONCE instead of being implied by dict
-        insertion order: the configured `free_alias_cap_overflow` (the operator's own preference for
-        "where does surplus work go") first, then flint, solar, beam, then deepseek as the paid last
-        resort. `solar` outranks `flint` by context window, matching `_pick_offline_alias`.
+        Derived from the CATEGORIES, never from a name list. The operator's configured
+        `free_alias_cap_overflow` leads WHEN IT IS NOT the `main` rung: that is the stated preference
+        for surplus work, and the `main` category is the paid primary — billing for work a cheaper
+        rung could do is the spend this plugin exists to prevent, so `main` stays last regardless of
+        config. Then the ladder is walked UPWARD from the alias being left behind (same-rung peers are
+        genuine alternatives), so local -> supplemental -> main.
 
-        Basalt is excluded by default: this list exists for "the local slot is not available", and
-        proposing a sibling would ask the rig for a different profile — a 20-25s reload to reach a
-        slot that is just as exclusive. That is the swap the rig must never be made to do for load.
+        Within a rung the order is cheapest capability first (smaller declared context, then the
+        shipped table's order), which is stable under re-ordering the YAML — insertion order is never
+        allowed to decide routing.
+
+        A `local` candidate is excluded: this list exists for "the local rung is not available", and
+        proposing a sibling asks the rig for a different profile — a 20-25s reload to reach a slot
+        that is just as exclusive.
         """
-        configured = str(settings.free_alias_cap_overflow or "").strip().lower()
-        configured_canon = canonical_alias(configured)
-        free_first = ["flint", "solar", "beam"]
-        order: list[str] = []
-        # The operator's configured overflow leads the free list WHEN IT IS A FREE ALIAS: that is the
-        # stated preference for where surplus work goes, and honouring it is cheap. A PAID overflow
-        # (`deepseek` is the shipped default) must never lead: billing for work a free alias could do
-        # is the exact spend this plugin exists to prevent, so paid stays last regardless of config.
-        if configured_canon in free_first:
-            order.append(configured_canon)
-        order.extend(t for t in free_first if t != configured_canon)
-        order.append("deepseek")
+        configured = canonical_alias(str(settings.free_alias_cap_overflow or "").strip().lower())
+        start = _alias_category(avoid, settings) if avoid else ""
         out: list[str] = []
         seen: set[str] = set()
-        for name in order:
-            name = canonical_alias(name)
-            if not name or name in seen or name not in aliases:
-                continue
-            if name.lower() == "sol":
-                continue
-            seen.add(name)
-            if not allow_basalt and settings.is_basalt_alias(name):
-                continue
-            # `avoid` is the alias being left behind; a reroute that returns it is not a reroute.
-            if avoid and name == canonical_alias(avoid):
-                continue
-            if require_vision and not self._alias_supports_vision(name, aliases[name], settings):
-                continue
-            out.append(name)
+
+        def _push(name: str) -> None:
+            key = canonical_alias(str(name or ""))
+            if not key or key in seen or key not in aliases:
+                return
+            seen.add(key)
+            if avoid and key == canonical_alias(avoid):
+                return
+            # A single-shot judge is never a delegation candidate, whatever a fallback proposes.
+            if self._is_single_shot_alias(key, aliases, settings):
+                return
+            if _alias_category(key, settings) == "local":
+                return
+            if require_vision and not self._alias_supports_vision(key, aliases[key], settings):
+                return
+            out.append(key)
+
+        if configured and configured in aliases and _alias_category(configured, settings) != "main":
+            _push(configured)
+        rungs = CATEGORIES[CATEGORIES.index(start) + 1:] if start in CATEGORIES else CATEGORIES
+        for category in rungs:
+            for name in settings.aliases_in_category(category):
+                _push(name)
         return out
 
     @staticmethod
@@ -1250,11 +1346,11 @@ class OrchestrateDelegationProvider(DelegationProvider):
                     requested_alias = settings.default_alias
                 else:
                     fallback_order = self._overflow_order(
-                        role_alias_missing, settings, aliases, allow_basalt=True
+                        role_alias_missing, settings, aliases
                     )
-                    # allow_basalt keeps a local-class role on a local alias when the config has one but
-                    # not the one the role names (a rename mid-migration): the closest substitute for a
-                    # Basalt role is another Basalt alias, not a hosted free alias.
+                    # The substitute is the first alias ABOVE the missing one's rung, so a role that
+                    # named a local alias falls to the supplemental rung rather than to a local peer
+                    # (a different profile on the same rig is a 20-25s reload, not a stand-in).
                     if not fallback_order:
                         raise DelegationRouteError(
                             f"Role {role_key!r} wants alias {role_alias_missing!r}, which is not in this "
@@ -1277,18 +1373,20 @@ class OrchestrateDelegationProvider(DelegationProvider):
         # final-alias guard (see `_guard_approval_alias`) is the choke point for every
         # later reroute (escalation, offline reroute, cap overflow, cooldown), so no path
         # can slip a disallowed alias through.
-        if _is_approval_task(agent_role) and requested_alias not in APPROVAL_ALLOWED_ALIASES:
-            allowed = next((c for c in APPROVAL_FALLBACK_ORDER
-                            if c in aliases and c in APPROVAL_DISPATCHABLE_ALIASES), None)
+        _approval_allowed_now = _approval_allowed(settings)
+        _approval_dispatchable_now = _approval_dispatchable(settings)
+        if _is_approval_task(agent_role) and requested_alias not in _approval_allowed_now:
+            allowed = next((c for c in _approval_order(settings)
+                            if c in aliases and c in _approval_dispatchable_now), None)
             if allowed is None:
                 disabled_approved = [
                     a for a in disabled_skipped
                     if canonical_alias(a).strip().lower()
-                    in {x.lower() for x in APPROVAL_ALLOWED_ALIASES}
+                    in {x.lower() for x in _approval_allowed_now}
                 ] or list(disabled_skipped)
                 raise DelegationRouteError(
                     f"Task for approval role {agent_role!r} has no allowlisted alias "
-                    f"({', '.join(sorted(APPROVAL_ALLOWED_ALIASES))}) configured. "
+                    f"({', '.join(sorted(_approval_allowed_now))}) configured. "
                     f"Disabled aliases: {', '.join(disabled_approved)}. "
                     f"Configured aliases: {', '.join(aliases) or '(none)'}."
                 )
@@ -1304,8 +1402,8 @@ class OrchestrateDelegationProvider(DelegationProvider):
             if canonical_alias(requested_alias).strip().lower() in disabled_set:
                 if _is_approval_task(agent_role):
                     allowed_candidates = [
-                        c for c in APPROVAL_FALLBACK_ORDER
-                        if c in aliases and c in APPROVAL_DISPATCHABLE_ALIASES
+                        c for c in _approval_order(settings)
+                        if c in aliases and c in _approval_dispatchable_now
                     ]
                     if allowed_candidates:
                         requested_alias = allowed_candidates[0]
@@ -1313,19 +1411,19 @@ class OrchestrateDelegationProvider(DelegationProvider):
                         disabled_approved = [
                             a for a in disabled_skipped
                             if canonical_alias(a).strip().lower()
-                            in {x.lower() for x in APPROVAL_ALLOWED_ALIASES}
+                            in {x.lower() for x in _approval_allowed_now}
                         ] or list(disabled_skipped)
                         raise DelegationRouteError(
                             f"Task for approval role {agent_role!r} has no allowlisted alias that"
                             f" can run as a subagent"
-                            f" ({', '.join(sorted(APPROVAL_DISPATCHABLE_ALIASES))}): disabled"
+                            f" ({', '.join(sorted(_approval_dispatchable_now))}): disabled"
                             f" {', '.join(disabled_approved)}. Turn one back on in Config — Sol is"
                             f" single-shot (judge_plan/judge_check) and cannot be dispatched as a"
                             f" subagent. Configured aliases: {', '.join(aliases) or '(none)'}."
                         )
                 else:
                     fallback_order = self._overflow_order(
-                        requested_alias, settings, aliases, allow_basalt=True
+                        requested_alias, settings, aliases
                     )
                     if fallback_order:
                         requested_alias = fallback_order[0]
@@ -1353,23 +1451,33 @@ class OrchestrateDelegationProvider(DelegationProvider):
         vision_reroute = False
         original_alias = requested_alias
 
-        def _vision_home(preferred: str) -> str | None:
+        def _vision_home(preferred: str, avoid: tuple[str, ...] = ()) -> str | None:
             """First alias that can accept an image AND is reachable right now.
 
-            Basalt aliases are vision-capable but share one endpoint: when it is down they cannot
-            receive anything, so they must be skipped rather than chosen and then failed. DeepSeek is
-            the only remaining vision alias, which is why an image task with Basalt offline lands
-            on deepseek instead of erroring out.
+            Order comes from the CATEGORIES: same category first (another pack on the same box may
+            see images), then later rungs, then earlier ones. Local aliases are skipped when their
+            endpoint is down — an unreachable local route would fail the task rather than reroute it
+            — so an image task with the local rig offline lands on the first reachable alias whose
+            entry declares vision instead of erroring out.
+
+            `avoid` names aliases that are UNAVAILABLE for a reason this function cannot see (an
+            exhausted allowance, learned the moment `_apply_monthly_cap` refused it). Without it a
+            post-overflow repair bounces straight back to the alias that was just refused: its
+            capability still says yes, so the walk returns it and the overflow charge is spent
+            twice for a dispatch that cannot happen.
             """
-            order = [preferred, VISION_FALLBACK_ALIAS.get(preferred, ""), "deepseek", *VISION_CAPABLE_ALIASES]
+            order = [preferred, *settings.vision_alternatives(preferred)]
+            blocked = {canonical_alias(str(a)) for a in avoid if a}
             seen: set[str] = set()
             for name in order:
                 if not name or name in seen or name not in aliases:
                     continue
                 seen.add(name)
+                if canonical_alias(str(name)) in blocked:
+                    continue
                 if not self._alias_supports_vision(name, aliases[name], settings):
                     continue
-                if settings.is_basalt_alias(name) and not self._basalt_online(settings):
+                if settings.is_local_alias(name) and not self._local_online(settings, aliases[name]):
                     continue
                 return name
             return None
@@ -1411,7 +1519,7 @@ class OrchestrateDelegationProvider(DelegationProvider):
         basalt_offline_reroute = False
         probe_error = ""
 
-        if settings.is_basalt_alias(chosen_alias):
+        if settings.is_local_alias(chosen_alias):
             basalt_cfg = aliases[chosen_alias]
             probe_url = str(basalt_cfg.get("health_url") or settings.basalt_health_url)
             probe = self._health.check(
@@ -1451,7 +1559,7 @@ class OrchestrateDelegationProvider(DelegationProvider):
             # An unrecognised policy must not silently disable the reroute: prefer_other is the
             # default, and a typo falling back to "queue" is how the bug comes back.
             busy_policy = "prefer_other"
-        if settings.is_basalt_alias(chosen_alias):
+        if settings.is_local_alias(chosen_alias):
             # NOTE: occupancy is read INSIDE the atomic reserve below, not here — a separate read
             # could go stale before the claim is written.
             if settings.basalt_load_probe:
@@ -1508,7 +1616,7 @@ class OrchestrateDelegationProvider(DelegationProvider):
             # other is at capacity no matter how many of its own lanes are free — asking for it costs
             # a 20-25s model reload and then serialises behind the same box. This is a HARD stop, and
             # it is reported as its own reason so the timeline says why rather than looking like load.
-            exclusive_blocked = self._exclusive_peer_with_claims(chosen_alias)
+            exclusive_blocked = self._exclusive_peer_with_claims(chosen_alias, settings)
             probe_busy = bool(load is not None and load.busy)
             basalt_busy = at_capacity or endpoint_saturated or probe_busy or bool(exclusive_blocked)
             reasons: list[str] = []
@@ -1709,33 +1817,53 @@ class OrchestrateDelegationProvider(DelegationProvider):
         chosen_alias, cap_overflow, cap_detail = self._apply_monthly_cap(
             chosen_alias, aliases, settings, str(agent_role) if agent_role else None
         )
-        if cap_overflow and vision_required and not self._alias_supports_vision(
-            chosen_alias, aliases[chosen_alias], settings
+        # A VISION TASK MUST NOT STILL BE ON A TEXT-ONLY ALIAS after the cap walk. Each overflow can
+        # land on an alias that cannot take an image (the configured overflow target is typically the
+        # text-only `beam`), and re-reserving THAT alias can overflow again — onto another text-only
+        # route. One repair is not enough: loop until the settled alias accepts images or there is
+        # nowhere left that does, in which case REFUSE. Silently dispatching is how a child answers an
+        # image it never received, authoritatively and blind.
+        #
+        # `_vision_home` is walked with the refused aliases excluded. The alias whose allowance was
+        # refused (`cap_reserved_alias`) is UNAVAILABLE for this route even though its capability still
+        # reads as vision-capable; without the exclusion `vision_alternatives` lists the
+        # same-category origin first and the task bounces back to the reservation that just failed.
+        _refused: list[str] = []
+        while (
+            cap_overflow
+            and vision_required
+            and chosen_alias in aliases
+            and not self._alias_supports_vision(chosen_alias, aliases[chosen_alias], settings)
         ):
-            fallback = _vision_home(chosen_alias)
-            if fallback:
-                # RETURN THE RESERVATION WE JUST SPENT ON THE ALIAS WE ARE ABANDONING, then charge
-                # the alias that will actually run. Without this the cap was paid twice: `beam` was
-                # charged a request it never received (the overflow alias, abandoned because it
-                # cannot take an image) while the vision alias that really ran was never counted.
-                self._release_cap_reservation(cap_reserved_alias, cap_detail, aliases, settings)
-                chosen_alias = fallback
-                vision_reroute = True
-                # Re-reserve against the destination so the dispatch is metered. A destination
-                # outside the capped set returns unchanged, which is correct — only aliases with a
-                # configured allowance are counted here.
-                cap_detail = {}
-                cap_overflow = False
-                chosen_alias, cap_overflow, cap_detail = self._apply_monthly_cap(
-                    chosen_alias, aliases, settings, str(agent_role) if agent_role else None
-                )
-            else:
+            fallback = _vision_home(chosen_alias, avoid=(cap_reserved_alias, *_refused))
+            if not fallback:
                 # The pre-cap path RAISES here. Silently continuing sent a vision task to a text-only
                 # alias with no image, so the child answered blind and its output looked authoritative.
+                # RELEASE FIRST: refusing is not a dispatch, so no alias may keep a charge for it —
+                # a refused month must not also be a billed one.
+                self._release_cap_reservation(cap_reserved_alias, cap_detail, aliases, settings)
                 raise DelegationRouteError(
                     f"Task requires vision but the overflow alias `{chosen_alias}` cannot accept "
                     "images and no vision-capable fallback is configured."
                 )
+            # RETURN THE RESERVATION WE JUST SPENT ON THE ALIAS WE ARE ABANDONING, then charge the
+            # alias that will actually run. Without this the cap was paid twice: `beam` was charged a
+            # request it never received (the overflow alias, abandoned because it cannot take an
+            # image) while the vision alias that really ran was never counted.
+            self._release_cap_reservation(cap_reserved_alias, cap_detail, aliases, settings)
+            if cap_reserved_alias:
+                _refused.append(cap_reserved_alias)
+            chosen_alias = fallback
+            vision_reroute = True
+            # Re-reserve against the destination so the dispatch is metered. A destination outside
+            # the capped set returns unchanged, which is correct — only aliases with a configured
+            # allowance are counted here.
+            cap_detail = {}
+            cap_overflow = False
+            cap_reserved_alias = chosen_alias
+            chosen_alias, cap_overflow, cap_detail = self._apply_monthly_cap(
+                chosen_alias, aliases, settings, str(agent_role) if agent_role else None
+            )
 
         alias_cfg = aliases[chosen_alias]
 
@@ -1763,7 +1891,7 @@ class OrchestrateDelegationProvider(DelegationProvider):
         # ceiling became decorative. The task is refused with what was contended, so the caller can
         # retry rather than silently over-committing the rig.
         claim_id = ""
-        if settings.is_basalt_alias(chosen_alias):
+        if settings.is_local_alias(chosen_alias):
             # PASS THE /slots EVIDENCE INTO ADMISSION.
             #
             # This recomputed the ceiling with `load=None`, discarding the endpoint's slot count that
@@ -1796,6 +1924,7 @@ class OrchestrateDelegationProvider(DelegationProvider):
             requested_alias=requested_alias,
             basalt_offline=basalt_offline_reroute,
             basalt_busy=basalt_busy,
+            settings=settings,
         )
 
         route: dict[str, Any] = {}
@@ -1859,7 +1988,7 @@ class OrchestrateDelegationProvider(DelegationProvider):
             tags.append("basalt-offline")
         if vision_reroute:
             tags.append("vision-rerouted")
-        if basalt_busy and settings.is_basalt_alias(chosen_alias):
+        if basalt_busy and settings.is_local_alias(chosen_alias):
             # The task STAYED local: labelled with the queue tags below, not this one.
             pass
         elif basalt_busy:
@@ -2091,7 +2220,7 @@ class OrchestrateDelegationProvider(DelegationProvider):
             )
         # An approval task may never overflow onto a non-approved alias, even if that alias is the
         # only one with quota left: approvals run only on deepseek or sol.
-        if _is_approval_task(agent_role) and overflow not in APPROVAL_ALLOWED_ALIASES:
+        if _is_approval_task(agent_role) and overflow not in _approval_allowed(settings):
             raise DelegationRouteError(
                 f"Monthly allowance for `{alias}` is exhausted and the configured overflow alias "
                 f"`{overflow}` is not an approved alias for approval tasks; refusing rather than "
@@ -2128,7 +2257,7 @@ class OrchestrateDelegationProvider(DelegationProvider):
         decided by provider, not by the alias being named "local" — a renamed Basalt alias used to
         lose vision entirely and image tasks were refused.
         """
-        if not self._declares_vision(alias_name, alias_cfg):
+        if not self._declares_vision(alias_name, alias_cfg, settings):
             return False
         if not settings.is_basalt_alias(alias_name):
             return True
@@ -2164,9 +2293,23 @@ class OrchestrateDelegationProvider(DelegationProvider):
         health monitor's own TTL. A routing decision that proposed a Basalt alias while the endpoint is
         down would simply fail at dispatch, which for a vision task means an image with nowhere to go.
         """
+        return self._local_online(settings)
+
+    def _local_online(
+        self,
+        settings: OrchestrateSettings,
+        alias_cfg: dict[str, Any] | None = None,
+    ) -> bool:
+        """Whether the endpoint serving this LOCAL alias is answering right now.
+
+        Reads the alias's own `health_url` when it declares one, so a provider the operator designated
+        `local` is probed at ITS endpoint instead of at the built-in Basalt default. Falls back to the
+        configured health URL. Never raises: a probe that cannot run is not evidence of health.
+        """
+        url = str((alias_cfg or {}).get("health_url") or settings.basalt_health_url or "")
         try:
             probe = self._health.check(
-                settings.basalt_health_url,
+                url,
                 timeout_s=settings.basalt_probe_timeout_s,
                 ttl_s=settings.basalt_probe_ttl_s,
             )
@@ -2176,15 +2319,25 @@ class OrchestrateDelegationProvider(DelegationProvider):
             # is routed to a alias that can actually take it rather than one that may not exist.
             return False
 
-    def _declares_vision(self, alias_name: str, alias_cfg: dict[str, Any] | None) -> bool:
-        """Whether the alias claims image support, by capability rather than by name.
+    def _declares_vision(
+        self,
+        alias_name: str,
+        alias_cfg: dict[str, Any] | None,
+        settings: "OrchestrateSettings | None" = None,
+    ) -> bool:
+        """Whether the alias claims image support, from its ENTRY rather than its name.
 
         An explicit ``supports_vision`` in the alias's own config WINS, including an explicit
-        ``false`` — a config that says a alias is text-only must never be overridden by the module's
-        default list. Only when the key is absent does `VISION_CAPABLE_ALIASES` supply the answer. This
-        keeps a renamed or newly added alias working without editing module constants.
+        ``false`` — a config that says an alias is text-only must never be overridden by the module's
+        default view. When the route's entry is silent, the alias TABLE is consulted (the same
+        declaration, resolved through settings), and only then the shipped default view. This keeps a
+        renamed or newly added alias working without editing a name list.
         """
         cfg = alias_cfg or {}
         if "supports_vision" in cfg:
             return bool(cfg["supports_vision"])
-        return alias_name in VISION_CAPABLE_ALIASES
+        if settings is not None:
+            entry = (settings.alias_map().get(canonical_alias(alias_name)) or {})
+            if "supports_vision" in entry:
+                return bool(entry["supports_vision"])
+        return canonical_alias(alias_name) in VISION_CAPABLE_ALIASES

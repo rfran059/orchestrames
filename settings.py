@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 import warnings
 from dataclasses import dataclass, field
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 # Verified against this host's providers:
 #  * `commandcode` is the named provider (base https://api.commandcode.ai/provider/v1,
@@ -36,6 +36,9 @@ DEFAULT_ALIASES: list[dict[str, Any]] = [
         "health_url": "http://127.0.0.1:8081/v1/models",
         "billing": "unmetered",
         "supports_vision": True,
+        # A CATEGORY, not a name: the entry itself says which rung of the ladder it occupies. Any
+        # alias can be designated `local`; nothing below keys off the provider string.
+        "category": "local",
         "fallback_providers": [],
     },
     {
@@ -54,6 +57,7 @@ DEFAULT_ALIASES: list[dict[str, Any]] = [
         "health_url": "http://127.0.0.1:8081/v1/models",
         "billing": "unmetered",
         "supports_vision": True,
+        "category": "local",
         "fallback_providers": [],
     },
     {
@@ -68,6 +72,7 @@ DEFAULT_ALIASES: list[dict[str, Any]] = [
         "context_length": 262144,
         "billing": "request_cap",
         "supports_vision": False,
+        "category": "supplemental",
         "fallback_providers": [],
     },
     {
@@ -82,6 +87,7 @@ DEFAULT_ALIASES: list[dict[str, Any]] = [
         "context_length": 524288,
         "billing": "usage_cap",
         "supports_vision": False,
+        "category": "supplemental",
         "fallback_providers": [],
     },
     {
@@ -96,6 +102,7 @@ DEFAULT_ALIASES: list[dict[str, Any]] = [
         "context_length": 1000000,
         "billing": "request_cap",
         "supports_vision": False,
+        "category": "supplemental",
         "fallback_providers": [],
     },
     {
@@ -113,6 +120,8 @@ DEFAULT_ALIASES: list[dict[str, Any]] = [
         "billing": "metered",
         "allowance_unit": "usd",
         "monthly_allowance": 100,
+        # The paid primary: the top rung, and the only category escalation never leaves.
+        "category": "main",
         # Declared CAPABILITY, not a name: an approval may run here because this alias declares
         # itself qualified, so renaming or repointing the alias does not silently disarm approvals.
         "approval_capable": True,
@@ -138,6 +147,9 @@ SOL_JUDGE_ALIAS: dict[str, Any] = {
     "billing": "plan",
     "supports_vision": False,
     "single_shot": True,
+    # The judge's ALIAS entry carries a category like any other row, but the judge itself is not a
+    # rung: escalation never reaches it and its role is separate from the three categories.
+    "category": "main",
     # The judge is approved-by-policy for approvals but, being single-shot, it is never a
     # dispatchable approver. Both facts are declared here so the role rule reads the capability.
     "approval_capable": True,
@@ -160,6 +172,108 @@ DEFAULT_ALIAS_ENTRIES: dict[str, dict[str, Any]] = {
     **{str(t["name"]): dict(t) for t in DEFAULT_ALIASES if t.get("name")},
     DEFAULT_JUDGE_ALIAS: dict(SOL_JUDGE_ALIAS),
 }
+
+
+# ---------------------------------------------------------------------------------- categories
+#: The THREE routing categories. A category is a DESIGNATION on the alias entry, never a model name:
+#: any alias may be put in any category, several aliases may share one, and a user can designate any
+#: provider as `local`. Order is the escalation order — local, then supplemental, then main.
+CATEGORIES: tuple[str, ...] = ("local", "supplemental", "main")
+
+#: Default failure threshold PER CATEGORY. Each is independently configurable
+#: (`failure_thresholds: {local: N, main: N, supplemental: N}`); these defaults preserve the shipped
+#: behaviour, where the local rung tripped after 2 failures and the paid primary after 2.
+DEFAULT_FAILURE_THRESHOLDS: dict[str, int] = {"local": 2, "supplemental": 2, "main": 2}
+
+#: Position of each shipped alias in the default table, used ONLY as a tie-break inside a category
+#: (`category_sort_key`). It never decides a rung — the entry's `category` does — and it never
+#: outranks a declared `context_length`; it exists so an old config that declares no windows keeps
+#: the shipped `flint -> beam` preference instead of falling to alphabetical order.
+DEFAULT_ALIAS_ORDER: dict[str, int] = {
+    name: i for i, name in enumerate(DEFAULT_ALIAS_ENTRIES)
+}
+
+
+def normalize_category(value: Any) -> str:
+    """A declared category, or "" when it names none of the three.
+
+    Unknown values are NOT coerced to a real category: a typo must be visible (and refused by the
+    writer) rather than silently promoting an alias to `main` or dropping it to `supplemental`.
+    """
+    text = str(value or "").strip().lower()
+    return text if text in CATEGORIES else ""
+
+
+#: The shipped category of each shipped alias, read from the entry itself (not from a second map).
+DEFAULT_ALIAS_CATEGORY: dict[str, str] = {
+    name: normalize_category(entry.get("category"))
+    for name, entry in DEFAULT_ALIAS_ENTRIES.items()
+    if normalize_category(entry.get("category"))
+}
+
+#: The shipped provider of each shipped alias. Used ONLY by `shipped_category_for`: a config entry
+#: that reuses a shipped NAME but points somewhere else is a different route and must not inherit the
+#: shipped rung, or a hosted alias called `qwen4` would masquerade as the local rig.
+DEFAULT_ALIAS_PROVIDER: dict[str, str] = {
+    name: str(entry.get("provider") or "").strip().lower()
+    for name, entry in DEFAULT_ALIAS_ENTRIES.items()
+}
+
+
+def shipped_category_for(name: Any, provider: Any = None) -> str:
+    """The shipped category an entry inherits when it declares none, or "" if it differs.
+
+    A pre-category config keeps routing exactly as before: its `qwen4` entry inherits `local`. The
+    inheritance is limited to the SAME provider the shipped entry names, because the name alone says
+    nothing about where the traffic goes — the provider is the part that makes it the local rig.
+    """
+    key = canonical_alias(str(name or "").strip().lower())
+    category = DEFAULT_ALIAS_CATEGORY.get(key, "")
+    if not category:
+        return ""
+    declared_provider = str(provider or "").strip().lower()
+    shipped_provider = DEFAULT_ALIAS_PROVIDER.get(key, "")
+    if declared_provider and shipped_provider and declared_provider != shipped_provider:
+        return ""
+    return category
+
+
+def category_sort_key(name: str, entry: Mapping[str, Any] | None) -> tuple[int, int, str]:
+    """Order inside a category: cheapest capability first — smaller declared context, then rung order.
+
+    Deliberately NOT dict insertion order. The operator's YAML is edited by hand and by the UI, and
+    routing that silently follows the order blocks happen to appear in changed which alias a task
+    landed on when a block was moved.
+
+    The middle element is the SHIPPED table's order, used only to break ties (aliases that declare no
+    context at all, or the same window). It is not a routing rule and never survives a config that
+    declares windows: it keeps the shipped `flint -> beam` preference for an old config that predates
+    `context_length`, so behaviour does not change just because the artifact gained a field.
+    """
+    raw = (entry or {}).get("context_length")
+    ctx = 0
+    if raw is not None:
+        try:
+            ctx = int(raw)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            ctx = 0
+    position = DEFAULT_ALIAS_ORDER.get(canonical_alias(str(name)), 1 << 30)
+    return (ctx if ctx > 0 else 1 << 62, position, str(name))
+
+
+def aliases_in_category(entries: Mapping[str, Mapping[str, Any]], category: str) -> list[str]:
+    """Names whose declared category is *category*, cheapest capability first."""
+    wanted = normalize_category(category)
+    if not wanted:
+        return []
+    rows = [
+        (str(name), entry)
+        for name, entry in entries.items()
+        if normalize_category((entry or {}).get("category")) == wanted
+    ]
+    rows.sort(key=lambda kv: category_sort_key(kv[0], kv[1]))
+    return [name for name, _ in rows]
+
 
 
 class JudgeAliasError(ValueError):
@@ -342,22 +456,37 @@ PLAN_ALIASES: frozenset[str] = frozenset(
 # to silently disable both the offline reroute and vision promotion.
 BASALT_PROVIDER = "custom:basalt"
 
-# Basalt aliases that are SIBLINGS: the same physical box, differing only in the loaded model pack.
-# Escalation never moves between them — a failure on one is a failure on the hardware, so the retry
-# climbs to a different provider instead of the other local model.
+# LOCAL aliases that are SIBLINGS: a designation, plus the provider that serves them. Two aliases
+# the operator put in the `local` category AND that share one provider are the same physical box,
+# differing only in the loaded model pack. Escalation never moves between them — a failure on one is
+# a failure on the hardware, so the retry climbs a CATEGORY instead of the other local model.
 #
 # MORE IMPORTANTLY, THEY SHARE ONE RESIDENT SLOT. The rig holds exactly ONE profile at a time:
 # issuing a request for the non-resident model DOES swap it in, at ~20-25s per switch. An earlier
 # reading of HTTP 500 "KV pool has no room" came from a differently configured engine and does not
 # apply here. So dispatch must not alternate them in one batch — the reload costs more than the work
 # — and a retry must never bounce from one to the other for the same reason.
-BASALT_SIBLING_ALIASES: dict[str, frozenset[str]] = {
-    "qwen4": frozenset({"swift"}),
-    "swift": frozenset({"qwen4"}),
-}
+#
+# Derived from the entries, never from a name: a user who designates two aliases `local` on the same
+# provider gets the same exclusivity, and a rename moves the entry (and therefore the membership).
+def _sibling_map(entries: Mapping[str, Mapping[str, Any]]) -> dict[str, frozenset[str]]:
+    buckets: dict[tuple[str, str], set[str]] = {}
+    for name, entry in entries.items():
+        if normalize_category((entry or {}).get("category")) != "local":
+            continue
+        provider = str((entry or {}).get("provider") or "").strip().lower()
+        buckets.setdefault((provider, "local"), set()).add(str(name))
+    out: dict[str, frozenset[str]] = {}
+    for members in buckets.values():
+        for name in members:
+            out[name] = frozenset(members - {name})
+    return out
 
-#: The exclusive local pair, in preference order. `EXCLUSIVE_LOCAL_ALIASES[a]` are the aliases that must
-#: NOT be dispatched concurrently with `a`.
+
+BASALT_SIBLING_ALIASES: dict[str, frozenset[str]] = _sibling_map(DEFAULT_ALIAS_ENTRIES)
+
+#: The exclusive local aliases: `EXCLUSIVE_LOCAL_ALIASES[a]` are the aliases that must
+#: NOT be dispatched concurrently with `a` because they share one resident slot.
 EXCLUSIVE_LOCAL_ALIASES: dict[str, frozenset[str]] = BASALT_SIBLING_ALIASES
 
 #: What to do with a Basalt-alias task when the rig is ONLINE but already serving a request.
@@ -408,6 +537,15 @@ def canonical_aux_task(name: str | None) -> str:
     key = str(name or "").strip()
     return AUX_TASK_RENAMES.get(key, key)
 
+
+#: Failure-threshold keys that predate per-category thresholds, mapped onto the CATEGORY each one
+#: actually governed. `local_fail_threshold` was already neutral; the second was named after the one
+#: vendor alias that happened to sit on the top rung, and is read here (never decided on) so an
+#: existing config keeps its behaviour.
+LEGACY_THRESHOLD_KEYS: dict[str, str] = {
+    "local_fail_threshold": "local",
+    "deepseek_fail_threshold": "main",
+}
 
 #: Config keys renamed by the tier->alias rename, old -> new.
 #: `service_tier` is a provider API field and is deliberately NOT in this table.
@@ -477,21 +615,39 @@ def canonical_alias(name: str | None) -> str:
     return LEGACY_ALIAS_ALIASES.get(key, key)
 
 
-# Aliases that accept image inputs. Flint and Beam are text-only APIs: an image sent to either is
-# dropped. Membership here is a CLAIM only; `delegation._alias_supports_vision` re-checks the alias's
-# own `supports_vision` flag and, for Basalt, what the endpoint reports as actually resident.
-VISION_CAPABLE_ALIASES: tuple[str, ...] = ("qwen4", "swift", "deepseek")
+# Aliases that accept image inputs — a DERIVED VIEW of `aliases[].supports_vision`, never a name set.
+# Text-only providers drop an image silently, so the capability is read from the entry that declares
+# it. `delegation._alias_supports_vision` still re-checks the alias's own flag (and, for a probed
+# local endpoint, what is actually resident); this tuple is the shipped default view.
+VISION_CAPABLE_ALIASES: tuple[str, ...] = tuple(
+    name for name, entry in DEFAULT_ALIAS_ENTRIES.items() if entry.get("supports_vision")
+)
 
-# Vision-capable alias a text-only alias falls back to when a task carries images. DeepSeek is
-# preferred (1M ctx, so a Beam-sized task keeps its window). Basalt aliases may map to each other so a
-# 256k image task is not down-scoped to a smaller window when Swift is online.
+
+def _default_vision_fallback(name: str) -> str:
+    """Shipped vision destination for an alias that cannot take an image.
+
+    Derived, not authored: same-category peers first (the other pack on the same box may see images
+    while this one does not), then LATER categories, then earlier ones. Within a category the order is
+    cheapest capability first, so a reroute never picks a costlier destination on its own.
+    """
+    cat = DEFAULT_ALIAS_CATEGORY.get(name)
+    if cat not in CATEGORIES:
+        cat = "supplemental"
+    idx = CATEGORIES.index(cat)
+    order = [cat, *CATEGORIES[idx + 1:], *CATEGORIES[:idx]]
+    for category in order:
+        for candidate in aliases_in_category(DEFAULT_ALIAS_ENTRIES, category):
+            if candidate == name:
+                continue
+            if DEFAULT_ALIAS_ENTRIES[candidate].get("supports_vision"):
+                return candidate
+    return ""
+
+
+# Vision-capable alias a text-only alias falls back to when a task carries images.
 VISION_FALLBACK_ALIAS: dict[str, str] = {
-    # Cheapest vision-capable destination first. deepseek (Flash) is the paid fallback and the only
-    # vision-capable paid alias — a reroute must never pick a costlier model on its own.
-    "flint": "deepseek",
-    "beam": "deepseek",
-    "qwen4": "swift",
-    "swift": "qwen4",
+    name: _default_vision_fallback(name) for name in DEFAULT_ALIAS_ENTRIES
 }
 
 # Default alias for each team role when Basalt is ONLINE.
@@ -566,12 +722,18 @@ APPROVAL_DISPATCHABLE_ALIASES: frozenset[str] = frozenset(
     if not DEFAULT_ALIAS_ENTRIES[name].get("single_shot")
 )
 
-#: Aliases that are free but CAPPED, i.e. not an equal alternative to the local rig. Work landing here
-#: while Basalt is healthy and idle is spent capacity, not free capacity.
-FREE_HOSTED_ALIASES: frozenset[str] = frozenset({"flint", "beam", "solar"})
+#: Aliases in the SUPPLEMENTAL category: free but CAPPED, i.e. not an equal alternative to the local
+#: rig. Work landing here while the local rig is healthy and idle is spent capacity, not free capacity.
+#: Derived from the entries (any alias the operator designates supplemental belongs here).
+FREE_HOSTED_ALIASES: frozenset[str] = frozenset(
+    aliases_in_category(DEFAULT_ALIAS_ENTRIES, "supplemental")
+)
 
-#: Which local alias to prefer when substituting. qwen4 is the fastest; swift is smarter but slower.
-LOCAL_PREFERENCE_ORDER: tuple[str, ...] = ("qwen4", "swift")
+#: Which LOCAL alias to prefer when substituting — the local category, cheapest capability first
+#: (smallest declared window, then name), so the fastest free rung is chosen without naming it.
+LOCAL_PREFERENCE_ORDER: tuple[str, ...] = tuple(
+    aliases_in_category(DEFAULT_ALIAS_ENTRIES, "local")
+)
 
 OFFLINE_ROLE_ALIASES: dict[str, str] = {
     # SOLAR FIRST, FLINT SECOND. Both are free text-only alternatives to qwen4, but solar carries
@@ -748,8 +910,10 @@ class OrchestrateSettings:
     # the reported bug. OFF is for an engine that serves no /slots and would answer the bounded
     # liveness fallback with a spurious BUSY, and for embedding the router in a mock-only harness.
     basalt_load_probe: bool = True
-    local_fail_threshold: int = 2
-    deepseek_fail_threshold: int = 2
+    #: Consecutive test/build failures before a CATEGORY escalates. Keyed by category, never by a
+    #: model name: `{"local": N, "supplemental": N, "main": N}`, each independently configurable.
+    failure_thresholds: dict[str, int] = field(
+        default_factory=lambda: dict(DEFAULT_FAILURE_THRESHOLDS))
     # Auxiliary task names. Named for the JOB, not the plugin: these are the release-gate judges, and
     # `orchestrate_fallback` said nothing about what it judged. Old names are still read (see
     # AUX_TASK_RENAMES) so an existing config.yaml keeps working without an edit.
@@ -895,6 +1059,10 @@ class OrchestrateSettings:
         Capability, not a hardcoded name: all Basalt aliases share one endpoint and one availability
         state, so routing asks this instead of comparing against the string "local". Renaming a Basalt
         alias in config used to silently disable the offline reroute and vision promotion.
+
+        This answers a PROVIDER question (which aliases the one Basalt catalogue serves) and is used
+        for the health probe and model-id resolution. It is NOT the definition of "local": category
+        membership is a designation on the entry — see `local_alias_names`.
         """
         return [
             str(t["name"])
@@ -903,6 +1071,185 @@ class OrchestrateSettings:
             and t.get("name")
             and str(t.get("provider") or "") == BASALT_PROVIDER
         ]
+
+    # ----------------------------------------------------------------------------- categories
+    def alias_category_map(self) -> dict[str, str]:
+        """{alias: category} for the configured table.
+
+        The entry's own `category` wins. An entry written before categories existed inherits the
+        shipped category of the alias it names (so a legacy config keeps routing as before), and
+        anything still unclassified lands in `supplemental` — the middle rung, never silently the
+        paid primary.
+        """
+        out: dict[str, str] = {}
+        for entry in self.aliases:
+            if not isinstance(entry, dict) or not entry.get("name"):
+                continue
+            name = str(entry["name"])
+            declared = normalize_category(entry.get("category"))
+            if not declared:
+                declared = shipped_category_for(name, entry.get("provider"))
+            out[name] = declared or "supplemental"
+        return out
+
+    def category_of(self, alias: Any) -> str:
+        """The category *alias* belongs to, or "" for an alias this config does not define."""
+        key = canonical_alias(str(alias or "").strip())
+        return self.alias_category_map().get(key, "")
+
+    def is_local_alias(self, name: Any) -> bool:
+        """Whether *name* is designated `local`. A designation, not a provider check."""
+        return self.category_of(name) == "local"
+
+    def aliases_in_category(self, category: str) -> list[str]:
+        """Configured aliases in *category*, cheapest capability first."""
+        entries = self.alias_map()
+        table = {
+            name: {**entries.get(name, {}), "category": cat}
+            for name, cat in self.alias_category_map().items()
+        }
+        return aliases_in_category(table, category)
+
+    def local_alias_names(self) -> list[str]:
+        """Every alias designated `local` — the single-slot, offline-checked rung."""
+        return self.aliases_in_category("local")
+
+    def exclusive_peers(self, name: str) -> frozenset[str]:
+        """Local aliases that share *name*'s resident slot (same category AND same provider)."""
+        category = self.category_of(name)
+        if category != "local":
+            return frozenset()
+        entries = self.alias_map()
+        mine = entries.get(canonical_alias(str(name))) or {}
+        provider = str(mine.get("provider") or "").strip().lower()
+        return frozenset(
+            peer for peer in self.local_alias_names()
+            if peer != canonical_alias(str(name))
+            and str((entries.get(peer) or {}).get("provider") or "").strip().lower() == provider
+        )
+
+    def failure_threshold_for(self, alias_or_category: str) -> int:
+        """The failure threshold for a CATEGORY (or for the category an alias belongs to).
+
+        Never keyed off a model name: a tripped threshold is a property of the rung, so pointing the
+        main category at a different paid model does not change when it trips.
+        """
+        key = str(alias_or_category or "").strip().lower()
+        category = key if key in CATEGORIES else self.category_of(key)
+        value = (self.failure_thresholds or {}).get(category)
+        n = DEFAULT_FAILURE_THRESHOLDS.get(category, 2)
+        if value is not None:
+            try:
+                n = int(value)  # type: ignore[arg-type]
+            except (TypeError, ValueError):
+                pass
+        return max(1, int(n))
+
+    def deadlock_fail_threshold(self) -> int:
+        """Failures at which the whole ladder is considered stuck (local + main rungs).
+
+        The two ends of the ladder, not a sum over every category: `supplemental` sits between them
+        and its threshold governs when to leave IT, not when the ladder has failed as a whole.
+        """
+        return self.failure_threshold_for("local") + self.failure_threshold_for("main")
+
+    #: Back-compat readers for code that predates categories (the runtime's failure counter).
+    #: They resolve THROUGH the categories, so there is one stored number per category and no
+    #: vendor-keyed knob survives anywhere.
+    @property
+    def local_fail_threshold(self) -> int:
+        return self.failure_threshold_for("local")
+
+    @property
+    def deepseek_fail_threshold(self) -> int:
+        return self.failure_threshold_for("main")
+
+    def escalation_candidates(
+        self,
+        current: Any,
+        *,
+        eligible: Callable[[str], bool] | None = None,
+        include_same: bool = False,
+    ) -> list[str]:
+        """Aliases a task on `current` may climb INTO, in category order.
+
+        Only LATER categories are offered (local -> supplemental -> main); `include_same` prepends
+        the remaining aliases of the current category for callers that are choosing an ALTERNATIVE
+        rather than an escalation. `eligible` is the role/capability filter — the successor is chosen
+        by category order among the aliases that can actually take this task, never by a name.
+        """
+        key = canonical_alias(str(current or "").strip())
+        category = self.category_of(key)
+        if category not in CATEGORIES:
+            return []
+        idx = CATEGORIES.index(category)
+        ordered: list[str] = []
+        if include_same:
+            ordered.extend(self.aliases_in_category(category))
+        for later in CATEGORIES[idx + 1:]:
+            ordered.extend(self.aliases_in_category(later))
+        out: list[str] = []
+        for name in ordered:
+            if not name or name == key or name in out:
+                continue
+            if eligible is not None and not eligible(name):
+                continue
+            out.append(name)
+        return out
+
+    def escalation_successor(
+        self, current: Any, *, eligible: Callable[[str], bool] | None = None
+    ) -> str | None:
+        """The next rung for an exhausted/tripped alias, or None when it is already on `main`."""
+        candidates = self.escalation_candidates(current, eligible=eligible)
+        return candidates[0] if candidates else None
+
+    # ----------------------------------------------------------------------- declared capability
+    def vision_capable_aliases(self) -> list[str]:
+        """Aliases whose OWN entry declares image support (a view of `supports_vision`)."""
+        table = self.alias_map()
+        return [
+            name for name, entry in table.items() if bool(entry.get("supports_vision"))
+        ]
+
+    def vision_alternatives(self, alias: Any) -> list[str]:
+        """Vision-capable destinations for *alias*, same category first, then later, then earlier."""
+        key = canonical_alias(str(alias or "").strip())
+        category = self.category_of(key)
+        idx = CATEGORIES.index(category) if category in CATEGORIES else 1
+        order = [*CATEGORIES[idx:], *CATEGORIES[:idx]]
+        out: list[str] = []
+        for cat in order:
+            for name in self.aliases_in_category(cat):
+                if name == key or name in out:
+                    continue
+                entry = self.alias_map().get(name) or {}
+                if entry.get("supports_vision"):
+                    out.append(name)
+        return out
+
+    def approval_allowed_aliases(self) -> frozenset[str]:
+        """Aliases that may perform an approval, from the DECLARED `approval_capable` field."""
+        table = self.judge_alias_map()
+        return frozenset(
+            name for name, entry in table.items() if entry.get("approval_capable")
+        )
+
+    def approval_dispatchable_aliases(self) -> frozenset[str]:
+        """Approval-capable aliases that can actually be spawned (not single-shot)."""
+        table = self.judge_alias_map()
+        return frozenset(
+            name for name in self.approval_allowed_aliases()
+            if not (table.get(name) or {}).get("single_shot")
+        )
+
+    def approval_fallback_order(self) -> tuple[str, ...]:
+        """Approval-capable aliases ordered by their declared `approval_rank`."""
+        table = self.judge_alias_map()
+        return tuple(sorted(
+            self.approval_allowed_aliases(),
+            key=lambda n: (int((table.get(n) or {}).get("approval_rank", 99)), n),
+        ))
 
     def live_context_length(self, alias: str) -> int | None:
         """The context window the endpoint REPORTS for this alias, or None if unknown.
@@ -1555,6 +1902,20 @@ def load_settings(raw_config: Any = None) -> OrchestrateSettings:
             for _cap in ("approval_capable", "approval_rank", "single_shot"):
                 if _cap not in _entry and _cap in _shipped:
                     _entry[_cap] = _shipped[_cap]
+            # A CATEGORY is a field on the entry. An entry written before categories existed inherits
+            # the shipped one it used to behave as, but ONLY while it still points at the shipped
+            # provider: a hosted alias that reuses a shipped NAME (a `qwen4` on a relay) is a
+            # different route and must not inherit the local rung, or it is probed at the local rig,
+            # judged offline, and promoted to the paid primary before its own cap/vision logic runs.
+            # An unclassified entry is defaulted by `alias_category_map` to `supplemental`, never
+            # `main` — the decision is delegated to `shipped_category_for` so the provider check
+            # lives in ONE place.
+            if "category" not in _entry:
+                _inherited = shipped_category_for(
+                    _entry.get("name"), _entry.get("provider")
+                )
+                if _inherited:
+                    _entry["category"] = _inherited
         # Derive the Basalt probe URL and window from whichever aliases are Basalt-served, not from a
         # alias literally named "local". The old name check meant a renamed alias lost both.
         basalt = [t for t in s.aliases if str(t.get("provider") or "") == BASALT_PROVIDER]
@@ -1668,10 +2029,28 @@ def load_settings(raw_config: Any = None) -> OrchestrateSettings:
 
     esc = block.get("escalation")
     if isinstance(esc, dict):
-        if "local_fail_threshold" in esc:
-            s.local_fail_threshold = max(1, int(esc["local_fail_threshold"]))
-        if "deepseek_fail_threshold" in esc:
-            s.deepseek_fail_threshold = max(1, int(esc["deepseek_fail_threshold"]))
+        # LEGACY key shapes, folded onto the CATEGORY each one actually governed. The old block had
+        # one neutral knob and one named after a vendor model; both are now per-category numbers, and
+        # a config still carrying them loads with the same behaviour instead of being ignored.
+        for _legacy in ("local_fail_threshold", "deepseek_fail_threshold"):
+            _category = LEGACY_THRESHOLD_KEYS.get(_legacy)
+            if _category and _legacy in esc:
+                try:
+                    s.failure_thresholds[_category] = max(1, int(esc[_legacy]))
+                except (TypeError, ValueError):
+                    pass
+    raw_thresholds = block.get("failure_thresholds")
+    if isinstance(raw_thresholds, Mapping):
+        # The current shape: {local: N, supplemental: N, main: N}. An unknown category is DROPPED
+        # rather than coerced — the writer refuses it, and a load must not invent a rung.
+        for _cat, _count in raw_thresholds.items():
+            _category = normalize_category(_cat)
+            if not _category:
+                continue
+            try:
+                s.failure_thresholds[_category] = max(1, int(_count))
+            except (TypeError, ValueError):
+                continue
 
     # Accept either the current or the pre-rename key, and canonicalise the VALUE too: a config that
     # still says `sol_task: orchestrate_sol` must resolve to the task the plugin actually registers.

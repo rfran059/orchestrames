@@ -684,7 +684,7 @@ function JudgeCard({ judge }) {
     title: 'Judge',
     desc: `Single-shot review through judge_plan and judge_check. It never receives a dispatch, so its calls are counted apart from the aliases above; each one spends Codex plan allowance.`,
     right: jsxs('span', { style: { display: 'inline-flex', gap: '5px', alignItems: 'center' }, children: [
-      jsx('span', { style: S.pill(billingTone('plan')), children: humanLabel('plan') }),
+      jsx('span', { style: S.pill(billingTone('plan')), children: tagLabel('plan') }),
       jsx('span', { style: { ...S.mono, fontSize: '10.5px', color: C.muted }, children: judge.alias }),
     ] }),
     children: jsxs('div', {
@@ -1120,6 +1120,16 @@ function humanLabel(key) {
     .join(' ')
 }
 
+// Tags and status pills read LOWERCASE; prose and headings keep sentence case.
+//
+// `Metered`, `Enabled`, `Plan` are status words, not sentences: capitalising them made a pill look
+// like the start of a line and added a second reading weight to a row whose real content is the
+// model beside it. One helper, so a billing class can never be `Metered` in one cell and `metered`
+// in another. The underlying identifier stays raw wherever it is logic (save keys, comparisons).
+function tagLabel(key) {
+  return humanLabel(key).toLowerCase()
+}
+
 // A role label must NEVER carry the alias it resolved to.
 //
 // `Judge (Sol)` reads as a different role from `Judge`, and that parenthetical survived two
@@ -1277,6 +1287,18 @@ function billingLabel(alias) {
   return alias?.billing || (alias?.paid ? 'metered' : 'free')
 }
 
+// The category a route belongs to decides WHICH failure threshold it is measured against, so the
+// three classes must be visually distinct: local work never spends money, supplemental is a paid
+// fallback, main is the model the router reaches for first.
+const CATEGORY_CYCLE = ['local', 'supplemental', 'main']
+
+function categoryTone(category) {
+  const cat = String(category || '').toLowerCase()
+  if (cat === 'local') return C.ok
+  if (cat === 'supplemental') return C.warn
+  return C.muted
+}
+
 // ----------------------------------------------------------------------- paid allowances (real)
 // Two very different mechanisms behind one panel, and the panel says which is which so the numbers
 // can be trusted: Command Code is COMPUTED from the token ledger (no usage endpoint exists), Codex
@@ -1304,7 +1326,7 @@ function PaidAllowancesCard({ cc, codex, caps }) {
     rows.push(jsxs('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px' }, children: [
       jsxs('div', { style: { display: 'flex', alignItems: 'baseline', gap: '10px', flexWrap: 'wrap' }, children: [
         jsx('span', { style: { ...S.mono, fontWeight: 600, fontSize: '12px' }, children: codexCap.alias || 'sol' }),
-        jsx('span', { style: S.pill(billingTone('plan')), children: humanLabel('plan') }),
+        jsx('span', { style: S.pill(billingTone('plan')), children: tagLabel('plan') }),
         jsx('span', { style: { fontSize: '11px', color: C.muted, flex: 1 },
           children: `${codex.plan ? `${codex.plan} plan · ` : ''}Codex entitlement, no monetary value. Read live from the provider.` }),
       ] }),
@@ -1325,7 +1347,7 @@ function PaidAllowancesCard({ cc, codex, caps }) {
   } else {
     rows.push(jsxs('div', { style: { display: 'flex', alignItems: 'baseline', gap: '10px' }, children: [
       jsx('span', { style: { ...S.mono, fontWeight: 600, fontSize: '12px' }, children: codexCap.alias || 'sol' }),
-      jsx('span', { style: S.pill(billingTone('plan')), children: humanLabel('plan') }),
+      jsx('span', { style: S.pill(billingTone('plan')), children: tagLabel('plan') }),
       jsx('span', { style: { fontSize: '11px', color: C.muted },
         children: `Codex allowance unavailable — ${codex?.reason || 'no data'}` }),
     ] }, 'codex'))
@@ -1341,7 +1363,7 @@ function PaidAllowancesCard({ cc, codex, caps }) {
     rows.push(jsxs('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px' }, children: [
       jsxs('div', { style: { display: 'flex', alignItems: 'baseline', gap: '10px', flexWrap: 'wrap' }, children: [
         jsx('span', { style: { ...S.mono, fontWeight: 600, fontSize: '12px' }, children: ccCap.alias || 'deepseek' }),
-        jsx('span', { style: S.pill(billingTone('metered')), children: humanLabel('metered') }),
+        jsx('span', { style: S.pill(billingTone('metered')), children: tagLabel('metered') }),
         jsx('span', { style: { fontSize: '11px', color: C.muted, flex: 1 },
           children: `Hermes' own orchestrator traffic, priced from our token ledger at member rates, peak-aware. A floor, not a reconciliation: work done outside a Hermes session is invisible here, so the provider's Usage page will read higher.` }),
       ] }),
@@ -1373,7 +1395,7 @@ function PaidAllowancesCard({ cc, codex, caps }) {
   } else {
     rows.push(jsxs('div', { style: { display: 'flex', alignItems: 'baseline', gap: '10px' }, children: [
       jsx('span', { style: { ...S.mono, fontWeight: 600, fontSize: '12px' }, children: ccCap.alias || 'deepseek' }),
-      jsx('span', { style: S.pill(billingTone('metered')), children: humanLabel('metered') }),
+      jsx('span', { style: S.pill(billingTone('metered')), children: tagLabel('metered') }),
       jsx('span', { style: { fontSize: '11px', color: C.muted },
         children: `Cost unavailable — ${cc?.reason || 'no token telemetry yet'}` }),
     ] }, 'cc'))
@@ -1802,6 +1824,9 @@ function ConfigView({ data, onSave }) {
     colorScheme: 'dark',
   }
   const optionStyle = { background: C.bg, color: C.fg }
+  // Micro-labels inside a table cell ('ctx', 'par'): lowercase and NOT uppercase-transformed, so a
+  // row of readings reads as a row rather than as a second header.
+  const microLabel = { fontSize: '10px', color: C.muted, whiteSpace: 'nowrap' }
 
   // One ordered chain per role, from the backend: {role: [primary, secondary, tertiary]} with null
   // in unused slots. A config that predates the chain still renders truthfully: its primary and
@@ -1821,6 +1846,22 @@ function ConfigView({ data, onSave }) {
   // Roles present in any map, plus the canonical set so nothing is hidden.
   const chainRoles = [...new Set([...ROLES, ...Object.keys(onlineRole), ...Object.keys(offline),
                                   ...Object.keys(roleChain)])]
+
+  // CATEGORY is optional on an alias entry, and `failure_thresholds` is optional on the config.
+  // A config that predates either must render NO control rather than a dead one: a column of '—'
+  // cells or a threshold row for a key the writer does not read is exactly the cosmetic control
+  // this page is removing. So the column appears only when at least one entry carries a category,
+  // and a threshold row only for a category the payload actually reports.
+  const hasCategory = aliases.some((t) => t.category != null && t.category !== '')
+  // The ordered set the category control cycles. The backend may publish its own order; absent
+  // that, the fixed contract order applies (local → supplemental → main).
+  const categoryCycle = (Array.isArray(c.category_classes) && c.category_classes.length)
+    ? c.category_classes : CATEGORY_CYCLE
+  const thresholds = (c.failure_thresholds && typeof c.failure_thresholds === 'object')
+    ? c.failure_thresholds : null
+  const thresholdCategories = thresholds
+    ? ['local', 'main', 'supplemental'].filter((k) => thresholds[k] != null && thresholds[k] !== '')
+    : []
 
   return jsxs('div', {
     style: VSTACK,
@@ -1844,13 +1885,26 @@ function ConfigView({ data, onSave }) {
         children: aliases.length === 0
           ? jsx(Empty, { children: 'No aliases array in config — the plugin defaults apply.' })
           : jsxs('div', { style: { display: 'flex', flexDirection: 'column', gap: '12px' }, children: [
-              // TWO entries per row. Adding thinking as a sixth TABLE column squeezed the model field
-              // down to a few characters, so each entry is a card that owns its own row and wraps its
-              // own controls instead of stealing width from its neighbours.
-              jsx('div', {
-                'data-orch-alias-grid': 'two',
-                style: { display: 'grid', gap: '12px', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))' },
-                children: aliases.map((t) => {
+              // ONE row per alias, read LEFT TO RIGHT. The two-column card grid split a single
+              // entry across the page and made its fields read top-to-bottom; this table keeps the
+              // name, model, billing, thinking, vision, category and status of ONE alias on one
+              // line. `data-orch-alias-table="one"` marks the single-column layout the tests pin.
+              jsx('div', { style: { overflowX: 'auto' }, children: jsxs('table', {
+                'data-orch-alias-table': 'one',
+                style: S.table,
+                children: [
+                  jsx('thead', { children: jsxs('tr', { children: [
+                    jsx('th', { style: S.th, children: 'Alias' }),
+                    jsx('th', { style: S.th, children: 'Provider / model' }),
+                    jsx('th', { style: S.th, children: 'Billing' }),
+                    jsx('th', { style: S.th, children: 'Thinking' }),
+                    jsx('th', { style: S.th, children: 'Vision' }),
+                    // The category column exists only when the payload carries categories at all.
+                    hasCategory && jsx('th', { key: 'category', style: S.th, children: 'Category' }),
+                    jsx('th', { style: S.th, children: 'Status' }),
+                    jsx('th', { style: { ...S.th, textAlign: 'right' }, children: '' }),
+                  ] }) }),
+                  jsx('tbody', { children: aliases.map((t) => {
                   const provDraft = draft[`provider:${t.name}`]
                   const modelDraft = draft[`model:${t.name}`]
                   const pending = (provDraft != null && provDraft !== t.provider) || (modelDraft != null && modelDraft !== t.model)
@@ -1871,13 +1925,20 @@ function ConfigView({ data, onSave }) {
                   const thinkAt = thinkOpts.indexOf(thinkCur)
                   const thinkNext = thinkOpts.length > 1
                     ? thinkOpts[(thinkAt + 1 + thinkOpts.length) % thinkOpts.length] : null
-                  return jsxs('div', {
+                  // Category: cycles the allowed set in place, exactly like billing. An entry with no
+                  // category renders text (never a button that would invent a value on first click).
+                  const catCur = String(t.category || '')
+                  const catAt = categoryCycle.indexOf(catCur.toLowerCase())
+                  const catNext = categoryCycle[(catAt + 1 + categoryCycle.length) % categoryCycle.length]
+                  return jsxs('tr', {
                     'data-orch-alias': t.name,
-                    style: { border: `1px solid ${C.border}`, borderRadius: '8px', padding: '10px 12px',
-                      background: C.card, minWidth: 0, display: 'flex', flexDirection: 'column', gap: '8px',
-                      opacity: disabled ? 0.5 : 1 },
+                    style: disabled ? { opacity: 0.5 } : undefined,
                     children: [
-                      jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }, children: [
+                      // NAME. Rename on Enter, or with the button that appears once the field differs
+                      // from the saved name.
+                      jsx('td', { style: { ...S.td, whiteSpace: 'nowrap' }, children: jsxs('div', {
+                        style: { display: 'flex', alignItems: 'center', gap: '6px' },
+                        children: [
                         jsx('input', {
                           value: draft[`name:${t.name}`] ?? t.name,
                           onChange: (e) => setDraft((d) => ({ ...d, [`name:${t.name}`]: e.target.value })),
@@ -1902,44 +1963,48 @@ function ConfigView({ data, onSave }) {
                             style: { ...S.tab(false), border: `1px solid ${C.ok}`, color: C.ok },
                             children: saving === `name:${t.name}` ? '…' : 'rename',
                           }),
-                        jsx('div', { style: { flex: 1 } }),
-                        // ONE status control. A second greyed "disabled" pill used to sit beside the
-                        // name as well, repeating the state and reading as a dead button.
-                        jsx('button', {
-                          onClick: () => save('route_disable', { alias: t.name, disabled: !disabled }, `${t.name} route`, `route_disable:${t.name}`),
-                          style: { ...S.pill(disabled ? C.muted : C.ok), cursor: 'pointer', background: 'transparent', flexShrink: 0 },
-                          title: 'Click to toggle whether this route is enabled',
-                          children: saving === `route_disable:${t.name}` ? '…' : (disabled ? humanLabel('disabled') : humanLabel('enabled')),
-                        }),
-                      ] }),
-                      jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }, children: [
-                        jsx('input', {
-                          list: `models-${t.name}`,
-                          value: modelDraft ?? t.model ?? '',
-                          onChange: (e) => setDraft((d) => ({ ...d, [`model:${t.name}`]: e.target.value })),
-                          style: { ...fieldStyle, ...S.mono, flex: 1, minWidth: '160px' },
-                          title: 'Switch the model this alias uses',
-                        }),
-                        jsx('datalist', { id: `models-${t.name}`,
-                          children: (servedModels || []).map((mm) =>
-                            jsx('option', { value: mm, style: optionStyle }, mm)) }),
-                        jsx('input', {
-                          value: provDraft ?? t.provider ?? '',
-                          onChange: (e) => setDraft((d) => ({ ...d, [`provider:${t.name}`]: e.target.value })),
-                          style: { ...fieldStyle, ...S.mono, width: '128px' },
-                          title: 'Provider for this alias',
-                        }),
-                      ] }),
-                      jsxs('div', {
-                        style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap',
-                          borderTop: `1px solid ${C.border}`, paddingTop: '7px' },
+                        ],
+                      }) }),
+                      // PROVIDER / MODEL, with the two readings that qualify it on the line beneath:
+                      // the context window the endpoint reports and the parallel channels it accepts.
+                      jsx('td', { style: { ...S.td, minWidth: '250px' }, children: jsxs('div', {
+                        style: { display: 'flex', flexDirection: 'column', gap: '5px', minWidth: 0 },
                         children: [
-                          // CONTEXT: what the endpoint reports, or the config fallback (starred).
-                          // The number is a real CHILD (never the jsx key slot), and the title ends
-                          // in the source word so a live figure is distinguishable from a fallback.
-                          jsx('span', { style: { ...S.statLabel, flexShrink: 0 }, children: 'ctx ' }),
+                        jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }, children: [
+                          jsx('input', {
+                            list: `models-${t.name}`,
+                            value: modelDraft ?? t.model ?? '',
+                            onChange: (e) => setDraft((d) => ({ ...d, [`model:${t.name}`]: e.target.value })),
+                            style: { ...fieldStyle, ...S.mono, flex: '1 1 160px', minWidth: '140px' },
+                            title: 'Switch the model this alias uses',
+                          }),
+                          jsx('datalist', { id: `models-${t.name}`,
+                            children: (servedModels || []).map((mm) =>
+                              jsx('option', { value: mm, style: optionStyle }, mm)) }),
+                          jsx('input', {
+                            value: provDraft ?? t.provider ?? '',
+                            onChange: (e) => setDraft((d) => ({ ...d, [`provider:${t.name}`]: e.target.value })),
+                            style: { ...fieldStyle, ...S.mono, width: '120px' },
+                            title: 'Provider for this alias',
+                          }),
+                          pending && jsx('button', {
+                            disabled: saving === `model:${t.name}`,
+                            onClick: () => {
+                              const provider = draft[`provider:${t.name}`] ?? t.provider
+                              const model = draft[`model:${t.name}`] ?? t.model
+                              save('alias_model', { alias: t.name, provider, model }, `${t.name} alias`, `model:${t.name}`)
+                            },
+                            style: { ...S.tab(false), border: `1px solid ${C.ok}`, color: C.ok },
+                            children: saving === `model:${t.name}` ? '…' : 'set model',
+                          }),
+                        ] }),
+                        jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }, children: [
+                          // CONTEXT: what the endpoint reports, or the config fallback (starred). The
+                          // number is a real CHILD (never the jsx key slot), and the title ends in the
+                          // source word so a live figure is distinguishable from a fallback.
+                          jsx('span', { style: microLabel, children: 'ctx' }),
                           jsxs('span', {
-                            style: { ...S.statLabel, flexShrink: 0 },
+                            style: microLabel,
                             title: t.context_source === 'endpoint'
                               ? 'Reported by the endpoint'
                               : 'Configured value — the endpoint did not report a window for this model',
@@ -1951,7 +2016,7 @@ function ConfigView({ data, onSave }) {
                           }),
                           // Parallel capacity: the rig is not uniform (qwen4 several, swift one).
                           jsxs('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '4px', flexShrink: 0 }, children: [
-                            jsx('span', { style: S.statLabel, children: 'par' }),
+                            jsx('span', { style: microLabel, children: 'par' }),
                             jsx('input', {
                               value: draft[`channels:${t.name}`] ?? (t.channels ?? 1),
                               onChange: (e) => setDraft((d) => ({ ...d, [`channels:${t.name}`]: e.target.value })),
@@ -1969,82 +2034,95 @@ function ConfigView({ data, onSave }) {
                                 : 'Set in config',
                             }),
                           ] }),
-                          // R23: vision is a capability toggle, not a headline column; the payload
-                          // carries it as `trust_supports_vision`.
-                          jsx('button', {
-                            onClick: () => save('alias_vision',
-                                               { alias: t.name, vision: !(t.trust_supports_vision ?? t.supports_vision) },
-                                               `${t.name} vision`, `vision:${t.name}`),
-                            style: { ...S.pill((t.trust_supports_vision ?? t.supports_vision) ? C.ok : C.muted),
-                              cursor: 'pointer', background: 'transparent' },
-                            title: 'Click to toggle vision capability for this alias',
-                            children: saving === `vision:${t.name}` ? '…'
-                              : ((t.trust_supports_vision ?? t.supports_vision) ? 'vision' : 'text'),
-                          }),
-                          // BILLING: cycles the ordered set the backend reports, and shows the human
-                          // label — the raw class token must never reach the rendered text.
-                          billingClasses
-                            ? jsx('button', {
-                                disabled: saving === `billing:${t.name}`,
-                                onClick: () => save('alias_billing',
-                                                   { alias: t.name, billing: billNext },
-                                                   `${t.name} billing`, `billing:${t.name}`),
-                                style: { ...S.pill(billingTone(billCur)), cursor: 'pointer', background: 'transparent' },
-                                title: 'Click to cycle the billing class',
-                                children: saving === `billing:${t.name}` ? '…' : humanLabel(billCur),
-                              })
-                            : jsx('span', { style: S.pill(billingTone(billCur)),
-                                title: 'Billing class — the backend did not report billing_classes, so this is display-only',
-                                children: humanLabel(billCur) }),
-                          // THINKING: cycles the provider's ordered set; empty means it has none.
-                          thinkOpts.length > 1
-                            ? jsx('button', {
-                                disabled: saving === `thinking:${t.name}`,
-                                onClick: () => save('alias_thinking',
-                                                   { alias: t.name, thinking: thinkNext },
-                                                   `${t.name} thinking`, `thinking:${t.name}`),
-                                style: { ...S.pill(C.ok), cursor: 'pointer', background: 'transparent' },
-                                title: 'Click to cycle the thinking effort',
-                                children: saving === `thinking:${t.name}` ? '…' : humanLabel(thinkCur),
-                              })
-                            : jsx('span', { style: { ...S.pill(C.muted), opacity: 0.7 },
-                                title: thinkOpts.length === 1
-                                  ? 'The only thinking effort this provider accepts'
-                                  : 'This provider does not expose a thinking effort',
-                                children: thinkOpts.length === 1 ? humanLabel(thinkCur) : 'n/a' }),
-                          pending && jsx('button', {
-                            disabled: saving === `model:${t.name}`,
-                            onClick: () => {
-                              const provider = draft[`provider:${t.name}`] ?? t.provider
-                              const model = draft[`model:${t.name}`] ?? t.model
-                              save('alias_model', { alias: t.name, provider, model }, `${t.name} alias`, `model:${t.name}`)
-                            },
-                            style: { ...S.tab(false), border: `1px solid ${C.ok}`, color: C.ok },
-                            children: saving === `model:${t.name}` ? '…' : 'set model',
-                          }),
-                          // DELETE. A muted text button, deliberately not a pill: this row carries
-                          // exactly ONE status pill (the enable/disable toggle), and a second pill
-                          // here was the duplicate that was removed. The backend refuses while a
-                          // role chain, an aux chain or `auxiliary.<task>` still names the alias and
-                          // names every referrer, so no confirmation dialog is needed — the refusal
-                          // is reported in the result area (`save()` sets it from the response) and
-                          // the row is NOT removed optimistically; the table re-renders from config.
-                          jsx('button', {
-                            disabled: saving === `remove:${t.name}`,
-                            onClick: () => save('alias_remove',
-                                               { alias: t.name }, `${t.name} alias`, `remove:${t.name}`),
-                            style: { background: 'transparent', border: 'none', cursor: 'pointer',
-                              padding: '2px 4px', flexShrink: 0, fontSize: '10px',
-                              color: C.bad, opacity: 0.8, textDecoration: 'underline' },
-                            title: 'Delete this alias — destructive; refused while a role chain, an aux chain or an auxiliary route still names it',
-                            children: saving === `remove:${t.name}` ? '…' : 'remove',
-                          }),
+                        ] }),
                         ],
-                      }),
+                      }) }),
+                      // BILLING: cycles the ordered set the backend reports, and shows the human
+                      // label — the raw class token must never reach the rendered text.
+                      jsx('td', { style: { ...S.td, whiteSpace: 'nowrap' }, children: billingClasses
+                        ? jsx('button', {
+                            disabled: saving === `billing:${t.name}`,
+                            onClick: () => save('alias_billing',
+                                               { alias: t.name, billing: billNext },
+                                               `${t.name} billing`, `billing:${t.name}`),
+                            style: { ...S.pill(billingTone(billCur)), cursor: 'pointer', background: 'transparent' },
+                            title: 'Click to cycle the billing class',
+                            children: saving === `billing:${t.name}` ? '…' : tagLabel(billCur),
+                          })
+                        : jsx('span', { style: S.pill(billingTone(billCur)),
+                            title: 'Billing class — the backend did not report billing_classes, so this is display-only',
+                            children: tagLabel(billCur) }) }),
+                      // THINKING: cycles the provider's ordered set; empty means it has none.
+                      jsx('td', { style: { ...S.td, whiteSpace: 'nowrap' }, children: thinkOpts.length > 1
+                        ? jsx('button', {
+                            disabled: saving === `thinking:${t.name}`,
+                            onClick: () => save('alias_thinking',
+                                               { alias: t.name, thinking: thinkNext },
+                                               `${t.name} thinking`, `thinking:${t.name}`),
+                            style: { ...S.pill(C.ok), cursor: 'pointer', background: 'transparent' },
+                            title: 'Click to cycle the thinking effort',
+                            children: saving === `thinking:${t.name}` ? '…' : tagLabel(thinkCur),
+                          })
+                        : jsx('span', { style: { ...S.pill(C.muted), opacity: 0.7 },
+                            title: thinkOpts.length === 1
+                              ? 'The only thinking effort this provider accepts'
+                              : 'This provider does not expose a thinking effort',
+                            children: thinkOpts.length === 1 ? tagLabel(thinkCur) : 'n/a' }) }),
+                      // R23: vision is a capability toggle, not a headline column; the payload
+                      // carries it as `trust_supports_vision`.
+                      jsx('td', { style: { ...S.td, whiteSpace: 'nowrap' }, children: jsx('button', {
+                        onClick: () => save('alias_vision',
+                                           { alias: t.name, vision: !(t.trust_supports_vision ?? t.supports_vision) },
+                                           `${t.name} vision`, `vision:${t.name}`),
+                        style: { ...S.pill((t.trust_supports_vision ?? t.supports_vision) ? C.ok : C.muted),
+                          cursor: 'pointer', background: 'transparent' },
+                        title: 'Click to toggle vision capability for this alias',
+                        children: saving === `vision:${t.name}` ? '…'
+                          : ((t.trust_supports_vision ?? t.supports_vision) ? 'vision' : 'text'),
+                      }) }),
+                      // CATEGORY. Cycles local → supplemental → main and saves `alias_category`.
+                      // Rendered only when the payload carries categories; an entry with no category
+                      // shows an em dash rather than a button that would invent one on first click.
+                      hasCategory && jsx('td', { style: { ...S.td, whiteSpace: 'nowrap' }, children:
+                        catCur === ''
+                          ? jsx('span', { style: { ...microLabel, opacity: 0.7 }, children: '—' })
+                          : jsx('button', {
+                              disabled: saving === `category:${t.name}`,
+                              onClick: () => save('alias_category',
+                                                 { alias: t.name, category: catNext },
+                                                 `${t.name} category`, `category:${t.name}`),
+                              style: { ...S.pill(categoryTone(catCur)), cursor: 'pointer', background: 'transparent' },
+                              title: 'Click to cycle this alias category — local, supplemental, main',
+                              children: saving === `category:${t.name}` ? '…' : tagLabel(catCur),
+                            }) }),
+                      // STATUS: exactly ONE status control per row, lowercase like every other tag.
+                      jsx('td', { style: { ...S.td, whiteSpace: 'nowrap' }, children: jsx('button', {
+                        onClick: () => save('route_disable', { alias: t.name, disabled: !disabled }, `${t.name} route`, `route_disable:${t.name}`),
+                        style: { ...S.pill(disabled ? C.muted : C.ok), cursor: 'pointer', background: 'transparent', flexShrink: 0 },
+                        title: 'Click to toggle whether this route is enabled',
+                        children: saving === `route_disable:${t.name}` ? '…' : (disabled ? tagLabel('disabled') : tagLabel('enabled')),
+                      }) }),
+                      // DELETE. A muted text button, deliberately not a pill: this row carries
+                      // exactly ONE status pill (the enable/disable toggle), and a second pill here
+                      // was the duplicate that was removed. The backend refuses while a role chain,
+                      // an aux chain or `auxiliary.<task>` still names the alias and names every
+                      // referrer, so no confirmation dialog is needed — the refusal is reported in
+                      // the result area (`save()` sets it from the response) and the row is NOT
+                      // removed optimistically; the table re-renders from config.
+                      jsx('td', { style: { ...S.td, textAlign: 'right' }, children: jsx('button', {
+                        disabled: saving === `remove:${t.name}`,
+                        onClick: () => save('alias_remove',
+                                           { alias: t.name }, `${t.name} alias`, `remove:${t.name}`),
+                        style: { background: 'transparent', border: 'none', cursor: 'pointer',
+                          padding: '2px 4px', flexShrink: 0, fontSize: '10px',
+                          color: C.bad, opacity: 0.8, textDecoration: 'underline' },
+                        title: 'Delete this alias — destructive; refused while a role chain, an aux chain or an auxiliary route still names it',
+                        children: saving === `remove:${t.name}` ? '…' : 'remove',
+                      }) }),
                     ],
                   }, t.name)
-                }),
-              }),
+                  }) }),
+                ] }) }),
               // ADD: one row beneath the entries, posting the whole definition in one intent. New
               // aliases show up in every dropdown automatically, because those read `aliases`.
               jsxs('div', {
@@ -2080,7 +2158,7 @@ function ConfigView({ data, onSave }) {
                     children: [
                       jsx('option', { value: '', style: optionStyle, children: 'billing…' }, '__add_billing'),
                       ...billingClasses.map((b, bi) =>
-                        jsx('option', { value: String(bi), style: optionStyle, children: humanLabel(b) }, b)),
+                        jsx('option', { value: String(bi), style: optionStyle, children: tagLabel(b) }, b)),
                     ],
                   }),
                   jsxs('label', { style: { display: 'inline-flex', alignItems: 'center', gap: '4px', fontSize: '11px', color: C.muted }, children: [
@@ -2122,15 +2200,16 @@ function ConfigView({ data, onSave }) {
             ] }),
       }),
 
-      // ONE horizontal chain box for role routing, plus the auxiliary routes behind a divider.
+      // Role routing: the role ROWS flow two per line, each row still reading left to right.
       //
       // A fallback chain is directional: primary -> secondary -> tertiary. Stacking the selects
-      // vertically made the reader reconstruct the order; the chain now runs left to right inside a
-      // single box, with an arrow between each hop, and the roles flow horizontally so the box reads
-      // as one chain rather than six unrelated form rows.
+      // vertically made the reader reconstruct the order, so each chain runs left to right with an
+      // arrow between hops. Six full-width rows left half of every line empty and each chain looked
+      // like a wide form, so the rows sit in a two-column grid — one chain per cell. Only the
+      // routing rows are two wide; the alias table above stays one row per alias.
       jsx(Card, {
         title: 'Routing',
-        desc: 'The judge alias sits above the role chains. One chain per role, left to right: primary, then two fallbacks. Auxiliary routes sit below the divider and are chosen by alias name.',
+        desc: 'The judge alias sits above the role chains. One chain per role, two per line, reading left to right: primary, then two fallbacks. Auxiliary routes have their own box below, chosen by alias name.',
         children: jsxs('div', { style: { display: 'flex', flexDirection: 'column', gap: '14px' }, children: [
           // THE JUDGE. One alias, one control: the release/plan judge is a model call in the judge
           // role, resolved from the alias table at call time, and it is never dispatched as a
@@ -2162,9 +2241,10 @@ function ConfigView({ data, onSave }) {
           }),
           jsx('div', {
             'data-orch-chain': 'roles',
+            'data-orch-chain-grid': 'two',
             style: { border: `1px solid ${C.border}`, borderRadius: '8px', padding: '12px',
-              display: 'flex', flexDirection: 'row', flexWrap: 'wrap', gap: '10px',
-              alignItems: 'flex-start' },
+              display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '10px',
+              alignItems: 'stretch' },
             children: chainRoles.map((role) => {
               const current = chainFor(role)
               const dft = draft[`chain:${role}`]
@@ -2180,13 +2260,14 @@ function ConfigView({ data, onSave }) {
               const hops = []
               CHAIN_SLOTS.forEach((slot, i) => {
                 hops.push(jsxs('div', {
-                  style: { display: 'flex', flexDirection: 'column', gap: '2px', minWidth: 0 },
+                  style: { display: 'flex', flexDirection: 'column', gap: '2px', minWidth: 0,
+                    flex: '1 1 88px' },
                   children: [
                     jsx('span', { style: hopLabel, children: slot }),
                     jsx('select', {
                       value: slots[i],
                       onChange: (e) => onSlot(i, e.target.value),
-                      style: { ...selectStyle, minWidth: '96px' },
+                      style: { ...selectStyle, minWidth: '88px', maxWidth: '100%' },
                       children: [
                         jsx('option', { value: '', style: optionStyle,
                           children: i === 0 ? '— none —' : '— no fallback —' }, '__none'),
@@ -2229,16 +2310,22 @@ function ConfigView({ data, onSave }) {
               }, role)
             }),
           }),
+        ] }),
+      }),
 
-          // ---- auxiliary routes: same page section, behind a visible divider ----
-          jsxs('div', {
-            style: { borderTop: `1px solid ${C.border}`, paddingTop: '12px',
-              display: 'flex', flexDirection: 'column', gap: '8px' },
-            children: [
-              jsx('div', { style: S.statLabel, children: 'Auxiliary routes' }),
-              jsx('div', { style: { fontSize: '10px', color: C.muted, lineHeight: 1.5 },
-                children: 'Single-shot calls made outside delegation, chosen by alias: first choice, then two fallbacks. Approval only runs on an approved alias — the router refuses any other alias for that task, whatever is set here. The judge is chosen above, not here: its alias is called directly, with a fixed fallback task only if the host refuses the provider override.' }),
-              ...(data?.aux_routes || [])
+      // AUXILIARY ROUTES get their own card and their own bordered box — the same card + heading
+      // + border treatment the role routing box has, so the two kinds of route read as peers
+      // instead of one section with a stray tail behind a bare divider. Chosen BY ALIAS: first
+      // choice, then two fallbacks, one task per cell in the same two-wide grid the role chains use.
+      jsx(Card, {
+        title: 'Auxiliary routes',
+        desc: 'Single-shot calls made outside delegation, chosen by alias: first choice, then two fallbacks. Approval only runs on an approved alias — the router refuses any other alias for that task, whatever is set here. The judge is chosen above, not here: its alias is called directly, with a fixed fallback task only if the host refuses the provider override.',
+        children: jsxs('div', {
+          'data-orch-aux-box': 'one',
+          style: { border: `1px solid ${C.border}`, borderRadius: '8px', padding: '12px',
+            display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '10px' },
+          children: [
+            ...(data?.aux_routes || [])
                 // NO judge rows here. The judge is ONE setting, `judge_alias`, controlled above;
                 // the call path resolves that alias and passes it explicitly, so a second chain
                 // would be overridden and would read as a duplicate of the same decision. The
@@ -2259,14 +2346,15 @@ function ConfigView({ data, onSave }) {
                   const hops = []
                   CHAIN_SLOTS.forEach((slot, i) => {
                     hops.push(jsxs('div', {
-                      style: { display: 'flex', flexDirection: 'column', gap: '2px', minWidth: 0 },
+                      style: { display: 'flex', flexDirection: 'column', gap: '2px', minWidth: 0,
+                        flex: '1 1 88px' },
                       children: [
                         jsx('span', { style: { fontSize: '9px', color: C.muted,
                           textTransform: 'uppercase', letterSpacing: '0.05em' }, children: slot }),
                         jsx('select', {
                           value: slots[i],
                           onChange: (e) => onSlot(i, e.target.value),
-                          style: { ...selectStyle, minWidth: '96px' },
+                          style: { ...selectStyle, minWidth: '88px', maxWidth: '100%' },
                           children: [
                             jsx('option', { value: '', style: optionStyle,
                               children: i === 0 ? '— none —' : '— no fallback —' }, '__none'),
@@ -2304,9 +2392,8 @@ function ConfigView({ data, onSave }) {
                     ],
                   }, a.task)
                 }),
-            ],
-          }),
-        ] }),
+          ],
+        }),
       }),
 
       jsx(Card, {
@@ -2333,6 +2420,43 @@ function ConfigView({ data, onSave }) {
             jsx('details', { style: { border: `1px solid ${C.border}`, borderRadius: '6px', padding: '8px 10px' }, children: [
               jsx('summary', { style: { cursor: 'pointer', fontWeight: 600, fontSize: '12px' }, children: 'Advanced settings' }),
               jsxs('div', { style: { display: 'flex', flexDirection: 'column', gap: '16px', marginTop: '12px' }, children: [
+
+            // --- category failure thresholds ---
+            // One row per category the payload REPORTS. A config without `failure_thresholds`
+            // renders nothing here: a threshold control for a key the writer does not read would be
+            // a knob that changes no behaviour.
+            thresholdCategories.length > 0 && jsxs('div', {
+              'data-orch-thresholds': 'categories',
+              children: [
+                jsx('div', { style: { ...S.statLabel, marginBottom: '6px' }, children: 'Category failure thresholds' }),
+                jsx('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px' },
+                  children: thresholdCategories.map((cat) => {
+                    const cur = Number(thresholds[cat])
+                    return jsxs('div', {
+                      style: { display: 'flex', alignItems: 'center', gap: '8px' },
+                      children: [
+                        jsx('span', { style: { ...S.mono, width: '180px', flexShrink: 0, fontSize: '11px' },
+                          children: tagLabel(cat) }),
+                        jsx('input', {
+                          type: 'number', min: 1, max: 20,
+                          value: draft[`threshold:${cat}`] ?? cur,
+                          onChange: (e) => setDraft((d) => ({ ...d, [`threshold:${cat}`]: e.target.value })),
+                          style: fieldStyle,
+                        }),
+                        jsx('button', {
+                          disabled: saving === `threshold:${cat}`,
+                          onClick: () => save('category_threshold',
+                                             { category: cat, count: Number(draft[`threshold:${cat}`] ?? cur) },
+                                             `${cat} threshold`, `threshold:${cat}`),
+                          style: { ...S.tab(false), border: `1px solid ${C.border}`, opacity: saving ? 0.5 : 1 },
+                          children: saving === `threshold:${cat}` ? '…' : 'save',
+                        }),
+                        jsx('span', { style: { fontSize: '10px', color: C.muted }, children: 'consecutive failures' }),
+                      ],
+                    }, cat)
+                  }) }),
+              ],
+            }),
 
             // --- escalation thresholds ---
             jsxs('div', {
@@ -2364,7 +2488,8 @@ function ConfigView({ data, onSave }) {
               ],
             }),
 
-            // Auxiliary routes moved into the Routing card above, chosen by alias.
+            // Auxiliary routes live in their OWN card above the Editing card (they were trailing
+            // inside the Routing card behind a divider), chosen by alias.
 
             // --- routing & guardrails (collapsed) ---
             jsxs('div', {

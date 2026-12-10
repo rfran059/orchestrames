@@ -3336,7 +3336,7 @@ class TestOrchestratePluginV2(unittest.TestCase):
             )
             ctx_off = rt.on_pre_llm_call(conversation_id="c_off", user_message="read the repo")["context"]
             self.assertIn("Local Basalt: OFFLINE", ctx_off)
-            self.assertIn("skip local", ctx_off)
+            self.assertIn("skip the local rung", ctx_off)
             self.assertTrue(logged[-1]["basalt_offline_reroute"])
         finally:
             try:
@@ -5876,7 +5876,10 @@ class ConfigRenderHarnessTests(unittest.TestCase):
         repo = pathlib.Path(__file__).resolve().parent.parent
         plugin = repo / "desktop" / "plugin.js"
         original = plugin.read_text(encoding="utf-8")
-        anchor = "children: 'Auxiliary routes' }),"
+        # The probe anchors on a control that lives in the REAL tree, so injecting a node into the
+        # array it sits in must move the rendered button count. `Auxiliary routes` used to be this
+        # anchor; it is now a Card title, so the anchor follows the add-alias label instead.
+        anchor = "children: 'add alias' }),"
         if anchor not in original:
             self.skipTest("anchor text moved; update this probe")
 

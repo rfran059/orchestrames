@@ -126,6 +126,29 @@ class VisionRehomeAccountingTests(unittest.TestCase):
         self.assertEqual(quota.calls, [("reserve", "qwen4")],
                          f"a kept dispatch must be metered exactly once with no release: calls={quota.calls}")
 
+    def test_a_double_overflow_refuses_instead_of_dispatching_an_image_text_only(self) -> None:
+        """Every vision-capable alias exhausted: REFUSE, do not settle on the text-only overflow.
+
+        One repair is not enough — re-reserving the vision destination can overflow AGAIN onto a
+        text-only alias, and dispatching that hands the child an image it never receives.
+        """
+        from orchestrate.delegation import DelegationRouteError
+
+        cfg = {**CONFIG,
+               "free_alias_monthly_cap": {"qwen4": 100, "beam": 100, "deepseek": 100}}
+        quota = _RecordingQuotaStore({"qwen4", "deepseek"})
+        provider = OrchestrateDelegationProvider(health=BasaltHealthMonitor(), quota=quota)
+        with self.assertRaises(DelegationRouteError):
+            provider.route_task(
+                {"goal": "inspect this image", "conversation_id": "c-vis-double",
+                 "lane": "standard", "vision_required": True, "alias": "qwen4"},
+                cfg,
+            )
+        self.assertEqual(quota.used("beam"), 0,
+                         f"the abandoned overflow alias stayed charged: calls={quota.calls}")
+        self.assertEqual(quota.used("deepseek"), 0,
+                         f"the refused destination must not stay metered: calls={quota.calls}")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -58,6 +58,114 @@ ROLE_NAMES: tuple[str, ...] = ("scout", "worker", "coder", "thinker", "specialis
 #: Hops a chain may hold: primary, secondary, tertiary.
 CHAIN_SLOTS: int = 3
 
+# ------------------------------------------------------------------------- routing categories
+#: The three routing categories, in ASCENT order: work starts at `local` and escalates upward.
+#: Mirrored from `settings.CATEGORIES` (duplicated for the same standalone-load reason as the
+#: constants above). A category is a designation on the alias ENTRY — never a model or provider
+#: name — so a vendor rename cannot change a rung or its threshold.
+ALIAS_CATEGORIES: tuple[str, ...] = ("local", "supplemental", "main")
+
+#: Per-category failure thresholds that apply when the config does not state one. Mirrors
+#: `settings.DEFAULT_FAILURE_THRESHOLDS`; the escalation banner and the runtime counters share these.
+DEFAULT_FAILURE_THRESHOLDS: dict[str, int] = {"local": 2, "supplemental": 2, "main": 2}
+
+#: The category the SHIPPED alias table assigns, keyed by the alias NAME only so a config that has
+#: not yet been rewritten still renders the rung its entry would get by default. This is a migration
+#: view of the default table, not a routing rule: every resolver prefers `category` on the entry.
+DEFAULT_ALIAS_CATEGORIES: dict[str, str] = {
+    "qwen4": "local",
+    "swift": "local",
+    "flint": "supplemental",
+    "solar": "supplemental",
+    "beam": "supplemental",
+    "deepseek": "main",
+    "sol": "main",
+}
+
+#: The shipped PROVIDER of each of those aliases. An entry that reuses a shipped name but points at a
+#: different provider is a different route and must not inherit the shipped rung (a hosted alias
+#: called `qwen4` would otherwise masquerade as the local rig).
+DEFAULT_ALIAS_PROVIDERS: dict[str, str] = {
+    "qwen4": "custom:basalt",
+    "swift": "custom:basalt",
+    "flint": "commandcode",
+    "solar": "nous",
+    "beam": "commandcode",
+    "deepseek": "commandcode",
+    "sol": "openai-codex",
+}
+
+
+def normalize_category(value: Any, default: str = "") -> str:
+    """Map a configured category onto a known one, or "" when it is not one.
+
+    An unknown value is NOT coerced: a typo in `category: mian` must stay visible (the entry renders
+    unclassified and the validator refuses it) rather than silently promoting work to `main`.
+    """
+    cat = str(value or "").strip().lower()
+    if cat in ALIAS_CATEGORIES:
+        return cat
+    return default
+
+
+def alias_category(entry: Any) -> str:
+    """The category an alias ENTRY declares, falling back to the shipped table for an old config."""
+    if not isinstance(entry, dict):
+        return ""
+    declared = normalize_category(entry.get("category"))
+    if declared:
+        return declared
+    name = str(entry.get("name") or "").strip().lower()
+    shipped = DEFAULT_ALIAS_CATEGORIES.get(name, "")
+    provider = str(entry.get("provider") or "").strip().lower()
+    shipped_provider = DEFAULT_ALIAS_PROVIDERS.get(name, "")
+    if shipped and provider and shipped_provider and provider != shipped_provider:
+        # Same name, different endpoint: a different route. Inheriting the shipped rung here would let
+        # a hosted alias called `qwen4` claim the local category.
+        return ""
+    return normalize_category(shipped)
+
+
+def coerce_threshold(value: Any) -> int:
+    """One failure threshold: a positive int, or 0 when the value is unusable."""
+    try:
+        return max(1, int(value))
+    except (TypeError, ValueError):
+        return 0
+
+
+#: Legacy escalation keys, folded into the category they governed. `local_fail_threshold` governed the
+#: local rung, `deepseek_fail_threshold` governed the paid primary. Kept readable so an operator's
+#: existing config keeps its behaviour; every new write goes to `failure_thresholds`.
+LEGACY_THRESHOLD_KEYS: dict[str, str] = {
+    "local_fail_threshold": "local",
+    "deepseek_fail_threshold": "main",
+}
+
+
+def _failure_thresholds(block: Any) -> dict[str, int]:
+    """The per-category failure thresholds in force, resolved to all three categories.
+
+    Precedence, highest first: the top-level `failure_thresholds` mapping, the legacy
+    `escalation.*_fail_threshold` pair, then the shipped default. A category with no value renders
+    its effective number so the UI never shows a blank where routing has a real answer.
+    """
+    backend = block if isinstance(block, Mapping) else {}
+    out = dict(DEFAULT_FAILURE_THRESHOLDS)
+    legacy = backend.get("escalation")
+    if isinstance(legacy, Mapping):
+        for key, category in LEGACY_THRESHOLD_KEYS.items():
+            n = coerce_threshold(legacy.get(key))
+            if n:
+                out[category] = n
+    explicit = backend.get("failure_thresholds")
+    if isinstance(explicit, Mapping):
+        for category in ALIAS_CATEGORIES:
+            n = coerce_threshold(explicit.get(category))
+            if n:
+                out[category] = n
+    return out
+
 # --- thinking vocabulary (mirrored from `settings`; drift-guarded by the same test) -----------
 # The HOST honours ONE shape for this: a delegation route's `reasoning_effort`, validated with
 # `parse_reasoning_effort` and preferred over `delegation.reasoning_effort` and the parent's level.
@@ -229,6 +337,11 @@ SETTINGS_WRITE_INTENT = {
         # alias table at call time, so swapping it is a config change; without this intent the
         # control would exist in the UI and the write would be refused as "not editable".
         "judge_alias",
+        # The three routing CATEGORIES. A category is a designation on the alias ENTRY, never a model
+        # or provider name: any alias may be put in any category, and several may share one. The
+        # threshold that governs a rung is per-category, so a vendor rename never moves a threshold.
+        "alias_category",
+        "category_threshold",
         "escalation",
         "telemetry.escalation_ladder",
         # --- routing / probe -------------------------------------------------
@@ -862,6 +975,10 @@ def read_settings() -> dict[str, Any]:
             "name": name,
             "model": str(t.get("model") or ""),
             "provider": str(t.get("provider") or ""),
+            # The rung this entry belongs to. Designation, not identity: the Config UI moves an alias
+            # between categories by writing this field, and every threshold/escalation decision reads
+            # it (never the model or provider string).
+            "category": alias_category(t),
             "context_length": t.get("context_length"),
             # R23: vision is NOT a headline per-alias column. The capability claim survives as
             # underlying data (`trust_supports_vision`) so the override + health checks keep
@@ -1046,6 +1163,10 @@ def read_settings() -> dict[str, Any]:
         "escalation_ladder": (backend.get("telemetry") or {}).get("escalation_ladder")
         or DEFAULT_LADDER,
         "escalation": backend.get("escalation") or {},
+        # The three routing categories, in ASCENT order, and the threshold that governs each one.
+        # The UI builds its rung editor and threshold inputs from THESE keys rather than from names.
+        "categories": list(ALIAS_CATEGORIES),
+        "failure_thresholds": _failure_thresholds(backend),
         "max_parallel_subagents": backend.get("max_parallel_subagents"),
         # The alias list already carries the judge: a real file entry when one exists, otherwise the
         # shipped default seeded above for display.
@@ -2163,6 +2284,17 @@ def apply_setting(key: str, value: Any,
                 _opts = thinking_options(provider, model)
                 if add_thinking not in _opts:
                     return _thinking_refusal(name, add_thinking, _opts, provider, model)
+            # The rung this alias joins. Optional here because the Config UI sends it separately via
+            # `alias_category`; an entry created WITHOUT one stays unclassified rather than being
+            # silently promoted into a rung that then routes work to it.
+            add_category = ""
+            if value.get("category") not in (None, ""):
+                add_category = normalize_category(value.get("category"))
+                if not add_category:
+                    return {"ok": False,
+                            "error": (f"unknown category {value.get('category')!r}; "
+                                      f"use one of: {', '.join(ALIAS_CATEGORIES)}"),
+                            "categories": list(ALIAS_CATEGORIES)}
             block_alias_key = "aliases" if isinstance(block.get("aliases"), list) and block.get("aliases") \
                 else ("tiers" if isinstance(block.get("tiers"), list) and block.get("tiers") else "aliases")
             aliases = list(block.get(block_alias_key) or [])
@@ -2189,6 +2321,8 @@ def apply_setting(key: str, value: Any,
                 entry["trust_supports_vision"] = add_vision
             if add_thinking:
                 entry["reasoning_effort"] = add_thinking
+            if add_category:
+                entry["category"] = add_category
             aliases.append(entry)
             block[block_alias_key] = aliases
             alias_model_meta["served_from"] = served_from if "basalt" in provider.lower() else "none"
@@ -2257,6 +2391,22 @@ def apply_setting(key: str, value: Any,
                                   f"{', '.join(sorted(set(refs)))}"),
                         "referenced_by": sorted(set(refs))}
             removed = next((dict(t) for t in aliases if str(t.get("name")) == name), {})
+            # Removing the LAST member of a category would leave a rung with nothing to route to, and
+            # escalation walks the rungs in order: the climb would have a hole in it. The judge is
+            # exempt — it holds a nominal category but is single-shot, never a rung member.
+            _removed_category = alias_category(removed)
+            _single_shot = bool(removed.get("single_shot")) or (
+                str(block.get("judge_alias") or _default_judge_entry()["name"]) == name)
+            if _removed_category and not _single_shot:
+                _peers = [t for t in aliases
+                          if str(t.get("name")) != name and alias_category(t) == _removed_category]
+                if not _peers:
+                    return {"ok": False,
+                            "error": (f"refusing to remove {name!r}: it is the last alias in the "
+                                      f"{_removed_category!r} category, and every rung must keep at "
+                                      "least one alias. Add or re-designate another alias first."),
+                            "category": _removed_category,
+                            "categories": list(ALIAS_CATEGORIES)}
             block[block_alias_key] = [t for t in aliases if str(t.get("name")) != name]
             # The disable list and the free-alias quota KEY off the alias name. Left behind, a stale
             # disable would resurrect on a re-add (the name comes back switched off) and a stale cap
@@ -2595,15 +2745,90 @@ def apply_setting(key: str, value: Any,
                 changed[alias_name] = count
             block[block_alias_key] = aliases_list
 
+        elif key == "alias_category":
+            # DESIGNATE an alias into a rung. One intent for {alias, category} (the UI shape) and for
+            # {alias: category} maps. The category is a field on the ENTRY, so it moves with a rename;
+            # the only refusal here is a value that is not one of the three categories.
+            if not isinstance(value, Mapping):
+                return {"ok": False, "error": "alias_category must be {alias, category}"}
+            if "alias" in value or "name" in value or "category" in value:
+                pairs = {str(value.get("alias") or value.get("name") or "").strip(): value.get("category")}
+            else:
+                pairs = {str(k).strip(): v for k, v in value.items()}
+            block_alias_key = "aliases" if isinstance(block.get("aliases"), list) and block.get("aliases") \
+                else ("tiers" if isinstance(block.get("tiers"), list) and block.get("tiers") else "aliases")
+            aliases = list(block.get(block_alias_key) or [])
+            by_alias = {str(t.get("name")): i for i, t in enumerate(aliases)}
+            moved: dict[str, Any] = {}
+            # All-or-nothing, like every other multi-alias write: validate FIRST, then apply.
+            for alias_name, raw_cat in pairs.items():
+                if alias_name not in by_alias:
+                    return {"ok": False, "error": f"unknown alias {alias_name!r}",
+                            "configured": sorted(by_alias)}
+                category = normalize_category(raw_cat)
+                if not category:
+                    return {"ok": False,
+                            "error": (f"unknown category {raw_cat!r} for alias {alias_name!r}; "
+                                      f"use one of: {', '.join(ALIAS_CATEGORIES)}"),
+                            "categories": list(ALIAS_CATEGORIES)}
+                moved[alias_name] = (by_alias[alias_name], category)
+            for alias_name, (idx, category) in moved.items():
+                aliases[idx] = {**aliases[idx], "category": category}
+            block[block_alias_key] = aliases
+            for alias_name, (_idx, category) in moved.items():
+                _alias_ops.setdefault("alias_category", {}).setdefault("moves", []).append(
+                    {"alias": alias_name, "category": category})
+            if len(moved) == 1:
+                _only, (_i, _cat) = next(iter(moved.items()))
+                _alias_ops.setdefault("alias_category", {}).update({"alias": _only, "category": _cat})
+
+        elif key == "category_threshold":
+            # The failure threshold that governs ONE rung. {category, count} is the shape the Config UI
+            # sends; a {category: count} map is accepted too. Replaces the two legacy vendor-named
+            # keys (`local_fail_threshold`, `deepseek_fail_threshold`) as the write path.
+            if not isinstance(value, Mapping):
+                return {"ok": False, "error": "category_threshold must be {category, count}"}
+            if "category" in value or "count" in value:
+                pairs = {str(value.get("category") or "").strip(): value.get("count")}
+            else:
+                pairs = {str(k).strip(): v for k, v in value.items()}
+            if not pairs:
+                return {"ok": False, "error": "category_threshold needs a category and a count"}
+            thresholds = _failure_thresholds(block)
+            for raw_cat, raw_n in pairs.items():
+                category = normalize_category(raw_cat)
+                if not category:
+                    return {"ok": False,
+                            "error": (f"unknown category {raw_cat!r}; "
+                                      f"use one of: {', '.join(ALIAS_CATEGORIES)}"),
+                            "categories": list(ALIAS_CATEGORIES)}
+                try:
+                    n = int(raw_n)
+                except (TypeError, ValueError):
+                    return {"ok": False, "error": f"threshold for {category!r} must be an integer"}
+                # 0 would mean "escalate on the first failure" is off, which silently disables it.
+                if not 1 <= n <= 20:
+                    return {"ok": False,
+                            "error": f"threshold for {category!r} must be 1-20 consecutive failures"}
+                thresholds[category] = n
+            block["failure_thresholds"] = thresholds
+            # Drop the superseded shape so the file has ONE answer if both are ever read.
+            block.pop("escalation", None)
+            _alias_ops.setdefault("category_threshold", {}).update(
+                {"thresholds": dict(thresholds)})
+
         elif key == "escalation":
+            # LEGACY intent. It used to carry vendor-named keys; the categories they actually governed
+            # are `local` and `main`, so the write is folded into `failure_thresholds` and the old block
+            # is dropped. Kept advertised so an older UI keeps working rather than silently failing.
             if not isinstance(value, Mapping):
                 return {"ok": False, "error": "escalation must be an object {setting: int}"}
-            allowed = {"local_fail_threshold", "deepseek_fail_threshold"}
-            merged = dict(block.get("escalation") or {})
+            thresholds = _failure_thresholds(block)
             for name, raw_v in value.items():
-                if str(name) not in allowed:
+                category = LEGACY_THRESHOLD_KEYS.get(str(name)) or normalize_category(name)
+                if not category:
                     return {"ok": False, "error": f"unknown escalation key {name!r}",
-                            "valid_keys": sorted(allowed)}
+                            "valid_keys": sorted(LEGACY_THRESHOLD_KEYS)}
                 try:
                     n = int(raw_v)
                 except (TypeError, ValueError):
@@ -2611,8 +2836,9 @@ def apply_setting(key: str, value: Any,
                 # 0 would mean "escalate on the first failure" is off, which silently disables it.
                 if not 1 <= n <= 20:
                     return {"ok": False, "error": f"{name} must be 1-20 consecutive failures"}
-                merged[str(name)] = n
-            block[key] = merged
+                thresholds[category] = n
+            block["failure_thresholds"] = thresholds
+            block.pop("escalation", None)
 
         elif key == "telemetry.escalation_ladder":
             if not isinstance(value, (list, tuple)):
@@ -3579,7 +3805,8 @@ def _health(settings: Mapping[str, Any], budget: Mapping[str, Any],
         not leaked, ("leaked: " + ", ".join(leaked[:3])) if leaked else "none observed",
         why=("An image was sent to a model that cannot read it, so the child received no image and "
              "answered without the visual context it was given."),
-        fix="A vision-reroute guard failed. Check VISION_CAPABLE_ALIASES and the alias's supports_vision flag.")
+        fix=("A vision-reroute guard failed. Check each alias entry's `supports_vision` claim and its "
+             "`category`: a vision task moves toward a category whose alias declares the capability."))
 
     # 3. Reservations never exceed the cap, measured over each alias's OWN window.
     used_map = _alias_used_now(budget, settings)

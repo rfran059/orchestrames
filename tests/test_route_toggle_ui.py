@@ -32,16 +32,16 @@ class RouteToggleUiTests(unittest.TestCase):
         cls.src = PLUGIN.read_text(encoding="utf-8", errors="replace")
 
     def test_toggle_control_exists_for_every_route_row(self) -> None:
-        self.assertGreaterEqual(self.html.count("Enabled") + self.html.count("Disabled"),
+        self.assertGreaterEqual(self.html.count("enabled") + self.html.count("disabled"),
                                 6,
                                 "expected one toggle per route row")
         self.assertIn("route_disable", self.src)
 
     def test_disabled_alias_renders_disabled_state(self) -> None:
-        self.assertIn("Disabled", self.html, "disabled alias did not render as disabled")
+        self.assertIn(">disabled<", self.html, "disabled alias did not render as disabled")
 
     def test_enabled_alias_does_not_render_disabled(self) -> None:
-        self.assertIn("Enabled", self.html, "enabled alias did not render as enabled")
+        self.assertIn(">enabled<", self.html, "enabled alias did not render as enabled")
 
     def test_click_sends_exact_route_disable_payload(self) -> None:
         self.assertIn("save('route_disable'", self.src)
@@ -57,8 +57,10 @@ class RouteToggleUiTests(unittest.TestCase):
                          "unexpected snake_case token(s): " + str(sorted(unexpected)))
 
     def test_toggle_uses_human_label(self) -> None:
-        self.assertIn("humanLabel('disabled')", self.src)
-        self.assertIn("humanLabel('enabled')", self.src)
+        # The state word is a TAG, so it goes through the lowercase helper; `humanLabel` alone would
+        # render `Enabled`, which is the capitalisation the operator asked to remove.
+        self.assertIn("tagLabel('disabled')", self.src)
+        self.assertIn("tagLabel('enabled')", self.src)
 
 
 if __name__ == "__main__":

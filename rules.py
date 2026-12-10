@@ -685,7 +685,7 @@ def _local_window_label(settings: Any) -> str:
     live value when known, the largest of them, and falls back to the configured number otherwise.
     """
     live = []
-    for name in (settings.basalt_alias_names() or []):
+    for name in (settings.local_alias_names() or []):
         ctx, _src = settings.effective_context_length(name)
         if ctx:
             live.append(int(ctx))
@@ -753,10 +753,14 @@ def build_turn_context(
         # whether it can afford a fan-out, and a slash form reads like a file path at a glance.
         return f"{count} {unit} per {window}"
 
-    flint_cap = int((settings.free_alias_monthly_cap or {}).get("flint", 0) or 0)
-    flint_cap_label = _cap_label("flint", flint_cap) if flint_cap > 0 else "no plugin cap"
-    beam_cap = int((settings.free_alias_monthly_cap or {}).get("beam", 0) or 0)
-    beam_cap_label = _cap_label("beam", beam_cap) if beam_cap > 0 else "no plugin cap"
+    # ONE label for the whole supplemental rung, read from the configured caps rather than from two
+    # named aliases: the rung is whatever the operator designated, and each member states its own cap.
+    supplemental_cap_label = ", ".join(
+        f"{alias} {_cap_label(alias, int(count or 0))}"
+        for alias, count in (settings.free_alias_monthly_cap or {}).items()
+        if int(count or 0) > 0
+        and str(alias) in set(settings.aliases_in_category("supplemental"))
+    ) or "no plugin cap"
 
     basalt_online = True if basalt_probe is None else basalt_probe.online
     if basalt_online:
@@ -765,8 +769,7 @@ def build_turn_context(
         # reports nothing until the first prompt. A single hardcoded slot count was wrong in both
         # directions — it forbid parallelism the rig had, and it implied a fixed ceiling that the
         # live probe actually decides.
-        local_aliases = [str(t.get("name")) for t in (settings.aliases or [])
-                         if "basalt" in str(t.get("provider") or "").lower()]
+        local_aliases = settings.local_alias_names()
         shapes = []
         for name in local_aliases or ["qwen4"]:
             ch, _src = settings.effective_channels(name)
@@ -775,7 +778,7 @@ def build_turn_context(
         # this figure; a re-provision changes it (measured here: 262,144 -> 524,288) and a banner that
         # quotes the stale value tells the operator to plan for half the context they have.
         window_parts: list[str] = []
-        for name in settings.basalt_alias_names():
+        for name in settings.local_alias_names():
             ctx, src = settings.effective_context_length(name)
             if ctx:
                 window_parts.append(f"{name}={ctx // 1024}k" + ("" if src == "endpoint" else "*"))
@@ -790,11 +793,17 @@ def build_turn_context(
     else:
         local_line = (
             f"Local Basalt: OFFLINE ({settings.basalt_health_url} not responding) — "
-            f"skip local; by DEFAULT Basalt's work (read-only research, mapped edits) runs on free "
-            "Flint (`scout`/`worker`/`coder`, 262k) — an ALTERNATIVE to qwen4 at the same intelligence "
-            "class. Beam (`thinker`, 1M) is reserved for long-context synthesis and multi-file reasoning. "
+            "skip the local rung; by DEFAULT its work (read-only research, mapped edits) runs on the "
+            "`supplemental` rung, whose aliases are capped but free — an ALTERNATIVE at the same "
+            "intelligence class. The `main` rung (long-context synthesis, multi-file reasoning) is "
+            "unaffected. "
             "Check /orchestrate probe for the routes actually in force; `offline_role_aliases` can override."
         )
+
+    _local_names = ", ".join(settings.local_alias_names()) or "none designated"
+    _supp_names = ", ".join(settings.aliases_in_category("supplemental")) or "none designated"
+    _main_names = ", ".join(settings.aliases_in_category("main")) or "none designated"
+    _vision_names = ", ".join(settings.vision_capable_aliases()) or "none declared"
 
     lines: list[str] = [
         "[orchestrate mode ON]",
@@ -806,32 +815,28 @@ def build_turn_context(
         local_line,
         (
             f"Ladder (<= {cap} parallel subagents), low intelligence first: "
-            f"local ({', '.join(settings.basalt_alias_names()) or 'qwen4'}: scout/worker/coder — "
-            f"research, mapped edits, ordinary coding, Qwen-class, "
+            f"local ({_local_names}: scout/worker/coder — research, mapped edits, ordinary coding, "
             f"{_local_window_label(settings)}) -> "
-            "flint (NOT a rung: an ALTERNATIVE to qwen4 at the same intelligence class, used only "
-            f"when Basalt is offline or for light parallelism — 262k, free; plugin cap {flint_cap_label}, "
-            "counts API REQUESTS, and that counts every tool call a child makes, not every task "
-            "delegated; flint also carries a separate monthly provider allowance — a second, "
-            "independent limit) -> "
-            "beam (thinker ONLY: long-context synthesis, multi-file refactors, cross-module "
-            f"reasoning, 1M, free; plugin cap {beam_cap_label}, API REQUESTS per tool call) -> "
-            "deepseek (you + specialist/reviewer: hard thinking/vision/escalation, 1M) -> "
+            f"supplemental ({_supp_names}: the local rung's OVERFLOW, capped and free; used only when "
+            f"the local rung is offline or for light parallelism — plugin caps {supplemental_cap_label}, "
+            "counted in API REQUESTS, and that counts every tool call a child makes, not every task "
+            "delegated) -> "
+            f"main ({_main_names}: hard thinking, vision, escalations, long-context synthesis) -> "
             "the configured judge (judge_plan/judge_check only; this install routes to "
             f"{_judge_alias_label(settings)})."
         ),
         (
-            "IMAGES: flint and beam are text-only and cannot accept images. Any delegated task "
-            "that carries images (screenshots, diagrams, photos) must set vision_required=true; "
-            "it then runs on a vision-capable alias — local Basalt (qwen4/swift) when it is "
-            "up, otherwise deepseek. Inspect an image yourself with vision_analyze and pass the "
-            "findings as text when that is cheaper."
+            "IMAGES: a text-only alias cannot accept images and drops them silently. Any delegated "
+            "task that carries images (screenshots, diagrams, photos) must set vision_required=true; "
+            f"it then runs on an alias whose entry declares vision ({_vision_names}), preferring the "
+            "same category and then the next rung up. Inspect an image yourself with vision_analyze "
+            "and pass the findings as text when that is cheaper."
         ),
         (
-            "Lanes: quick (do directly) | standard (scout/worker -> coder/thinker -> proof -> DeepSeek reviewer) | "
-            "high (build/specialist -> proof -> DeepSeek reviewer -> judge_check BEFORE git commit/push; "
-            "judge_plan(gate=plan) is optional advisory review — it blocks no edits, but calling it voids "
-            "an outstanding release verdict)."
+            "Lanes: quick (do directly) | standard (scout/worker -> coder/thinker -> proof -> reviewer on "
+            "the main rung) | high (build/specialist -> proof -> main-rung reviewer -> judge_check BEFORE "
+            "git commit/push; judge_plan(gate=plan) is optional advisory review — it blocks no edits, "
+            "but calling it voids an outstanding release verdict)."
         ),
         (
             "ASKING THE USER: you hold the project picture, so when a decision is genuinely the user's "
@@ -912,15 +917,19 @@ def build_turn_context(
             "release verdict or by editing a file). Ask the user before another cycle."
         )
 
-    if fails >= settings.local_fail_threshold + settings.deepseek_fail_threshold:
+    # Per-CATEGORY thresholds, each independently configurable. Nothing here keys off a model name:
+    # `local` gates leaving the local rung, `main` (via `deadlock_fail_threshold`) gates declaring the
+    # whole ladder stuck.
+    if fails >= settings.deadlock_fail_threshold():
         lines.append(
             f"DEADLOCK ESCALATION ({fails} consecutive test/build failures): "
             "Call judge_plan(gate='deadlock') with the failing command, exact output, and attempts so far."
         )
-    elif fails >= settings.local_fail_threshold:
+    elif fails >= settings.failure_threshold_for("local"):
         lines.append(
             f"ESCALATION ({fails} consecutive test/build failures): "
-            "Stop retrying on local/Flint/Beam; delegate to agent_role=specialist (alias=deepseek) with exact error output and prior attempts."
+            "Stop retrying on the local and supplemental rungs; delegate to agent_role=specialist "
+            "(an alias in the `main` category) with exact error output and prior attempts."
         )
 
     # PRESCRIPTIVE, not descriptive. The ladder above names the aliases but never says when to spend
@@ -928,17 +937,18 @@ def build_turn_context(
     # was "very little tasks have been handed off to any subagents". This states the trigger.
     if not unlocked:
         lines.append(
-            "LOCAL FIRST: a `qwen4`/`swift` child is free and takes the same brief as `flint`. flint "
-            "is NOT a better alias — it is an ALTERNATIVE to qwen4 at the same intelligence class, "
-            "for exactly two cases: Basalt is offline, or light parallelism while the local rig is "
-            "already serving a request. Its plugin cap is " + flint_cap_label + ", and that counts every tool "
-            "call a child makes, not every task you delegate: one grep sweep can burn a hundred. "
-            "flint also carries a separate monthly provider allowance — a second, independent limit. "
+            "LOCAL FIRST: a local-rung child is free and takes the same brief as a supplemental one. "
+            "The supplemental rung is NOT a better alias — it is an ALTERNATIVE at the same "
+            "intelligence class, for exactly two cases: the local rung is offline, or light "
+            "parallelism while the local rig is already serving a request. Its plugin caps are "
+            + supplemental_cap_label + ", and each cap counts every tool call a child makes, not "
+            "every task you delegate: one grep sweep can burn a hundred. A supplemental alias may "
+            "also carry a separate provider allowance — a second, independent limit. "
             "Never make it the main routing. THIS IS ENFORCED, not advice: the router rewrites a "
-            "capped-alias selection to the local rig when Basalt is up and idle, and tags the route "
-            "`basalt-preferred`. The only reasons it will leave Basalt are Basalt offline, the one "
-            "slot already leased, an image the local model cannot take, an explicitly requested "
-            "alias, or an escalation of work that already failed locally."
+            "supplemental-rung selection to the local rung when it is up and idle, and tags the route "
+            "`basalt-preferred`. The only reasons it will leave the local rung are that rung being "
+            "offline, the one slot already leased, an image the local model cannot take, an "
+            "explicitly requested alias, or an escalation of work that already failed there."
         )
         lines.append(
             "DELEGATE BY DEFAULT: if the work needs >=3 sequential tool calls, touches >=2 files, or "

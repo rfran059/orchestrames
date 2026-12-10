@@ -93,29 +93,35 @@ const data =
     // `context_length` + `context_source:'endpoint'` so the Context column renders a LIVE number
     // (abbreviated, e.g. 524.3k). Without them the cell shows an em dash and the endpoint-rendering
     // regression test has nothing to look at.
-    aliases: [{name:'qwen4',provider:'custom:basalt',billing:'unmetered',
+    aliases: [{name:'qwen4',provider:'custom:basalt',billing:'unmetered',category:'local',
                context_length:524288,context_source:'endpoint',
                // The local rig ignores thinking: an EMPTY set must render n/a, not a dead button.
                thinking_options:[]},
-            {name:'swift',provider:'custom:basalt',billing:'unmetered',
+            {name:'swift',provider:'custom:basalt',billing:'unmetered',category:'local',
                context_length:262144,context_source:'endpoint',thinking_options:[]},
-            {name:'flint',provider:'commandcode',billing:'request_cap',
+            {name:'flint',provider:'commandcode',billing:'request_cap',category:'supplemental',
                context_length:262144,context_source:'endpoint',
                thinking:'medium',thinking_options:['off','low','medium','high']},
-            {name:'beam',provider:'commandcode',billing:'request_cap',disabled:true,
+            {name:'beam',provider:'commandcode',billing:'request_cap',disabled:true,category:'supplemental',
                context_length:1048576,context_source:'endpoint',
                thinking:'high',thinking_options:['off','low','medium','high']},
-            {name:'solar',provider:'nous',billing:'usage_cap',
+            {name:'solar',provider:'nous',billing:'usage_cap',category:'supplemental',
                context_length:524288,context_source:'endpoint',
                thinking:'low',thinking_options:['low','medium']},
-            {name:'deepseek',provider:'commandcode',billing:'metered',
+            {name:'deepseek',provider:'commandcode',billing:'metered',category:'main',
                context_length:1048576,context_source:'endpoint',
                thinking:'medium',thinking_options:['off','low','medium','high']},
-            {name:'sol',provider:'openai-codex',billing:'plan',
+            {name:'sol',provider:'openai-codex',billing:'plan',category:'main',
                context_length:1050000,context_source:'endpoint',
                thinking:'high',thinking_options:['low','medium','high']}],
     // The ordered set the billing control cycles. Raw tokens; the UI must render Human labels.
     billing_classes: ['unmetered','request_cap','usage_cap','metered','plan'],
+    // Per-category failure thresholds, as the writer publishes them. The Config page renders a
+    // control per REPORTED category and saves `category_threshold` — a fixture without this key
+    // could never exercise the control, and the degrade case (key absent) is covered by the unit
+    // test that renders a config with the key removed.
+    failure_thresholds: {local: 3, supplemental: 4, main: 2},
+
     // Ordered chains: primary, secondary, tertiary with null for an unused slot.
     role_chain: {
       scout: ['qwen4','flint',null], worker: ['qwen4','flint',null],
@@ -211,6 +217,15 @@ const data =
     {task:'title_generation',label:'Title generation',purpose:'Names a conversation.',provider:'auto',model:'<inherits main provider>',inherits:true,calls:7,last_model:'',configured:false}
   ]
 };
+
+// The category column and the per-category thresholds are BOTH optional: a config that predates
+// those keys carries neither. This flag renders that payload, so a test can prove the page shows
+// NO control (rather than only proving the control exists).
+if (process.env.ORCH_CONFIG_NO_CATEGORY) {
+  for (const a of (data.config.aliases || [])) delete a.category
+  delete data.config.failure_thresholds
+  delete data.config.category_classes
+}
 
 (async () => {
   let html;
