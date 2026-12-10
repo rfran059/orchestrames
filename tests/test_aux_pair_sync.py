@@ -157,5 +157,77 @@ class PersistedPairFollowsTheRoute(unittest.TestCase):
         self.assertEqual((row["provider"], row["model"]), _pair(self.path, "approval"))
 
 
+class RenameCannotLeaveAStaleAuxPair(unittest.TestCase):
+    """A rename is a show-stopper for an aux chain it cannot rewire, exactly like a disable.
+
+    `alias_rename` called `_sync_aux_pairs` but ignored `blocked`/`missing`, so it could succeed
+    while `auxiliary.<task>.{provider, model}` pointed at the pre-rename route (or at nothing).
+    The host reads that pair, not the chain, so the page and the host would disagree.
+    """
+
+    def _boot(self, payload: dict) -> None:
+        self._dir = Path(tempfile.mkdtemp(prefix="orch-rename-aux-"))
+        self._prev_home = os.environ.get("HERMES_HOME")
+        self.path = self._dir / "config.yaml"
+        self.path.write_text(yaml.safe_dump(payload, sort_keys=False), encoding="utf-8")
+        os.environ["HERMES_HOME"] = str(self._dir)
+
+    def tearDown(self) -> None:
+        prev: str | None = getattr(self, "_prev_home", None)
+        if prev is None:
+            os.environ.pop("HERMES_HOME", None)
+        else:
+            os.environ["HERMES_HOME"] = prev
+        shutil.rmtree(self._dir, ignore_errors=True)
+
+    def _orchestrate(self) -> dict:
+        return _cfg(self.path)["delegation"]["backends"]["orchestrate"]
+
+    def test_a_rename_moves_the_persisted_aux_pair(self) -> None:
+        self._boot({
+            "delegation": {"backends": {"orchestrate": {
+                "aliases": copy.deepcopy(_ALIASES),
+                "aux_chain": {"approval": ["deepseek", "flint"]},
+            }}},
+            # A stale pair proves the write actually moved it.
+            "auxiliary": {"approval": {"provider": "commandcode", "model": "stale/model"}},
+        })
+        res = agg.apply_setting("alias_rename", {"deepseek": "deepseek2"})
+        self.assertTrue(res.get("ok"), res)
+
+        block = self._orchestrate()
+        self.assertEqual(block["aux_chain"]["approval"], ["deepseek2", "flint"],
+                         "every chain reference must follow the rename")
+        self.assertEqual(_pair(self.path, "approval"), _alias_pair(self.path, "deepseek2"),
+                         "the HOST pair must name the renamed alias' provider/model")
+        self.assertNotEqual(_pair(self.path, "approval")[1], "stale/model")
+
+    def test_a_rename_that_would_leave_a_chain_unresolved_is_refused(self) -> None:
+        self._boot({
+            "delegation": {"backends": {"orchestrate": {
+                "aliases": [row for row in copy.deepcopy(_ALIASES)
+                            if row["name"] in ("qwen4", "flint")],
+                "aux_chain": {"judge_sol": ["flint"]},
+                # The chain's only hop is switched off. Renaming it keeps it disabled AND
+                # renames the hop, so no enabled hop remains and no pair can be persisted.
+                "disabled_aliases": ["flint"],
+            }}},
+            "auxiliary": {"judge_sol": {"provider": "commandcode",
+                                        "model": "recursive/flint-v1.1:free"}},
+        })
+        before = self.path.read_text(encoding="utf-8")
+
+        res = agg.apply_setting("alias_rename", {"flint": "flint2"})
+
+        self.assertFalse(res.get("ok"), "a rename that cannot rewire the chain must be refused")
+        self.assertIn("judge_sol", str(res.get("error")))
+        self.assertIn("no enabled hop", str(res.get("error")))
+        self.assertEqual(self.path.read_text(encoding="utf-8"), before,
+                         "a refused rename must not touch the file")
+        self.assertIn("flint", {row["name"] for row in self._orchestrate()["aliases"]},
+                      "the old alias must still exist")
+        self.assertNotIn("flint2", {row["name"] for row in self._orchestrate()["aliases"]})
+
+
 if __name__ == "__main__":
     unittest.main()

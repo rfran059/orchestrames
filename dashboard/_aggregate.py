@@ -1378,6 +1378,31 @@ def yaml_safe_dump(data: Any) -> str:
                           allow_unicode=True, width=1000)
 
 
+def _payload_dispatch_ids(payload: Mapping[str, Any]) -> list[str]:
+    """The exact dispatch ids an acknowledgement names, normalized and de-duplicated.
+
+    A COUNT is deliberately not accepted as an identifier: it cannot say WHICH dispatch the
+    operator approved, so it could close a loss they never saw. Ids are treated as opaque strings
+    (the child's own session id) and compared verbatim.
+    """
+    raw = payload.get("dispatch_ids")
+    if raw is None:
+        raw = payload.get("dispatch_id")
+    if isinstance(raw, str):
+        raw = [raw]
+    if not isinstance(raw, (list, tuple)):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        text = str(item or "").strip()
+        if not text or text.lower() in ("none", "null", "nan") or text in seen:
+            continue
+        seen.add(text)
+        out.append(text)
+    return out
+
+
 def apply_remedy(kind: str, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """Run one remediation offered by a failing health check.
 
@@ -1427,28 +1452,80 @@ def apply_remedy(kind: str, payload: Mapping[str, Any] | None = None) -> dict[st
 
     if kind == "reconcile_silent_dispatch":
         # The SAME join the check uses: a child that started its first turn and never reported
-        # back, by exact dispatch id. The old subtraction (routes - stops) acknowledged a number
-        # that corresponded to no dispatch, so the button closed gaps nobody could see and left
-        # real losses open.
+        # back, by exact dispatch id.
+        #
+        # The acknowledgement is BOUND TO THE DISPATCHES THE OPERATOR SAW. The action names the
+        # exact ids; this write revalidates EACH one against the pairing recomputed RIGHT NOW, so
+        # a stale action (its dispatch has since completed while a different one became overdue)
+        # closes nothing new and reports what changed. Persisting a count could not express that:
+        # a count of one would retire whichever loss happened to be open at write time.
         pairing = _pairing_module().pair_dispatches(rows)
-        silent = int(pairing.get("open_lost") or 0)
-        if silent == 0:
-            return {"ok": True, "did": "nothing to reconcile", "count": 0}
+        open_ids = [str(x) for x in (pairing.get("open_lost_ids") or []) if str(x).strip()]
+        requested = _payload_dispatch_ids(payload)
+        if not open_ids:
+            return {"ok": True, "did": "nothing to reconcile", "count": 0,
+                    "dispatch_ids": [], "refused": [], "still_overdue": []}
+        if not requested:
+            return {
+                "ok": False,
+                "error": ("reconcile_silent_dispatch needs the exact `dispatch_ids` the health "
+                          "check reported. A count cannot identify which dispatch is being "
+                          "acknowledged, so it could retire a loss the operator never saw."),
+                "open_dispatch_ids": open_ids,
+                "count": 0,
+            }
+        module = _pairing_module()
+        stop_ids = {module.dispatch_id(ev) for ev in rows
+                    if ev.get("event") == module.STOP_EVENT}
+        start_ids = {module.dispatch_id(ev) for ev in rows
+                     if ev.get("event") == module.START_EVENT}
+        overdue = set(open_ids)
+        ack = sorted(ident for ident in requested if ident in overdue)
+        refused: list[dict[str, str]] = []
+        for ident in requested:
+            if ident in overdue:
+                continue
+            if ident in stop_ids:
+                reason = "reported back since the gap was displayed"
+            elif ident in start_ids:
+                reason = "is not overdue (still in flight or already acknowledged)"
+            else:
+                reason = "was never a dispatched child in this ledger"
+            refused.append({"dispatch_id": ident, "reason": reason})
+        if not ack:
+            return {
+                "ok": False,
+                "error": ("none of the acknowledged dispatch ids is still overdue; the ledger "
+                          "changed since the gap was displayed, so nothing was acknowledged"),
+                "count": 0,
+                "dispatch_ids": [],
+                "refused": refused,
+                "still_overdue": sorted(overdue),
+            }
         stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         try:
             with ledger_path.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps({
                     "ts": stamp,
                     "event": "dispatch_reconciled",
-                    "silent_count": silent,
+                    # The exact ids, so this record identifies the dispatches it approved. No
+                    # `silent_count`: a count is what let an old acknowledgement close a new loss.
+                    "dispatch_ids": ack,
+                    "count": len(ack),
                     "reason": ("dispatches whose child started a turn and never reported back "
                                "(paired by exact dispatch id) were acknowledged as lost; the gap "
-                               "is closed so it is not silently retried"),
+                               "is closed for these ids only"),
                 }) + "\n")
         except OSError as exc:
             return {"ok": False, "error": f"cannot append to ledger: {exc}"}
-        return {"ok": True, "did": "acknowledged the dispatches that never reported back",
-                "count": silent}
+        return {
+            "ok": True,
+            "did": "acknowledged the dispatches that never reported back",
+            "count": len(ack),
+            "dispatch_ids": ack,
+            "refused": refused,
+            "still_overdue": sorted(overdue - set(ack)),
+        }
 
     return {"ok": False, "error": f"remedy {kind!r} is declared but not implemented"}
 
@@ -2212,6 +2289,28 @@ def apply_setting(key: str, value: Any,
             # a rename that quietly kept sending approvals to a model nobody chose. One shared
             # resolver (`_sync_aux_pairs`), so a rename and a disable cannot disagree.
             _aux_sync = _sync_aux_pairs(block, file_cfg, aliases)
+            # A rename that cannot rewire an affected chain is REFUSED, exactly like a disable and a
+            # model edit. Ignoring `blocked`/`missing` (as this did) let the rename succeed while
+            # the persisted host pair described a route the page no longer selects — or one with no
+            # provider/model at all. Nothing is committed: `file_cfg`/`block` are in-memory copies
+            # until the splice below, and the usage migration has not run yet, so the file and the
+            # counters are left exactly as they were.
+            if _aux_sync["blocked"] or _aux_sync["missing"]:
+                return {
+                    "ok": False,
+                    "error": (
+                        "refusing to rename: auxiliary task(s) "
+                        + ", ".join(f"{b['task']!r} ({' -> '.join(b['chain'])}) has no enabled hop"
+                                    for b in _aux_sync["blocked"])
+                        + ("; " if _aux_sync["blocked"] and _aux_sync["missing"] else "")
+                        + ", ".join(f"{m['task']!r} -> {m['alias']!r} has no provider/model"
+                                    for m in _aux_sync["missing"])
+                        + " could not be rewired to the renamed alias(es). Re-point the chain or "
+                          "fill in the alias' provider/model first; the config was not changed."
+                    ),
+                    "blocked_aux_tasks": _aux_sync["blocked"],
+                    "missing_aux_tasks": _aux_sync["missing"],
+                }
             if _aux_sync["updated"]:
                 block["__aux_handled__"] = True
                 block["__block_dirty__"] = True
@@ -3871,20 +3970,38 @@ def _health(settings: Mapping[str, Any], budget: Mapping[str, Any],
 
     def add(check_id: str, label: str, ok: bool, detail: str,
             advisory: bool = False, why: str = "", fix: str = "",
-            action: dict[str, Any] | None = None) -> None:
+            action: dict[str, Any] | None = None, unverified: bool = False) -> None:
         """Record one invariant.
 
         ``advisory`` marks a check that reports a fact without failing health — a small ledger or an
         unconfigured alias list is not a defect, so it must not raise an error banner that implies
         something is broken.
 
+        ``unverified`` is a THIRD outcome, not a soft failure: the data needed to judge the claim
+        was absent (legacy rows with no ids, an unreachable catalogue), so the check neither passed
+        nor was contradicted. It is recorded as ``ok: null`` with ``verdict: "unverified"``, so a
+        consumer cannot read the row as a contradiction (``ok: false``) or as a pass (``ok: true``).
+
         ``why`` explains the consequence in plain language and ``fix`` says what to do about it.
         Both only render when the check is not green, so a passing panel stays terse. ``action``
         names a remediation the UI can offer as a button: {"kind": "<id>", "payload": {...}}.
         """
+        if unverified:
+            verdict = "unverified"
+            ok_value: bool | None = None
+        elif ok:
+            verdict = "passed"
+            ok_value = True
+        elif advisory:
+            verdict = "advisory"
+            ok_value = False
+        else:
+            verdict = "contradicted"
+            ok_value = False
         checks.append({
-            "id": check_id, "label": label, "ok": bool(ok),
-            "detail": detail, "advisory": bool(advisory),
+            "id": check_id, "label": label, "ok": ok_value,
+            "verdict": verdict,
+            "detail": detail, "advisory": bool(advisory) or unverified,
             "why": why, "fix": fix, "action": action,
         })
 
@@ -4074,8 +4191,13 @@ def _health(settings: Mapping[str, Any], budget: Mapping[str, Any],
     pairing = _pairing_module().pair_dispatches(ledger)
     pairing_row = _pairing_module().health_row(pairing)
     open_lost = int(pairing.get("open_lost") or 0)
+    open_lost_ids = [str(x) for x in (pairing.get("open_lost_ids") or []) if str(x).strip()]
     add("dispatch_matches_stop", pairing_row["label"], pairing_row["ok"], pairing_row["detail"],
         advisory=pairing_row["advisory"],
+        # Legacy rows carry no ids, so the pairing could not judge anything. That is an UNVERIFIED
+        # outcome, not a contradiction: the check neither passed nor found a defect, and it offers
+        # no remedy because there is no dispatch it could name.
+        unverified=not bool(pairing.get("judged")),
         why=("A child was dispatched but never reported back. Its work may be lost, and any cost it "
              "incurred is uncounted — this is also how a delegated task can silently vanish. A stop "
              "with no dispatch is reported too: it belongs to nothing, so counting it as a "
@@ -4085,10 +4207,12 @@ def _health(settings: Mapping[str, Any], budget: Mapping[str, Any],
              "records the reconciliation so the gap is acknowledged rather than silently retried. "
              "Rows written before ids existed cannot be paired at all, so they are reported as not "
              "judged rather than as failures."),
-        # The button exists only when there IS a lost dispatch to acknowledge. Offering it on an
-        # orphan stop (or on legacy rows with no ids) produced a button that reported "nothing to
-        # do" — a control that cannot close the row it is attached to.
-        action=({"kind": "reconcile_silent_dispatch", "payload": {"count": open_lost}}
+        # The button acknowledges the EXACT dispatches shown, by id. Offering it on an orphan stop
+        # (or on legacy rows with no ids) produced a button that reported "nothing to do" — a
+        # control that cannot close the row it is attached to. A count alone is not enough: the
+        # write revalidates each id, so a stale action cannot retire a newer loss.
+        action=({"kind": "reconcile_silent_dispatch",
+                 "payload": {"dispatch_ids": open_lost_ids, "count": open_lost}}
                 if open_lost else None))
 
     # 12. Route events name their alias and model. Missing values make every table row '?'.
@@ -4232,6 +4356,8 @@ def _health(settings: Mapping[str, Any], budget: Mapping[str, Any],
                  if reprovisioned else "")
               if served else "Basalt not reachable — not checked"),
         advisory=not served,
+        # No catalogue means the claim was never examined: unverified, not contradicted.
+        unverified=not served,
         why=("A alias pointing at a model id the server does not offer fails every dispatch assigned to "
              "it, immediately and with a 404, before the child does any work."),
         fix="Update the alias's model to one the server serves. Check /v1/models on the Basalt host.")
@@ -4253,6 +4379,8 @@ def _health(settings: Mapping[str, Any], budget: Mapping[str, Any],
         ("RESIDENT: " + ", ".join(resident_banned)) if resident_banned
         else ("no retired profile resident" if loaded_models else "Basalt not reachable — not checked"),
         advisory=not loaded_models,
+        # The loaded list was unavailable, so residency was never examined.
+        unverified=not loaded_models,
         why=("A retired alias carries its own engine geometry, so loading one does not just fail "
              "that request — it reconfigures the server. np8-65k re-provisions it to 8 slots at "
              "65k, and the 1-slot 262k profiles then return HTTP 500 'the KV pool has no room' "
@@ -4312,14 +4440,23 @@ def _health(settings: Mapping[str, Any], budget: Mapping[str, Any],
              "so effective capacity is lower than the model list."),
         fix="Re-enable a route on the Config page if you need the capacity back.")
 
-    failed = [c for c in checks if not c["ok"] and not c.get("advisory")]
-    advisory = [c for c in checks if not c["ok"] and c.get("advisory")]
+    # FOUR OUTCOMES, COUNTED SEPARATELY. `ok: false` on a row is a CONTRADICTION (the claim was
+    # examined and failed); advisory denies only that it blocks, and unverified means the claim was
+    # never examined at all. Folding unverified rows into `failed` (or into `passed`) is how a
+    # ledger nobody could pair read as a defect on one screen and a green board on another.
+    verdicts = Counter(str(c.get("verdict") or "") for c in checks)
+    contradicted = verdicts.get("contradicted", 0)
     return {
         "checks": checks,
-        "passed": len(checks) - len(failed) - len(advisory),
-        "failed": len(failed),
-        "ok": not failed,
-        "status": "ok" if not failed else ("warn" if len(failed) <= 2 else "fail"),
+        "passed": verdicts.get("passed", 0),
+        # Keep `failed` as the count of CONTRADICTED checks so existing consumers keep their
+        # meaning; the explicit keys below make the other two outcomes available.
+        "failed": contradicted,
+        "contradicted": contradicted,
+        "unverified": verdicts.get("unverified", 0),
+        "advisory": verdicts.get("advisory", 0),
+        "ok": contradicted == 0,
+        "status": "ok" if not contradicted else ("warn" if contradicted <= 2 else "fail"),
     }
 
 

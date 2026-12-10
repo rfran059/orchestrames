@@ -1,5 +1,22 @@
 # Orchestrate — Request Ledger & Build Plan
 
+## Current status index
+
+**Read this screen first.** It is an INDEX, not history: every line below restates what an entry further
+down says and introduces no new claim. It is deliberately NOT the per-request status table — that one lives
+in `## Requests`.
+
+| Item | Now |
+|---|---|
+| **Current candidate** | **ONE**: commit `1217728` **plus its pending uncommitted fix**. Nothing earlier is a candidate. R40's 835-test tree, R41's tree, the 881/823/741 trees and `7c23cca` are HISTORICAL and bound to their own trees (R43.1) |
+| **Release state** | **No release verdict exists for this candidate.** `origin/main` is at `7c23cca`; `1217728` is local. **Nine commits (`6100a92`..`7c23cca`) were pushed before any release verdict, on operator instruction** — recorded, not approved (R42.3, R43.1) |
+| **Open findings — round 14** | (1) `INTEGRATION.md` §5's preflight overclaimed -> three steps (PRELIMINARY / EFFECTIVE / CONTROL PAIR) with the evidence actually run, and the claim narrowed to `terminal` + `execute_code` (R43.2, `INTEGRATION.md` §5.1–§5.2). (2) This ledger's index was stale and its dispatch statements disagreed with the wiring -> **R43.3 is the ONE dispatch acceptance contract**. (3) A truncated ledger cannot be reviewed -> this block, plus R43.4's tree-bound proof rule |
+| **Slice policy** | One root cause per slice (R42.2). The `1217728` slice is a recorded EXCEPTION carrying five fixes, with its reason stated in R43.1 |
+| **Dispatch contract** | exact `dispatch_id` pairs only; legacy id-less rows are `unverified` — no remedy, counting as neither pass nor contradiction; acknowledgements bind exact ids and are revalidated at write time. One contract: **R43.3** |
+| **Verification status of the pending fix** | `BUILD` at most. The fix is uncommitted and its tree was under edit while this was written; nothing in round 14 is `VERIFIED-LIVE`, and O1–O4 remain OPEN |
+
+---
+
 **Purpose.** This file is the single source of truth for everything the operator has asked for.
 Every request gets an entry. New requests are APPENDED, never lost. Status is one of:
 
@@ -103,7 +120,7 @@ which is why this is stated as a git-pinned baseline rather than claimed as byte
 | R28 | More health checks | `BUILD` — see the check contract below |
 | R29 | Routes must show current routes only | `VERIFIED-MARKUP` |
 | R30a | A draft over the diff cap is REFUSED | `VERIFIED-TEST` — threshold `DEFAULT_MAX_DIFF_CHARS = 500_000` (minimum 40_000), enforced in the release gate; an oversized draft is refused with an instruction to split by subsystem. Test: the release-gate size test asserts refusal at the threshold |
-| R30b | The work is DELIVERED as several smaller reviewed commits | `TODO` — NOT delivered. Every `Ran ...` figure this row ever described is HISTORICAL and bound to its own tree; NONE of them is the current candidate: SLICE 1 ran `Ran 741 tests, OK` on the round-5 tree; the round-8 tree ran 823 and the round-9 tree ran 881. The 881 tree still contained the Config-page rework, which is NOT in this candidate (those tests were shelved before the accounting-only tree was measured), so 881 is not comparable with it. The CURRENT candidate is the round-11 accounting-only tree recorded in **R40**: `Ran 835 tests ... OK (skipped=3)`, tree id and diff fingerprint in the tree-bound proof record R40 names. SLICE 2 remains dashboard/commands/desktop-UI + cross-layer tests + README, and no commit has been made |
+| R30b | The work is DELIVERED as several smaller reviewed commits | `TODO` — NOT delivered. Every `Ran ...` figure this row ever described is HISTORICAL and bound to its own tree; NONE of them is the current candidate: SLICE 1 ran `Ran 741 tests, OK` on the round-5 tree; the round-8 tree ran 823 and the round-9 tree ran 881. The 881 tree still contained the Config-page rework, which is NOT in this candidate (those tests were shelved before the accounting-only tree was measured), so 881 is not comparable with it. The 835-test run belongs to the round-11 accounting-only tree recorded in **R40**, which is HISTORICAL. **The CURRENT candidate is `1217728` plus its pending fix — R43.1, not R40** — and commits HAVE been made since: `1217728` is local, `origin/main` is `7c23cca`, and nine commits were pushed before any release verdict on operator instruction (R42.3, R43.1). SLICE 2 remains dashboard/commands/desktop-UI + cross-layer tests + README |
 
 **Required checks — the ACTUAL 23 registered ids** (read from `dashboard/_aggregate.py`, so this list is
 verifiable rather than asserted). Pass/fail uses one rule everywhere: **pass = the invariant is
@@ -131,7 +148,7 @@ nothing.
 | `billing_classes_valid` | every alias maps to a known billing class |
 | `quota_not_overshot` | no capped alias exceeded its window |
 | `cap_counter_advancing` | a capped alias with in-window routes has an in-window counter |
-| `dispatch_matches_stop` | every displayed dispatch has a completion event | PAIRING GRACE: staleness uses `min(LEGACY_PAIRING_GRACE_MIN, configured)`, so the fixed 90-minute heuristic is never LOOSER than the panel. OPEN, reason stated: when the configured grace is SHORTER than 90m, a candidate fresh at the stop's instant may already be a displayed gap and FIFO would credit its stop to an older route. A current-clock guard broke four ordinary completion cases, so
+| `dispatch_matches_stop` | every displayed dispatch has a completion event. **SUPERSEDED IN PART by R43.3 — that entry is the ONE contract.** Pairing is now exact `dispatch_id` only; the order-based sentence in this cell describes a build that is not this one. Kept verbatim as the record of what was claimed then. PAIRING GRACE: staleness uses `min(LEGACY_PAIRING_GRACE_MIN, configured)`, so the fixed 90-minute heuristic is never LOOSER than the panel. OPEN, reason stated: when the configured grace is SHORTER than 90m, a candidate fresh at the stop's instant may already be a displayed gap and FIFO would credit its stop to an older route. A current-clock guard broke four ordinary completion cases, so
 code and ledger state the limit rather than claim one. Order-based pairings disclose `paired by order` |
 | `subagent_status_recorded` | a dispatched child recorded a terminal status |
 | `lane_reason_recorded` | each dispatch recorded why it took its lane |
@@ -139,9 +156,11 @@ code and ledger state the limit rather than claim one. Order-based pairings disc
 | `evidence_sufficient` | a SAMPLE-SIZE check only: at least 20 routed dispatches. It reports THAT the sample is small; it does not make any other check's result meaningless, and it validates no status claim itself |
 
 **Pass / fail / unverified — per outcome, because "completions >= displayed" does not describe what
-the implementation actually does.** `dispatch_matches_stop` pairs by identity where an id exists,
-otherwise by order WITHIN ONE display class, with a grace window and acknowledgement handling. There
-are THREE verdicts, not two, and they are distinct in the payload:
+the implementation actually does.** **SUPERSEDED IN PART by R43.3, which is the ONE dispatch contract:** the
+order-based fallback and the acknowledgement-by-count described in this subsection are not what the current
+wiring does, and the table below is kept as the record of the earlier contract. `dispatch_matches_stop` pairs
+by EXACT `dispatch_id` (R43.3); the three-verdict vocabulary this subsection defines still holds and is what
+R43.3 restates as the acceptance rule.
 
 - `verdict: "demonstrated"` — the invariant is ESTABLISHED.
 - `verdict: "contradicted"` — the invariant is VIOLATED.
@@ -257,7 +276,7 @@ Scope marker, because earlier rounds mixed present tense with slice labels: ever
 
 | Area | Status |
 |---|---|
-| The rollback mirror (`tier_requests_*`) is an OUTPUT, not an INPUT | `VERIFIED-TEST` — marked with `__mirror__`; a marked mirror is discarded on load, an unmarked old-build file still migrates with MAX. `MirrorIsAnOutputNotAnInput` uses a projection LARGER than the truth, so a reintroduced MAX merge fails |
+| The rollback mirror (`step_requests_*`) is an OUTPUT, not an INPUT | `VERIFIED-TEST` — marked with `__mirror__`; a marked mirror is discarded on load, an unmarked old-build file still migrates with MAX. `MirrorIsAnOutputNotAnInput` uses a projection LARGER than the truth, so a reintroduced MAX merge fails |
 | A file written by a different build while marked | `VERIFIED-TEST` — FAIL CLOSED: `BudgetRollbackConflict` with recovery instructions. Not reconciled, by operator decision |
 | Non-live named writes | `VERIFIED-TEST` — a reservation into a named FUTURE (2099-07) or PAST (2020-03) month consumes no live capacity |
 | Qualified key `YYYY-MM@cycle` | `VERIFIED-TEST` — classified monthly, not daily (it split into four dash pieces and read the DAY map as 0); bounds parse the bare month instead of falling back to epoch zero |
@@ -953,7 +972,9 @@ contradicts the headroom rule, replaced by the two pass conditions stated above.
 
 ## R40 — Judge review round 11: identification order, evidence reconciliation, required-field validity (2026-12-09)
 
-**Candidate — the ONLY entry in this file that describes the submitted tree.** The accounting-only
+**Candidate — the ONLY entry in this file that describes the submitted tree.** (HISTORICAL: "submitted" here
+means *at the time of this entry*. R42 and R43.1 supersede it — the current candidate is `1217728` plus its
+pending fix, and nothing in this entry describes that tree.) The accounting-only
 staged tree: `HEAD = 41f0e053ccf5edf689109db6ff57151fe1c95173`; the index tree id and diff fingerprint
 are in the tree-bound proof record named below. Suite, run in an ISOLATED CHECKOUT of that exact tree
 (not the working tree): `python -m unittest discover -s tests -q` -> `Ran 835 tests ... OK
@@ -1049,7 +1070,9 @@ the headroom contract (R38.1) and the single-snapshot rule (R36.1) are untouched
 
 ## R41 — Judge review round 12: explicit release requests, persisted cycle bounds, one resolver (2026-12-09)
 
-**Candidate — the ONLY entry that describes the SUBMITTED tree.** Working tree on top of
+**Candidate — the ONLY entry that describes the SUBMITTED tree.** (HISTORICAL: superseded by R42, whose
+nine-commit push made that work public, and by R43.1 — the current candidate is `1217728` plus its pending
+fix.) Working tree on top of
 `459ff88` (`main`, clean at the start of the change). No commit and no push: this is a fresh change on
 top of a pushed commit. Suite, run from the plugin root: `python -m unittest discover -s tests -q` ->
 `Ran 893 tests ... OK (skipped=3)`, exit status 0. Baseline was `Ran 886 ... OK (skipped=3)`; round 12
@@ -1211,3 +1234,189 @@ period is read from git and from the fingerprints in each entry, not from commit
 **Scope of THIS entry.** It records a verdict, a cause and a process remedy, and claims no gate
 behaviour of its own. Unit tests only; O1–O4 remain OPEN and no live gateway was observed. R40 and R41
 are untouched; this entry is appended.
+
+## R43 — Judge review round 14: one current candidate, one dispatch contract (2026-12-09)
+
+**Verdict.** Round 14 returned **`stop`** with two findings assigned to this half of the work: (A) the
+`allow_shell` preflight overclaimed, and (B) this ledger's own index was stale and its dispatch statements
+disagreed with the staged wiring. Neither is a code defect; both are the record saying more, or other, than
+the artifact supports. This entry fixes the record, narrows two claims, and claims no code behaviour of its
+own.
+
+### R43.1 — ONE current candidate; the slice policy, and the exception it carries
+
+**The current candidate is `1217728` plus its pending fix** — that commit plus the uncommitted working tree
+above it. ONE. Everything else is historical and bound to the tree that produced it:
+
+| Tree | State |
+|---|---|
+| `1217728` + pending fix | **CURRENT.** The only tree a release verdict may address. While the fix is uncommitted the candidate is a working tree: `git diff 1217728 \| wc -c` read **37,071** characters when first measured mid-edit and **84,962** a few minutes later as the fix landed — so the figure moves, and the only one that counts is measured from the submitted bytes (R43.4). SNAPSHOT, not a proof |
+| `1217728` alone | THE SLICE. `git diff 7c23cca 1217728 \| wc -c` = **102,217** characters, comfortably under the 500,000 cap. 14 files, +1528/−94 |
+| `7c23cca` and the nine commits under it | HISTORICAL — reviewed only as the cumulative draft that was truncated (R42) |
+| R40's 835-test tree, R41's tree, the 881 / 823 / 741 trees | HISTORICAL. Each count is bound to its own tree and certifies nothing about the current one |
+
+The stale statement this replaces: the request index said **R40 was the current candidate** and that **no
+commit had been made**. Both were true when written and false when read — R42 committed and pushed work that
+R40 predates. An index that is not re-read decays silently, which is why the status index now sits at the TOP
+of this file instead of inside an entry.
+
+**Nine commits were pushed with no release verdict.** `origin/main` reached `7c23cca` — nine commits,
+`6100a92` through `7c23cca` — **before any release verdict on that work**, on operator instruction. R42.3
+already records the first of them; this entry records the count and the endpoint. It is recorded, not
+retro-approved. Standing consequence: the review trail is read from git plus the per-entry fingerprints,
+never from "a pushed tree must have been reviewed".
+
+**Slice policy, stated honestly.** R42.2's rule is **one root cause per slice**. This slice is an
+**EXCEPTION**: `1217728` carries **five** fixes — judge route identity, the synthetic `sol` re-insertion,
+dashboard exact-id pairing, aux `route_disable` pair sync, and the supplemental threshold. The reason it was
+bounded rather than split: all five were found in ONE review of ONE cumulative draft, each is a small,
+localised defect with its own regression module, and splitting them would have produced five review rounds
+over five diffs that individually change the same three files (`gates.py`, `settings.py`,
+`dashboard/_aggregate.py`) — the reviewer would have read overlapping slices and no single tree would have
+been coherent. The exception is bounded by what it does NOT license: it does not make multi-root-cause slices
+the default, it does not apply to the pending fix (which stays inside the same five roots), and the next
+slice returns to one root cause. A second exception would need its own entry and its own reason.
+
+### R43.2 — Finding A: the preflight has three steps and claims two names
+
+Judge, verbatim: *"The preflight claims that a child which says it has no terminal establishes shell denial,
+while the table extends that claim to several shell-equivalent tools. A child's narrative and two
+source-string checks do not verify the effective toolset on the running host. Conversely, an ungranted
+terminal call succeeding shows that denial failed, not that the host necessarily ignored the field."*
+
+Fixed in `INTEGRATION.md` §5, which now separates the steps and prints the assurance of each — and states, in
+the document itself, that a claim may only be as strong as the highest step actually run, for the names
+actually observed:
+
+| Step | Method | Establishes | Does NOT establish |
+|---|---|---|---|
+| **PRELIMINARY** | the two source-string checks | intent in the installed source | that this build is running, that the key is read, that any child lacks any tool |
+| **EFFECTIVE** | the child's registered tool list, or an authoritative call trace, on the running host | what a child of THIS revision holds, per NAME observed | any unobserved name, any other revision |
+| **CONTROL PAIR** | an ungranted child and a granted child must DIFFER | that the grant changes behaviour here | which mechanism did it |
+
+The document now also states the two limits the finding names: **a child's narrative is not evidence** at any
+step, and **one ungranted success localises the failure without establishing the mechanism** (key absent from
+the schema, unread on this spawn path, re-hydration after the drop set was computed, or a tool outside the
+drop list). The host-class table lost its blanket "no shell-equivalent tool" wording and carries a
+`Verified names` column instead.
+
+**Scope, narrowed to two names.** The documented protection is `terminal` and `execute_code`. `process_manage`,
+`browser_exec` and `computer_use` are DECLARED — they are in the host's `SHELL_EQUIVALENT_TOOLS` and in the
+deny set the host computes — and explicitly **not verified**, because no child's registered tool list was
+read. `README.md` and `skills/orchestrate/SKILL.md` now point at §5.1 instead of repeating the wider claim.
+
+**What was actually run, and its result.** Host: Hermes Agent v1.0.0 (2026.9.24) · local `2e0157dd9307`,
+install `C:\Users\rbf70\AppData\Local\hermes\hermes-agent`, python 3.14.9 (the install's own venv).
+
+| Step | Run | Result |
+|---|---|---|
+| 1 | `grep -n 'allow_shell' tools/delegate_task_tool.py` | line 65 (docstring), line 177 — `"allow_shell": _p(` in the per-task schema |
+| 1 | `grep -n 'if not allow_shell' agent/subagents/toolsets.py` | line 156, inside `_resolve_child_toolsets`; `SHELL_TOOLSETS = ("terminal","code_execution")` at line 31 |
+| between 1 and 2 | the host's own `_resolve_child_toolsets` and `agent_tool_drops` executed with a stand-in parent whose toolsets were `[terminal, code_execution, file, web, browser, delegation]` | no grant -> enabled `['file','web','browser']`, disabled `['clarify','cronjob','delegation','memory','project','kanban','terminal','code_execution']`; grant -> `terminal` and `code_execution` enabled; drops for a denied child `{terminal, execute_code, process_manage, browser_exec, computer_use}`, for a granted child only `{manage_catalog, setup_beat}` |
+| 2 | a spawned child's registered tool list, or a call trace | **NOT RUN.** The session that wrote this entry is a delegated subagent and holds no `delegate_task`, so it cannot dispatch a child; no other session's child registration was read |
+| 3 | the control pair | **NOT RUN**, same reason |
+
+So the assurance recorded here is **between steps 1 and 2**, and `INTEGRATION.md` §5.2 B says exactly that in
+its own caveat: the probe ran the host's resolver, not a spawn. No claim stronger than that appears in this
+round, and the executor of the control pair must be a parent session — it cannot be done from inside a child.
+
+### R43.3 — Finding B: ONE dispatch acceptance contract
+
+Judge, verbatim: *"The current dispatch contract describes legacy order-based matching, a distinct unverified
+outcome, and exact acknowledgement targets. The staged wiring instead treats legacy rows as not judged, passes
+`ok: false` for the legacy-only case, and writes a count-only acknowledgement. R42 does not reconcile these
+differences."*
+
+The disagreement came from three statements in three places, each partly true of a different stage of the
+work. **This is the one contract**; every other sentence about `dispatch_matches_stop` in this file defers to
+it, and the request-index cell now says so.
+
+1. **Pairing is EXACT, never by order.** `dispatch_start` ↔ `subagent_stop` pair on `dispatch_id` (the child's
+   own session id, written by the plugin on both sides), one to one: each stop consumes at most one start with
+   the same id. A stop carrying no id is `unattributed`; a stop whose id has no start, or whose start is
+   already consumed, is an orphan. Both stay visible and neither is matched by arrival order or by the grace
+   window. A start with no stop is `in flight` inside the grace window and `lost` past it — an unreadable
+   timestamp is `lost`, never assumed young.
+2. **Legacy id-less rows are UNVERIFIED.** A ledger that predates ids cannot be paired at all. It increments
+   `unverified`; it does **not** increment `passed`; it does **not** increment `contradicted`; and it offers
+   **no remedy** — a control that acknowledges a count nobody can name is exactly the button that closed gaps
+   no one could see. `ok` stays TRUE for it, because `ok` answers only "is this a defect?" and the three-way
+   distinction lives in `verdict`.
+3. **Acknowledgements bind exact ids.** A `dispatch_reconciled` row retires a LIST of `dispatch_id`s, not a
+   count, and revalidates them at write time: an id that is already matched, never existed, or was already
+   acknowledged is refused, so a click cannot retire a dispatch that completed between render and write. A
+   legacy `silent_count` row is grandfathered for COUNTING only — it can close an unnamed open loss and can
+   never close a named dispatch that appeared later.
+4. **Verdicts.** `demonstrated` (every identified start matched, in flight, or acknowledged), `contradicted` (an
+   identified start past the grace window, neither matched nor acknowledged), `unverified` (nothing could be
+   identified, or the ledger could not be read). `ok: false` exactly when `contradicted`; `unverified` is
+   `ok: true` with `advisory: true` at every sample size, and this check is `advisory` below 20 identified
+   dispatches.
+
+**State of the wiring, measured rather than assumed.** Read at `1217728` plus the working tree of
+2026-12-09: `telemetry/dispatch_pairing.py` parses id-bound `dispatch_ids` acknowledgement rows and
+grandfathers a legacy `silent_count` for COUNTING only, and `dashboard/_aggregate.py`'s
+`reconcile_silent_dispatch` refuses a payload without exact ids and writes them — so clauses 1 and 3 exist in
+the tree (`BUILD`: read, not exercised here). It still emits **no `verdict` key** and computes
+`ok = (open_lost == 0 and identified > 0)`, so a legacy-only ledger returns `ok: false`. **Clause 4's
+vocabulary and clause 2's `ok` rule are still owed, and this entry does not claim they are paid.** The tree
+was under edit while this was read, so the measurement is a snapshot of a moving tree; the binding check is
+the tree-bound proof in R43.4, not this paragraph.
+
+### R43.4 — The verdict's proof is bound at review time, never reconstructed after
+
+A verdict certifies the input it was given. So every submission must carry, **supplied at review time**:
+
+- `git rev-parse HEAD` — the tree the review addresses;
+- `git write-tree` of the staged index, when the candidate is a staged tree rather than a commit;
+- the sha256 of the EXACT diff text submitted (`git diff <base> <head> | sha256sum`) and its character count
+  from the same bytes — the number that proves it cleared the 500,000 cap.
+
+The proof record is written OUTSIDE the tree (R40's rule: writing a tree id into a file that is part of the
+tree changes the id it names). A verdict that names no tree and no diff hash certifies nothing and may not
+unblock a commit; a later entry that quotes numbers without that binding is quoting history. This is what
+turns R42.2's proof-record requirement into something a reviewer can CHECK — and the reason R43.1 labels its
+own mid-edit number a SNAPSHOT rather than a proof.
+
+**Scope of THIS entry.** Documents only: `INTEGRATION.md` §5 (three steps, two claimed names, the evidence
+run), `README.md` and `skills/orchestrate/SKILL.md` (scope pointers instead of a wider claim), and this ledger
+(status index at the top, R43 appended, one superseded marker in the request index). No `.py` file is touched,
+so no test count is claimed: a doc-only change is `BUILD` at most. Unit tests only; O1–O4 remain OPEN and no
+live gateway was observed.
+
+## R44 — Round-14 findings closed: the clauses R43.3 called owed are implemented (2026-12-09)
+
+R43.3 recorded two dispatch-contract clauses as still owed and the judge retry as still
+permissive. All three are implemented in the pending fix; this entry supersedes that status
+without rewriting R43.
+
+**Judge retry is fail-closed.** `gates.py` `_provider_confirms_route` requires exact provider
+*instance* equality (a bare family such as `custom` does not confirm `custom:basalt`, and an
+unresolved route provider confirms nothing). The retry authorisation uses `_same_route_instance`,
+which additionally requires a non-empty model on both sides, and never the attribution helper.
+A response is credited and charged only when host metadata names the selected instance.
+
+**Acknowledgement is bound to dispatch IDs.** The remedy payload carries the IDs the page
+displayed; the write recomputes pairing, revalidates each ID as still overdue, persists
+`dispatch_ids` and no longer a `silent_count`, and reports `refused` and `still_overdue`.
+`telemetry/dispatch_pairing.py` closes only the intersection of lost and acknowledged IDs, so
+an acknowledgement for a dispatch that completed while the page was open closes nothing, and a
+different dispatch that became overdue is not silently acknowledged.
+
+**Legacy-only data is unverified, not contradicted.** `dashboard/_aggregate.py` records
+`ok: null` with `verdict: "unverified"`; the summary counts passed, contradicted, unverified and
+advisory separately, and unjudgeable data offers no remedy. Applied to `dispatch_matches_stop`,
+`local_models_served` and `no_banned_profile_resident`.
+
+**A rename cannot strand the host.** `alias_rename` rejects a rename whose chain cannot be
+rewired before committing any side effect, leaving the configuration byte-identical.
+
+Mutation proofs, each obtained by reverting the fix: permissive provider confirmation produced
+four failures including `'qwen4' != 'fallback_quota'`; a count-based acknowledgement accepted a
+dispatch that had never been displayed; folding `unverified` back into `ok` produced
+`measuring nothing is neither a pass nor a failure`; disabling the rename guard produced
+`a rename that cannot rewire the chain must be refused`.
+
+**Still not claimed:** the effective-toolset observation in `INTEGRATION.md` §5.2 step 2 and the
+granted/ungranted control pair in step 3 were not executed in this round, because a delegated
+child cannot spawn children. Section 5 states that limit rather than asserting the guarantee.

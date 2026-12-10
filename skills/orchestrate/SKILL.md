@@ -42,13 +42,15 @@ The text-only aliases in the shipped table (Flint 1.1, Solar Mini 4.5, Beam 1.0 
 
 ## Subagents: shell is opt-in
 
-A delegated child runs with **no `terminal` and no `execute_code`** unless its task declares
-`allow_shell: true`; the default is `false` and the host removes the shell toolsets plus
-`process_manage` / browser / desktop command runners. That is deliberate — children once answered a
-broken `vision_analyze` by opening `execute_code`, reading keys from `auth.json` / `.env` and POSTing
+On a host revision that carries per-task `allow_shell`, a delegated child runs with **no `terminal` and no
+`execute_code`** unless its task declares `allow_shell: true`; the default is `false` and the host removes
+the shell toolsets plus `process_manage` / browser / desktop command runners. **Scope:** the removal is
+verified on this host for `terminal` and `execute_code`; the by-name siblings come from the host's own deny
+list and are NOT individually observed, so do not quote them as established. That is deliberate — children
+once answered a broken `vision_analyze` by opening `execute_code`, reading keys from `auth.json` / `.env` and POSTing
 raw HTTP to providers nobody had configured. So write briefs to that boundary: state the exact file
 edits and the proof command for the parent to run, or set `allow_shell: true` on the task that must run
-commands. A denied call fails naming `allow_shell`; do not work around it. This denial is implemented by
+commands. A denied call is expected to fail naming `allow_shell`; do not work around it. This denial is implemented by
 the installed host, not by this plugin: on a host without per-task `allow_shell` the child inherits the
 parent's toolsets and the egress guard below (command-string scoped) is the only mitigation — see
 `INTEGRATION.md` §5 for the preflight before relying on it.
@@ -146,7 +148,7 @@ or the test asserts the wrong thing (a fake SHA can make a test pass for the wro
   and protects nothing, because this gate is a Hermes `pre_tool_call` hook — a repository pre-push
   hook is not the control it relies on. Check `git <sub> -h` before copying a flag between paths.
 - **A count can be double-booked across two bucket keys.** `budget.json` publishes a rollback mirror
-  keyed by the UTC day (`tier_requests_day`) while the live counters use the LOCAL day, and
+  keyed by the UTC day (`step_requests_day`) while the live counters use the LOCAL day, and
   `_load_budget` merges the mirror back with max. Any reader that walks buckets and SUMS counts one
   reservation once per spelling — measured, one `reserve_alias_slot("flint", 3, period="day")` made
   `rename_alias_usage` report 2. The conflict rule in this codebase is always max, never sum.

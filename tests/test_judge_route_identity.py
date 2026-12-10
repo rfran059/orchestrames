@@ -154,6 +154,29 @@ class JudgeIdentityIsRouteIdentity(unittest.TestCase):
         out = self._judge(llm)
         self.assertEqual(out["judge_alias"], "fallback_quota")
 
+    def test_a_bare_family_response_does_not_prove_a_qualified_route(self) -> None:
+        """`custom` is a FAMILY, not `custom:basalt`. Two custom entries are different providers."""
+        settings = load_settings(_cfg(judge_alias="qwen4"))
+        llm = FakeLlm([_response("qwen4-35b-a3b", "custom")])
+        out = self._judge(llm, settings)
+
+        self.assertEqual(out["judge_alias"], "fallback_quota",
+                         "a family label cannot identify the selected provider INSTANCE")
+        self.assertEqual(self.store.budget_status(0, 0)["total_all_time"], 0,
+                         "an unproven route must not be charged to the judge budget")
+
+    def test_a_route_with_no_provider_credits_nothing(self) -> None:
+        """An unresolved judge provider is no-match, not a wildcard: nothing identifies the route."""
+        settings = load_settings(_cfg(aliases=[
+            {"name": "qwen4", "provider": "custom:basalt", "model": "qwen4-35b-a3b-4"},
+            {"name": "bare-judge", "model": "gpt-x", "single_shot": True},
+        ], judge_alias="bare-judge"))
+        llm = FakeLlm([_response("gpt-x", "commandcode")])
+        out = self._judge(llm, settings)
+
+        self.assertEqual(out["judge_alias"], "fallback_quota")
+        self.assertEqual(self.store.budget_status(0, 0)["total_all_time"], 0)
+
 
 class LegacyRetryFollowsTheRouteNotTheName(unittest.TestCase):
     """The task-only retry is allowed only when the aux task's pair is the selected route."""
@@ -231,6 +254,56 @@ class LegacyRetryFollowsTheRouteNotTheName(unittest.TestCase):
             out = self._judge(settings, llm)
         self.assertTrue(out["ok"], out)
         self.assertEqual(out["judge_alias"], "my-judge")
+
+    def test_a_bare_family_label_never_authorises_a_retry(self) -> None:
+        """The persisted `custom` does NOT establish `custom:basalt`; the prompt must not be sent."""
+        settings = load_settings(_cfg(
+            aliases=[
+                {"name": "qwen4", "provider": "custom:basalt", "model": "qwen4-35b-a3b"},
+                {"name": "local-judge", "provider": "custom:basalt",
+                 "model": "qwen4-35b-a3b", "single_shot": True},
+            ],
+            judge_alias="local-judge",
+        ))
+        llm = _TrustRefusingLlm([])
+        with mock.patch.object(gates_mod.vision_policy, "load_hermes_config",
+                               return_value=_aux("custom", "qwen4-35b-a3b")):
+            out = self._judge(settings, llm)
+
+        self.assertFalse(out["ok"], out)
+        self.assertIn("NOT the selected judge route", out["error"])
+        self.assertEqual(len(llm.calls), 1,
+                         "a family label must not authorise sending the review")
+
+    def test_an_unresolved_judge_provider_never_authorises_a_retry(self) -> None:
+        """With no provider on the selected route, there is no instance to verify — fail closed."""
+        settings = load_settings(_cfg(
+            aliases=[
+                {"name": "qwen4", "provider": "custom:basalt", "model": "qwen4-35b-a3b-4"},
+                {"name": "bare-judge", "model": "gpt-x", "single_shot": True},
+            ],
+            judge_alias="bare-judge",
+        ))
+        llm = _TrustRefusingLlm([])
+        with mock.patch.object(gates_mod.vision_policy, "load_hermes_config",
+                               return_value=_aux("commandcode", "gpt-x")):
+            out = self._judge(settings, llm)
+
+        self.assertFalse(out["ok"], out)
+        self.assertIn("NOT the selected judge route", out["error"])
+        self.assertEqual(len(llm.calls), 1, "an unresolved provider must not authorise the retry")
+
+    def test_the_same_provider_instance_and_model_retries(self) -> None:
+        """The control: an exact instance+model match still takes the task-only path."""
+        settings = load_settings(_cfg(judge_alias="qwen4"))
+        llm = _TrustRefusingLlm([_response("qwen4-35b-a3b", "custom:basalt")])
+        with mock.patch.object(gates_mod.vision_policy, "load_hermes_config",
+                               return_value=_aux("custom:basalt", "qwen4-35b-a3b")):
+            out = self._judge(settings, llm)
+
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(out["judge_alias"], "qwen4")
+        self.assertEqual(len(llm.calls), 2, "one refused override, then the verified call")
 
 
 if __name__ == "__main__":

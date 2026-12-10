@@ -124,16 +124,71 @@ class OverdueStartIsJudged(_PersistedLedger):
                          "an overdue dispatch with an id IS judged, not skipped")
         self.assertIn("1 never reported back", check["detail"])
         self.assertEqual(check["action"]["kind"], "reconcile_silent_dispatch")
+        # The action names the EXACT dispatch, not just how many there are.
+        self.assertEqual(check["action"]["payload"]["dispatch_ids"], ["old-child"])
         self.assertEqual(check["action"]["payload"]["count"], 1)
 
         remedy = agg.apply_remedy("reconcile_silent_dispatch",
-                                  {"count": check["action"]["payload"]["count"]})
+                                  {"dispatch_ids": check["action"]["payload"]["dispatch_ids"],
+                                   "count": check["action"]["payload"]["count"]})
         self.assertTrue(remedy.get("ok"), remedy)
         self.assertEqual(remedy["count"], 1)
+        self.assertEqual(remedy["dispatch_ids"], ["old-child"])
 
         after = self.check()
         self.assertTrue(after["ok"], after)
         self.assertIn("1 acknowledged", after["detail"])
+
+    def test_a_count_without_ids_cannot_acknowledge_anything(self) -> None:
+        """A count cannot identify WHAT was approved, so it must be refused rather than guessed."""
+        self.store.append_ledger("dispatch_start", dispatch_id="old-child", ts=_iso(4 * 3600))
+        remedy = agg.apply_remedy("reconcile_silent_dispatch", {"count": 1})
+        self.assertFalse(remedy.get("ok"), remedy)
+        self.assertIn("dispatch_ids", str(remedy.get("error")))
+        self.assertEqual(remedy["open_dispatch_ids"], ["old-child"])
+        self.assertFalse(self.check()["ok"], "the loss must remain open")
+
+    def test_a_stale_ack_cannot_close_a_newer_loss(self) -> None:
+        """Display a loss; that dispatch completes and a DIFFERENT one goes overdue; replay the
+        stale action. It must acknowledge nothing and report exactly what changed."""
+        self.store.append_ledger("dispatch_start", dispatch_id="shown-child", ts=_iso(4 * 3600))
+        shown = self.check()["action"]["payload"]["dispatch_ids"]
+        self.assertEqual(shown, ["shown-child"])
+
+        # The displayed dispatch reports back...
+        self.runtime.on_subagent_stop(
+            child_session_id="shown-child", parent_session_id="local-parent",
+            child_status="completed", child_role="scout", duration_ms=1000,
+        )
+        # ...and a different dispatch is now overdue.
+        self.store.append_ledger("dispatch_start", dispatch_id="new-child", ts=_iso(4 * 3600))
+
+        remedy = agg.apply_remedy("reconcile_silent_dispatch",
+                                  {"dispatch_ids": shown, "count": 1})
+        self.assertFalse(remedy.get("ok"), remedy)
+        self.assertEqual(remedy["dispatch_ids"], [])
+        self.assertEqual([r["dispatch_id"] for r in remedy["refused"]], ["shown-child"])
+        self.assertIn("reported back", remedy["refused"][0]["reason"])
+        self.assertEqual(remedy["still_overdue"], ["new-child"],
+                         "the NEW loss must be reported as still open")
+
+        after = self.check()
+        self.assertFalse(after["ok"], after)
+        self.assertEqual(after["action"]["payload"]["dispatch_ids"], ["new-child"],
+                         "the acknowledgement must not have retired the new loss")
+
+    def test_a_stale_ack_acknowledges_only_the_ids_still_overdue(self) -> None:
+        """A mixed payload closes the ids still open and reports the ones that changed."""
+        self.store.append_ledger("dispatch_start", dispatch_id="gone-child", ts=_iso(4 * 3600))
+        self.store.append_ledger("dispatch_start", dispatch_id="open-child", ts=_iso(4 * 3600))
+        remedy = agg.apply_remedy(
+            "reconcile_silent_dispatch",
+            {"dispatch_ids": ["gone-child", "open-child"], "count": 2},
+        )
+        # Both are still overdue here; the point is that the write persists exactly them.
+        self.assertTrue(remedy.get("ok"), remedy)
+        self.assertEqual(remedy["dispatch_ids"], ["gone-child", "open-child"])
+        self.assertEqual(remedy["still_overdue"], [])
 
     def test_a_young_unmatched_start_is_in_flight_not_lost(self) -> None:
         self.first_turn()
@@ -150,17 +205,28 @@ class OverdueStartIsJudged(_PersistedLedger):
 
 
 class LegacyDataIsNotJudged(_PersistedLedger):
-    def test_rows_without_ids_are_reported_as_not_judged(self) -> None:
+    def test_rows_without_ids_are_reported_as_unverified(self) -> None:
         for _ in range(3):
             self.store.append_ledger("route", alias="qwen4", model="qwen4-35b-a3b-4")
         for _ in range(2):
             self.store.append_ledger("subagent_stop", status="completed")
 
-        check = self.check()
-        self.assertFalse(check["ok"], "measuring nothing must not read as passing")
+        health = agg._health(_SETTINGS, {}, agg.read_ledger(), {})
+        check = next(c for c in health["checks"] if c["id"] == "dispatch_matches_stop")
+        # UNVERIFIED is a third outcome: not a pass (ok true) and not a contradiction (ok false).
+        self.assertIsNone(check["ok"], "measuring nothing is neither a pass nor a failure")
+        self.assertEqual(check["verdict"], "unverified")
         self.assertTrue(check["advisory"])
+        self.assertIsNone(check["action"], "an unjudgeable ledger offers no remedy")
         self.assertIn("nothing judged", check["detail"])
         self.assertIn("2 stop(s) with no id", check["detail"])
+
+        # It increments NEITHER passed NOR contradicted, and does not make health fail.
+        self.assertEqual(health["failed"], 0, "legacy-only data is not a contradiction")
+        self.assertGreaterEqual(health["unverified"], 1)
+        self.assertTrue(health["ok"])
+        passed = sum(1 for c in health["checks"] if c["verdict"] == "passed")
+        self.assertEqual(health["passed"], passed)
 
     def test_the_remedy_on_legacy_data_acknowledges_nothing(self) -> None:
         self.store.append_ledger("route", alias="qwen4", model="qwen4-35b-a3b-4")

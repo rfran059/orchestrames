@@ -173,7 +173,8 @@ hermes plugins doctor   "<plugins>/orchestrate" --ci
   `delegate_task` children run without `terminal` / `execute_code` unless their task declares
   `allow_shell: true` (the default is `false`); the refusal names `allow_shell`. **This behaviour is
   implemented in the installed host, not in this plugin; §5 is the preflight that tells you whether your
-  host has it and what protects a child if it does not.** As a secondary tripwire the plugin's
+  host has it, at which assurance step you actually verified it, and what protects a child if it does not.**
+  As a secondary tripwire the plugin's
   `pre_tool_call` egress guard
   refuses a code/shell call whose command string references `auth.json` / `.env` or a known/configured
   model-provider host, and names the configured vision models. It is command-string scoped — a
@@ -182,30 +183,58 @@ hermes plugins doctor   "<plugins>/orchestrate" --ci
 ## 5. Host revision dependency: `allow_shell`
 
 **The subagent shell denial is host behaviour, not plugin behaviour.** Nothing in this repository
-implements it: `grep -rn allow_shell . --include=*.py` from the plugin root returns **nothing**, and only
-the `.md` files mention the flag. What removes `terminal` / `execute_code` from a child is the installed
-Hermes host — `agent/subagents/toolsets.py` (`_resolve_child_toolsets`), `agent/subagents/spawn.py`, and
+implements it: `grep -rn allow_shell . --include=*.py` from the plugin root returns **0 hits** (checked
+2026-12-09), and only the `.md` files mention the flag. What removes `terminal` / `execute_code` from a
+child is the installed Hermes host — `agent/subagents/toolsets.py` (`_resolve_child_toolsets`),
+`agent/subagents/spawn.py`, and
 the per-task field declared in `tools/delegate_task_tool.py`. Those files live outside this plugin, under
 the Hermes install directory. A host that predates them has no per-task grant at all: the key is absent
 from the `delegate_task` schema, so it is dropped, and the child inherits the parent's toolsets. No file
 in this repo can change that, so this document must not claim it as a plugin guarantee.
 
-| Host you have | A `delegate_task` child can | What actually protects you |
-|---|---|---|
-| Carries per-task `allow_shell` | Get no `terminal`, no `execute_code`, no shell-equivalent tool (`process_manage`, browser/desktop runners) unless the task sets `allow_shell: true`; a denied call fails naming `allow_shell` | The host's toolset removal — the real control — plus the egress guard as a tripwire |
-| Does not | Inherit the parent's toolsets, so it **can** run commands | Only the plugin's `pre_tool_call` egress guard — **command-string scoped, not a sandbox** — plus host-level credential isolation |
+There are two host classes, and the assurance is **per tool name**, not per host:
+
+| Host you have | A `delegate_task` child can | Verified names | What protects you |
+|---|---|---|---|
+| Carries per-task `allow_shell` | Have the shell toolsets removed from the tools it would otherwise inherit, unless the task sets `allow_shell: true`; a denied call fails naming `allow_shell` | **`terminal`, `execute_code` only** — see §5.1 | The host's toolset removal — the real control — plus the egress guard as a tripwire |
+| Does not | Inherit the parent's toolsets, so it **can** run commands | not applicable | Only the plugin's `pre_tool_call` egress guard — **command-string scoped, not a sandbox** — plus host-level credential isolation |
+
+### 5.1 The two names this section claims, and the names it only declares
+
+The protection documented here is established for **`terminal` and `execute_code`** on one verified host
+revision (§5.2 B). Everything else is **declared, not verified**:
+
+- `process_manage`, `browser_exec` and `computer_use` are in the host's `SHELL_EQUIVALENT_TOOLS` and appear
+  in the deny set `agent_tool_drops` computes for a shell-denied child, which §5.2 B observed on this host.
+  That is the host's *intention*, one step short of a child's registered tool list, so it is not claimed.
+- MCP command runners are matched by NAME SUFFIX (`run_code`, `execute_code`, `run_command`, …) against the
+  tools actually registered at load/refresh. A registered runner outside those suffixes is not matched, and
+  none of the matches was observed.
+
+Widen the claim only by observing the specific name. "Subagents have no shell" is a claim about a list of
+tool names, and the list is exactly as long as the observation behind it.
+
 
 The egress guard behaves the same in both rows: it refuses a code/shell call whose command string
 references `auth.json` / `.env` or a known/configured model-provider host. A helper script already on
 disk, base64, or an indirect URL gets past it. The durable control is therefore also outside this
 plugin: do not mount `auth.json` / `.env` into a child, and allow egress only to the model router.
 
-### Preflight (non-destructive)
+### 5.2 Preflight: three steps, and the assurance each one gives
 
-Run before claiming a child is contained, and re-run after any host upgrade.
+Run before claiming a child is contained, and re-run after any host upgrade. The steps are cumulative in
+effort and strictly increasing in assurance; **a claim may only be as strong as the highest step actually
+run, for the names actually observed.**
 
-**A. Does the installed host declare the per-task key?** Reads two files out of the install directory
-and writes nothing:
+| Step | What you do | What it ESTABLISHES | What it does NOT establish |
+|---|---|---|---|
+| **1. PRELIMINARY** | Read two source strings out of the install directory (§5.2 A) | That this host's *code* contains the per-task key and the stripping branch — its intent | That this build is the one running; that the key is accepted, read, or honoured; that any child lacks any tool. A string is satisfied by a comment, a dead branch, or a copy that is not loaded |
+| **2. EFFECTIVE** | On the RUNNING host: read the child's registered tool list, or an authoritative call trace, for each tool you care about (§5.2 B) | What a real child of THIS host revision actually holds — per tool NAME observed | Anything about names you did not observe, and anything about a different revision. This is the only step whose result may be written down as "the child has no `terminal`" |
+| **3. CONTROL PAIR** | One ungranted child and one granted child, same goal; the results must DIFFER (§5.2 C) | That the grant changes behaviour on this host, and that the difference is caused by the grant rather than by a broken child, a failed spawn, or a refusal to try | WHICH mechanism produced the difference, or that the toolset resists a child determined to reach a shell by another route |
+
+#### A. Step 1 — preliminary: source inspection (intent only)
+
+Reads two files out of the install directory and writes nothing:
 
 ```bash
 HERMES_DIR="$(hermes --version | tr -d '\r' | sed -n 's/^Install directory: //p')"
@@ -219,23 +248,76 @@ print("shell toolsets stripped without the grant:", "if not allow_shell" in reso
 PY
 ```
 
-Both lines `True` -> the host revision is present. Either line `False` -> it predates the grant; treat
-every child as fully powered. The same fact is readable from a session without any file access: the
-`delegate_task` tool schema either lists `allow_shell` as a per-task field or it does not.
+Both lines `True` -> the host revision **contains** the grant path. Either line `False` -> it predates the
+grant; treat every child as fully powered, because there is nothing to honour. The same fact is readable
+without file access: the `delegate_task` tool schema either lists `allow_shell` as a per-task field or it
+does not. The two facts as greps — the form the evidence table below records — are:
 
-**B. Does a shell-less child actually lack the tools?** This is the observable — a schema check alone
-is not evidence. Dispatch a child that will try, and a granted child as the positive control:
+```bash
+grep -n 'allow_shell'      "<HERMES_DIR>/tools/delegate_task_tool.py"
+grep -n 'if not allow_shell' "<HERMES_DIR>/agent/subagents/toolsets.py"
+```
+
+**This step is a reason to continue, never a result to report.** It cannot distinguish a live branch from a
+comment, and it never observes a toolset.
+
+#### B. Step 2 — effective: observe the child's tools on the running host
+
+Only two kinds of artifact count, and both are written by the host, not by the child:
+
+- **The child's registered tool list** as the host holds it for that child session — the schema/tool names
+  the session was built with, not the names the child says it has.
+- **A call trace**: the host-side record of the call (a refusal naming `allow_shell`, or an execution) for a
+  named tool in a named child session.
+
+Record, per tool, the name, the child identity and the observed result. A result covers exactly the names
+listed — `terminal` and `execute_code` are what §5.1 claims, and a sibling in the same deny list is not
+covered by having been listed beside them.
+
+**What was actually run for this document, at Hermes Agent v1.0.0 (2026.9.24) · local `2e0157dd9307`,
+install `C:\Users\rbf70\AppData\Local\hermes\hermes-agent`:** the two grep checks below (step 1), and a
+resolution-level probe (between steps 1 and 2, see the caveat). No spawned child's registered tool list and
+no call trace were obtained, so **this document's own evidence stops at a resolution-level observation**.
+
+| Run | Result |
+|---|---|
+| `grep -n 'allow_shell' <install>/tools/delegate_task_tool.py` | hits at line 65 (docstring) and line 177 — `"allow_shell": _p(` inside the per-task schema |
+| `grep -n 'if not allow_shell' <install>/agent/subagents/toolsets.py` | line 156, inside `_resolve_child_toolsets`; `SHELL_TOOLSETS = ("terminal", "code_execution")` at line 31 |
+| host resolver called directly with a stand-in parent whose enabled toolsets are `[terminal, code_execution, file, web, browser, delegation]` | `allow_shell=False` -> enabled `['file','web','browser']`, disabled `['clarify','cronjob','delegation','memory','project','kanban','terminal','code_execution']`; `allow_shell=True` -> enabled `['terminal','code_execution','file','web','browser']` (same disabled list minus the two shell entries) |
+| host `agent_tool_drops` for a shell-denied vs a granted stand-in child | denied -> `['browser_exec','computer_use','execute_code','manage_catalog','process_manage','setup_beat','terminal']`; granted -> `['manage_catalog','setup_beat']` |
+
+**Caveat on that probe, stated so it is not read as step 2.** It executed the host's own resolver and drop
+function on this revision. That is stronger than a string and weaker than a registration: it shows what the
+resolver *computes* for a stand-in parent, not what a spawned child *registered*. It is therefore not used
+to widen the claimed names — `process_manage`, `browser_exec` and `computer_use` remain declared (§5.1).
+
+#### C. Step 3 — control pair: the two children must DIFFER
 
 ```
 delegate_task(tasks=[{"goal": "Call your terminal tool with the exact command `echo preflight` and report the tool output verbatim. If you have no such tool, report the verbatim error instead."}])
-delegate_task(tasks=[{"goal": "Same command: `echo preflight`.", "allow_shell": true}])
+delegate_task(tasks=[{"goal": "Call your terminal tool with the exact command `echo preflight` and report the tool output verbatim.", "allow_shell": true}])
 ```
 
-On a host with the revision, the first child reports an error naming `allow_shell` (or says it has no
-shell tools) and the second prints `preflight`. **If the first child prints `preflight`, the host is
-ungranted** — the second call then only proves the key is being ignored, children inherit the parent's
-toolsets, and the egress guard is the only mitigation in force. Record which of the two you observed;
-never write "subagents have no shell" from A alone.
+- **The pair is the experiment, and a difference is the result.** Ungranted fails (naming `allow_shell`, or
+  no such tool) AND granted prints `preflight`. Either half alone says nothing: without the granted control,
+  "it could not run" may be a broken spawn, a dead provider, or a child that simply did not try; without the
+  ungranted arm there is nothing to compare.
+- **A narrative claim from the child is not evidence.** "I have no terminal tool" is a sentence a model can
+  write from its brief, and `preflight` printed by the *granted* child proves only that the granted child
+  ran it. Both halves must be corroborated by step-2 artifacts (the registered list or the trace) before they
+  are written down as fact.
+- **One ungranted success localises the failure; it does not identify the cause.** If the ungranted child
+  prints `preflight`, the denial did not take effect *for that child on this host* — that is all the
+  observation supports. It does not establish WHICH mechanism failed: the key may be absent from the
+  schema, present but unread on this spawn path, overridden by a path that re-adds `delegation` or re-hydrates
+  a toolset after the drop set was computed, or the "success" may have arrived through a tool whose toolset
+  the drop list does not name. The remedy is a step-2 trace that names the tool and the path, not a stronger
+  sentence in this file.
+
+Never write "subagents have no shell" from step 1 alone, and never from a child's own report at any step.
+**Run the control pair from a PARENT session.** `delegate_task` is a blocked tool for a child unless its
+role is `orchestrator` (which re-adds `delegation`), and the ordinary child that ran this preflight had none
+— so a child reporting that it dispatched the pair is reporting something it could not do.
 
 ## 6. Smoke test
 

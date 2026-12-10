@@ -275,10 +275,14 @@ A delegated child gets **no `terminal` and no `execute_code`** unless its task d
 `allow_shell: true`. That is the default (`false`), decided by the host — and only by a host revision
 that declares per-task `allow_shell` at all: the shell toolsets are removed
 from the child's enabled list and added to its disabled list, and shell-equivalent tools with harmless
-siblings (`process_manage`, `browser_exec`, `computer_use`) are dropped by name. It exists because
+siblings (`process_manage`, `browser_exec`, `computer_use`) are dropped by name. **Which names are
+verified and which are only declared is stated in [`INTEGRATION.md` §5.1](INTEGRATION.md#51-the-two-names-this-section-claims-and-the-names-it-only-declares)** —
+the claimed protection is `terminal` and `execute_code`, and it is a claim about the host revision you
+actually checked. It exists because
 subagents once hit a `vision_analyze` failure, opened `execute_code`, read keys out of `auth.json` /
 `.env` and POSTed raw HTTP straight to provider endpoints — six models the operator never configured,
-invisible to and unbilled by the router. A denied call fails with an error that names `allow_shell`, so
+invisible to and unbilled by the router. A denied call is expected to fail with an error naming
+`allow_shell` — confirm that on your host with the control pair in §5.2 C — so
 a child that genuinely needs a command asks for a re-dispatch with `allow_shell: true` instead of
 improvising around the refusal.
 
@@ -346,7 +350,7 @@ the host-specific provider/endpoint corrections, and the smoke test.
 Standard library only, no network, no API keys:
 
 ```bash
-python -m unittest discover -s tests -q     # 1000 tests
+python -m unittest discover -s tests -q     # 1013 tests
 ```
 
 ## Layout

@@ -1079,11 +1079,13 @@ class TestDashboardAggregate(unittest.TestCase):
         self.assertFalse(check["ok"], "a stale model id must fail")
         self.assertIn("np8-512k", check["detail"])
 
-        # No probe result must not be reported as a pass OR a failure - it is unknown.
+        # No probe result must not be reported as a pass OR a failure - it is unknown. That is a
+        # THIRD outcome (`unverified`), not `ok: true` + advisory: `ok` is the contradiction flag.
         settings.pop("served_models")
         check = next(c for c in agg._health(settings, {}, [], {})["checks"]
                      if c["id"] == "local_models_served")
-        self.assertTrue(check["ok"])
+        self.assertIsNone(check["ok"], "an unreachable catalogue is not a pass")
+        self.assertEqual(check["verdict"], "unverified")
         self.assertTrue(check.get("advisory"), "unknown must be advisory, not a hard pass")
 
     def test_capacity_separates_assigned_children_from_real_slots(self) -> None:

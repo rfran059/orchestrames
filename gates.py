@@ -382,28 +382,52 @@ def _answered_by(model: str | None, patterns: list[str] | tuple[str, ...]) -> bo
     return False
 
 
-def _provider_matches(provider: Any, route_provider: Any) -> bool:
-    """Whether a responding provider is the provider the resolved judge route names.
+def _route_token(value: Any) -> str:
+    """A provider/model identity token: trimmed and lowercased; empty when unset."""
+    return str(value or "").strip().lower()
 
-    A model id is not an identity: two providers can serve the same id, and the auxiliary ladder's
-    quota fallback lands on whichever provider still has allowance. Crediting that answer to the
-    selected judge (and charging its budget) is the reported defect, so the provider half is
-    checked too.
 
-    A route that declares NO provider cannot be checked on that half and is settled by the model
-    (a bare-model alias). A response with NO provider is never accepted as proof, and a
-    ``custom:<name>`` route accepts the bare family (``custom``) because that is the same configured
-    provider entry reported without its qualifier — but not another ``custom:<other>``.
+def _provider_confirms_route(provider: Any, route_provider: Any) -> bool:
+    """Whether observed host metadata names the SELECTED provider INSTANCE.
+
+    FAIL-CLOSED, and deliberately not a family match. ``custom`` is not ``custom:basalt``: two
+    ``custom:*`` entries are different configured providers that can serve the same model id, so a
+    bare family label cannot establish which instance answered. A route that declares NO provider
+    identifies no instance at all, so it confirms nothing — an unresolved identity is a no-match,
+    never a wildcard.
+
+    ``_answered_by_judge`` uses this to decide whether a response may be CREDITED (and charged) to
+    the judge, and ``_same_route_instance`` uses it to decide whether a persisted retry target may
+    be SENT to. Both must fail closed; a permissive attribution check must never be reused as an
+    authorisation check.
     """
-    want = str(route_provider or "").strip().lower()
-    got = str(provider or "").strip().lower()
-    if not want:
-        return True
-    if not got:
-        return False
-    if got == want:
-        return True
-    return ":" in want and got == want.split(":", 1)[0]
+    want = _route_token(route_provider)
+    got = _route_token(provider)
+    return bool(want) and bool(got) and got == want
+
+
+def _same_route_instance(
+    persisted_provider: Any,
+    persisted_model: Any,
+    *,
+    selected_provider: Any,
+    selected_model: Any,
+) -> bool:
+    """Whether a PERSISTED route is exactly the selected one: same provider instance AND model.
+
+    This gate authorises SENDING a release-review prompt through a different (task-only) call
+    path, so it must fail closed on any missing half: an unresolved provider, a bare family label
+    or an empty model is a no-match, never an implicit yes. Unlike an attribution label, a wrong
+    answer here ships review material to a route the operator did not select.
+    """
+    want_model = _route_token(selected_model)
+    have_model = _route_token(persisted_model)
+    return (
+        _provider_confirms_route(persisted_provider, selected_provider)
+        and bool(want_model)
+        and bool(have_model)
+        and have_model == want_model
+    )
 
 
 def _answered_by_judge(
@@ -413,8 +437,13 @@ def _answered_by_judge(
     judge_provider: Any,
     patterns: list[str] | tuple[str, ...],
 ) -> bool:
-    """A verdict belongs to the judge only when BOTH provider and model match its route."""
-    if not _provider_matches(provider, judge_provider):
+    """A verdict belongs to the judge only when BOTH provider and model match its route.
+
+    The provider half is the same fail-closed instance comparison the retry uses: a bare family
+    label or an unresolved route provider proves nothing, so the response is reported as a quota
+    fallback rather than credited (and charged) to the selected judge.
+    """
+    if not _provider_confirms_route(provider, judge_provider):
         return False
     return _answered_by(model, patterns)
 
@@ -529,11 +558,16 @@ def _call_structured_judge(
                 # used to retry through the legacy task purely because of its name, sending the
                 # release diff to a model the operator did not select.
                 task_provider, task_model = _aux_task_route(settings, settings.sol_task)
-                verified = (
-                    bool(judge_model)
-                    and task_model.strip().lower() == judge_model.strip().lower()
-                    and _provider_matches(task_provider, judge_provider)
-                    and (bool(task_provider) or not bool(judge_provider))
+                # FAIL-CLOSED authorisation, separate from attribution: the persisted pair must BE
+                # the selected route — same provider INSTANCE and same model. A bare family label
+                # (`custom` for `custom:basalt`) and an unresolved judge provider are both
+                # no-match, because a wrong answer here SENDS the release review somewhere the
+                # operator did not select.
+                verified = _same_route_instance(
+                    task_provider,
+                    task_model,
+                    selected_provider=judge_provider,
+                    selected_model=judge_model,
                 )
                 if not verified:
                     raise _JudgeConfigError(

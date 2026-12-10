@@ -150,7 +150,8 @@ def pair_dispatches(
     starts: dict[str, float | None] = {}      # id -> first ts, so a resumed child counts once
     unidentified_starts = 0
     stops: list[tuple[str, int]] = []         # (id or "", ordinal) in ledger order
-    acked = 0
+    ack_ids: set[str] = set()
+    legacy_acked = 0
 
     for index, row in enumerate(rows):
         if not isinstance(row, Mapping):
@@ -171,10 +172,24 @@ def pair_dispatches(
         elif event == STOP_EVENT:
             stops.append((dispatch_id(row), index))
         elif event == ACK_EVENT:
-            try:
-                acked += max(0, int(row.get("silent_count") or 0))
-            except (TypeError, ValueError):
-                continue
+            # ID-BOUND acks are the only form that can be revalidated: replaying the ids against
+            # the CURRENT pairing closes exactly the dispatches the operator saw, and a dispatch
+            # that reported back since then is not in `lost` at all, so a stale action cannot
+            # acknowledge a different, newer loss. A legacy `silent_count` row is grandfathered as
+            # an unattributable count; it is never written by the remedy any more.
+            raw_ids = row.get("dispatch_ids")
+            if isinstance(raw_ids, str):
+                raw_ids = [raw_ids]
+            if isinstance(raw_ids, (list, tuple)):
+                for raw in raw_ids:
+                    identifier = dispatch_id({"dispatch_id": raw})
+                    if identifier:
+                        ack_ids.add(identifier)
+            else:
+                try:
+                    legacy_acked += max(0, int(row.get("silent_count") or 0))
+                except (TypeError, ValueError):
+                    continue
 
     matched = 0
     orphan_stops = 0
@@ -196,7 +211,7 @@ def pair_dispatches(
             orphan_stops += 1
 
     in_flight = 0
-    lost = 0
+    lost_ids: set[str] = set()
     for identifier, ts in starts.items():
         if identifier in consumed:
             continue
@@ -205,9 +220,17 @@ def pair_dispatches(
         else:
             # An unreadable ts is NOT assumed young: a row we cannot date cannot be called in
             # flight, and calling it in flight is how a genuinely lost child hides.
-            lost += 1
+            lost_ids.add(identifier)
 
-    open_lost = max(0, lost - acked)
+    lost = len(lost_ids)
+    # ID-bound acknowledgements close only the dispatches that are STILL lost AND named. A
+    # completed dispatch is not in lost_ids, so an ack that referenced it closes nothing — which
+    # is what stops a stale action from acknowledging a different, newer loss.
+    acknowledged_ids = sorted(lost_ids & ack_ids)
+    open_ids = lost_ids - ack_ids
+    legacy_closed = min(len(open_ids), legacy_acked)
+    open_lost = max(0, len(open_ids) - legacy_acked)
+    acked = len(acknowledged_ids) + legacy_closed
     identified = len(starts)
     result: dict[str, Any] = {
         "basis": ("dispatch_start.dispatch_id == subagent_stop.dispatch_id "
@@ -223,6 +246,11 @@ def pair_dispatches(
         "matched": matched,
         "in_flight": in_flight,
         "lost": lost,
+        # The exact ids, not only a count. The remedy needs them to bind an acknowledgement to the
+        # dispatches the operator was shown, and to revalidate each one at write time.
+        "lost_ids": sorted(lost_ids),
+        "acknowledged_ids": acknowledged_ids,
+        "open_lost_ids": sorted(open_ids),
         "open_lost": open_lost,
         "acked": acked,
         "orphan_stops": orphan_stops,
@@ -291,6 +319,7 @@ def health_row(result: Mapping[str, Any], *, check_id: str = "dispatch_matches_s
                 "unattributed_stops", "decisions", "decisions_without_dispatch",
             )
         },
+        "open_lost_ids": list(result.get("open_lost_ids") or []),
     }
 
 

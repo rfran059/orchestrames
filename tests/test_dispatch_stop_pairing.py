@@ -87,7 +87,10 @@ class _StoreCase(unittest.TestCase):
         self._old_data = os.environ.get("ORCHESTRATE_DATA_DIR")
         os.environ["HERMES_HOME"] = str(self.tmp)
         os.environ["ORCHESTRATE_DATA_DIR"] = str(self.data)
-        self.store = OrchestrateStore()
+        # Pinned to the private dir: resolve_data_dir() may fall back to the operator's real
+        # ~/.hermes when the host storage module is not importable, and a test that then reads its
+        # own empty tmp dir measures nothing. The fixture must own the file it asserts on.
+        self.store = OrchestrateStore(data_dir=self.data)
         self.store.set_enabled(True)
         self.runtime = OrchestrateRuntime(store=self.store, get_settings=lambda: None)
 
@@ -202,6 +205,48 @@ class UnmatchedDispatchStaysVisible(unittest.TestCase):
         self.assertEqual(result["open_lost"], 1,
                          "one acknowledgement retires ONE dispatch, not the whole gap")
         self.assertFalse(result["ok"])
+
+
+class AcknowledgementsAreBoundToIds(unittest.TestCase):
+    """An ack closes the dispatches it NAMES, revalidated against the current pairing."""
+
+    def test_an_id_bound_ack_closes_only_the_named_dispatch(self) -> None:
+        rows = [_start(CHILD, 4 * 3600), _start(CHILD_TWO, 4 * 3600),
+                {"event": "dispatch_reconciled", "dispatch_ids": [CHILD]}]
+        result = pair_dispatches(rows)
+        self.assertEqual(result["lost"], 2)
+        self.assertEqual(result["acknowledged_ids"], [CHILD])
+        self.assertEqual(result["open_lost_ids"], [CHILD_TWO],
+                         "the id that was NOT named must stay open")
+        self.assertEqual(result["open_lost"], 1)
+        self.assertFalse(result["ok"])
+
+    def test_an_ack_for_a_completed_dispatch_cannot_close_a_newer_loss(self) -> None:
+        """The race the judge described: the named dispatch finished, a different one went overdue.
+
+        A count-based ack would subtract one from whatever is lost at READ time, retiring the new
+        loss the operator never saw. An id-bound ack that names the finished dispatch closes nothing.
+        """
+        rows = [
+            _start(CHILD, 4 * 3600),                # the dispatch the gap was displayed for
+            _start(CHILD_TWO, 4 * 3600),            # a different dispatch, also overdue
+            _stop(CHILD),                            # ...the displayed one reported back
+            {"event": "dispatch_reconciled", "dispatch_ids": [CHILD]},
+        ]
+        result = pair_dispatches(rows)
+        self.assertEqual(result["lost"], 1)
+        self.assertEqual(result["open_lost_ids"], [CHILD_TWO],
+                         "the stale ack must not retire the newer loss")
+        self.assertEqual(result["acked"], 0)
+        self.assertEqual(result["open_lost"], 1)
+        self.assertFalse(result["ok"])
+
+    def test_ids_are_compared_verbatim_not_as_a_count(self) -> None:
+        rows = [_start(CHILD, 4 * 3600),
+                {"event": "dispatch_reconciled", "dispatch_ids": ["some-other-child"]}]
+        result = pair_dispatches(rows)
+        self.assertEqual(result["open_lost_ids"], [CHILD])
+        self.assertEqual(result["open_lost"], 1, "an id that names nothing closes nothing")
 
 
 class OrphanStopsStayVisible(unittest.TestCase):
