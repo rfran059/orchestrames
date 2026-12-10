@@ -7,15 +7,33 @@ This document is for whoever installs and verifies the plugin in Hermes Agent (W
 The alias table is **operator-authored**: add, remove or retarget entries on the Config page or in
 `config.yaml`, and routing follows. The rows below are the shipped defaults, not a fixed ladder.
 
-| Alias | Role (`agent_role`) | Model Examples | Behaviour |
-|---|---|---|---|
-| **`qwen4`** | `scout`, `worker`, `coder` | `qwen4-35b-a3b` (local Basalt) | Read-only research, explicitly mapped edits, ordinary coding. Vision. Served by the rig, one task at a time. `swift15-nvfp4-lamina` is the same box and an alternative worker (smarter, slower); the rig keeps ONE profile resident. Auto-probed at `http://127.0.0.1:8081/v1/models`. `channels` must equal the engine's `max-running`. |
-| **`swift`** | picked explicitly as a worker (`alias: swift`) | `swift15-nvfp4-lamina` (local Basalt) | Same box, better quality, slower. One task at a time; shares the resident slot with `qwen4`. |
-| **`flint`** | overflow only — not a role default | `recursive/flint-v1.1:free` | Equal-intelligence overflow for local work when Basalt is offline, full, or under light parallelism. Capped by request count. **Text only.** |
-| **`solar`** | first offline route for `scout` / `worker` / `coder` | `upstage/solar-mini-4-5:free` | Same class as flint with a wider window, so long research sweeps compact less. **Text only.** |
-| **`beam`** | `thinker`; offline route for `specialist` / `reviewer` | `reflection/beam-contributor:free` | **Reserved** for long-context synthesis, multi-file refactors, cross-module reasoning. Not a bigger box for cheap work. **Text only.** |
-| **`deepseek`** | Main session + `specialist`, `reviewer` | `deepseek/deepseek-v4.1-flash` | Orchestrator, hardest delegable thinking, vision/UI, escalations, adversarial review. Metered. |
-| **`sol`** | — (judge, not a dispatch role) | `gpt-6.2-sol` | The shipped default judge for `judge_plan` / `judge_check`. Plan billing. |
+| Alias | Category | Role (`agent_role`) | Model Examples | Behaviour |
+|---|---|---|---|---|
+| **`qwen4`** | `local` | `scout`, `worker`, `coder` | `qwen4-35b-a3b` (local Basalt) | Read-only research, explicitly mapped edits, ordinary coding. Vision. Served by the rig, one task at a time. `swift15-nvfp4-lamina` is the same box and an alternative worker (smarter, slower); the rig keeps ONE profile resident. Auto-probed at `http://127.0.0.1:8081/v1/models`. `channels` must equal the engine's `max-running`. |
+| **`swift`** | `local` | picked explicitly as a worker (`alias: swift`) | `swift15-nvfp4-lamina` (local Basalt) | Same box, better quality, slower. One task at a time; shares the resident slot with `qwen4`. |
+| **`flint`** | `supplemental` | overflow only — not a role default | `recursive/flint-v1.1:free` | Equal-intelligence overflow for local work when Basalt is offline, full, or under light parallelism. Capped by request count. **Text only.** |
+| **`solar`** | `supplemental` | first offline route for `scout` / `worker` / `coder` | `upstage/solar-mini-4-5:free` | Same class as flint with a wider window, so long research sweeps compact less. **Text only.** |
+| **`beam`** | `supplemental` | `thinker`; offline route for `specialist` / `reviewer` | `reflection/beam-contributor:free` | **Reserved** for long-context synthesis, multi-file refactors, cross-module reasoning. Not a bigger box for cheap work. **Text only.** |
+| **`deepseek`** | `main` | Main session + `specialist`, `reviewer` | `deepseek/deepseek-v4.1-flash` | Orchestrator, hardest delegable thinking, vision/UI, escalations, adversarial review. Metered. |
+| **`sol`** | `main` (judge — not a rung) | — (judge, not a dispatch role) | `gpt-6.2-sol` | The shipped default judge for `judge_plan` / `judge_check`. Plan billing. Its entry carries a category, but escalation never reaches it and it is never dispatched. |
+
+The **category** column is not decoration: it is the field the router escalates through. Categories are
+`local → supplemental → main`, a designation on each entry rather than a property of a vendor — any
+provider can be declared `local` and is then probed at its own `health_url` when it declares one.
+Escalation, offline reroute and cap overflow offer only LATER categories, filtered to aliases that can
+take the task; a cooldown alternative may also take a same-rung or cheaper free peer first, but never a
+`local` alias — a local 429 is the rig, not the request.
+Within a category the order is cheapest capability first: smaller declared `context_length`, then the
+shipped table's order as a tie-break, then the name — YAML block order never decides routing. An entry
+with no category falls to `supplemental`, never `main`; a shipped NAME that has been repointed at a
+different provider does not inherit its shipped category.
+
+**Failure thresholds are per category**, not per model: `failure_thresholds: {local: N,
+supplemental: N, main: N}`, default `2` each, accepted 1–20 (`0` is refused because it would silently
+disable escalation). The pre-category keys `escalation.local_fail_threshold` and
+`escalation.deepseek_fail_threshold` are still read, folded onto `local` and `main`;
+`settings.local_fail_threshold` / `settings.deepseek_fail_threshold` exist only as compatibility
+properties over those numbers.
 
 Roles are **chains**, not single aliases: each of `scout`, `worker`, `coder`, `thinker`, `specialist`,
 `reviewer` walks `role_chain.<role>` (up to three hops, primary → secondary → tertiary). With no stored
@@ -33,6 +51,12 @@ never coerced. Leaving it unset means the provider's default.
 Flint, Solar and Beam accept **no image input**; a task carrying images must set
 `vision_required: true` and is rerouted to `deepseek` (or a local Basalt alias).
 
+**Vision model choice is config-only.** The models a vision call may use are exactly `auxiliary.vision`
+plus every alias entry declaring `supports_vision: true` (disabled aliases excluded). Nothing derives a
+model id from a provider name, a catalogue or a response body, and nothing probes a provider to find
+one. When no declared candidate is usable the call raises with the full list of configured candidates
+and the key to change — it fails closed rather than inventing a model.
+
 Parallel subagents are capped at **8** (`delegation.max_concurrent_children: 8` and
 `max_parallel_subagents: 8`) whether Basalt is online or offline; `max_parallel_subagents` is how many
 children are *assigned*, not how many the local engine can run at once.
@@ -42,7 +66,7 @@ children are *assigned*, not how many the local engine can run at once.
 1. **Raw Token & Cache Telemetry Ledger (`telemetry/ledger.py`)**: Tracks `in_new`, `cache_read`, `cache_write`, `out`, `reasoning`, subagent task pass rates, the share of work off the primary alias, and `% local/free` across Session and rolling 24h windows. Persists counters-only (never prompts or tool payloads) to size-rotated `telemetry.jsonl`.
 2. **Cache-Aware Compaction (`telemetry/compaction.py`)**: Registers `ContextEngine` `orchestrate_cache_aware` wrapping Hermes's built-in `ContextCompressor`. Defers soft-threshold compaction (`0.72`) while the prompt cache is warm (`< 300s`), while still compacting immediately at the hard ceiling (`0.88`) or once TTL cools.
 3. **Quality-Preserving Loop Guard (`telemetry/loop_guard.py`)**: Blocks repeated identical failing tool calls (`3x`) and `A -> B -> A -> B` failing oscillations without ever downgrading the orchestrator model.
-4. **Task-Level-Only Escalation (`telemetry/escalation.py`)**: Wired directly into `OrchestrateDelegationProvider.route_task()`. Only failed delegated tasks are promoted on retry, along the configurable `telemetry.escalation_ladder` (default `qwen4 -> beam -> deepseek`). Flint and solar are not rungs — they are equal-intelligence alternatives, so a failure climbs provider-side. A failed task never escalates into the judge.
+4. **Task-Level-Only Escalation (`telemetry/escalation.py`)**: Wired directly into `OrchestrateDelegationProvider.route_task()`. Only failed delegated tasks are promoted on retry, along the configurable `telemetry.escalation_ladder` (default `qwen4 -> beam -> deepseek`). Flint and solar are not rungs — they are equal-intelligence alternatives, so a failure climbs provider-side. Routing escalation proper is category-driven: offline reroute and cap overflow walk `local → supplemental → main` and choose among the aliases that can take the task, never by model name. A failed task never escalates into the judge.
 5. **CLI & Desktop Observability (`telemetry/commands.py`, `telemetry/bridge.py`, `desktop/plugin.js`)**: Adds `/tokens [session|24h|reset]` and `/orchestrate tokens`, REST routes (`GET /api/plugins/orchestrate/telemetry`, `POST /api/plugins/orchestrate/reset`), throttled live `telemetry.updated` broadcasts, and a zero-build ESM Desktop status-bar chip.
 
 ## 3. File Inventory
@@ -51,11 +75,12 @@ children are *assigned*, not how many the local engine can run at once.
 |---|---|
 | `plugin.yaml` | Manifest declaring exact `provides_tools` and `provides_hooks` (11) |
 | `__init__.py` | `register(ctx)` wiring delegation, telemetry, compaction, health monitor, aux tasks, tools, hooks, `/orchestrate`, `/tokens`, skill |
-| `settings.py` | Alias defaults, billing classes, thinking vocabulary, role/aux chains, per-alias caps, offline reroute |
+| `settings.py` | Alias defaults and their categories, billing classes, thinking vocabulary, role/aux chains, per-alias caps, per-category failure thresholds, offline reroute |
 | `health.py` | Fast, thread-safe, TTL-cached HTTP health probe for Basalt |
 | `schemas.py` | Tool schemas and structured JSON verdict schemas |
-| `delegation.py` | `OrchestrateDelegationProvider` (live Basalt probe, offline auto-reroute, task-level escalation, refuses to dispatch a single-shot judge alias) |
-| `gates.py` | Single-shot `judge_plan` and `judge_check` on the configured judge alias, with the judge budget and fallback route |
+| `vision_policy.py` | Config-only vision resolution: `auxiliary.vision` plus `supports_vision` aliases, fail-closed with the candidates named |
+| `delegation.py` | `OrchestrateDelegationProvider` (live Basalt probe, offline auto-reroute, category escalation, task-level escalation, refuses to dispatch a single-shot judge alias) |
+| `gates.py` | Single-shot `judge_plan` and `judge_check` on the configured judge alias, with the judge budget and fallback route; the command-string provider-egress guard |
 | `gitstate.py` | Windows-safe UTF-8 git diff collector; SHA-256 fingerprint over HEAD vs the working tree (staging-order independent) plus every untracked file's full content; and `staged_index_problem`, which refuses a commit whose index differs from the reviewed worktree |
 | `rules.py` | Turn context builder (live Basalt ONLINE/OFFLINE state), high-risk regexes, Windows `git.exe` matchers |
 | `runtime.py` | Core lifecycle hooks + `orchestrate_lane` & `orchestrate_status` (includes telemetry summary) |
@@ -83,8 +108,8 @@ Verified layout (this describes the reference install — adapt the paths to you
   `/api/plugins/orchestrate/{telemetry,reset}`.
 - `config.yaml`: `delegation.backend: orchestrate`, the `delegation.backends.orchestrate`
   block, the `judge_alias` setting (which alias serves `judge_plan` / `judge_check`),
-  `auxiliary.judge_sol` / `judge_fallback`, `context.engine: orchestrate_cache_aware`, and
-  `plugins.enabled: [..., orchestrate]`.
+  `failure_thresholds` (per category), `auxiliary.judge_sol` / `judge_fallback`,
+  `context.engine: orchestrate_cache_aware`, and `plugins.enabled: [..., orchestrate]`.
 
 Re-verify after any edit:
 
@@ -130,6 +155,26 @@ hermes plugins doctor   "<plugins>/orchestrate" --ci
   as sandboxing. `judge_plan(gate="plan")` is optional advisory review and blocks no edits.
 - **`sol_plan` / `sol_check` are deprecated aliases** for `judge_plan` / `judge_check`. Both names
   keep working; new configs, prompts and docs should use the judge names.
+- **Categories, not a vendor ladder.** Each entry's `category` (`local` / `supplemental` / `main`)
+  decides escalation. Any provider can be declared `local` — the designation is the entry's field, and
+  the Basalt probe only resolves model ids for the aliases that share that endpoint. `failure_thresholds`
+  is per category (default 2, range 1–20); the old `escalation.local_fail_threshold` /
+  `escalation.deepseek_fail_threshold` keys are read and folded onto `local` / `main`.
+- **The shipped table is a seed.** The Config page and the writer share one definition of which aliases
+  exist, so an alias the page shows is never rejected as unknown. A shipped default the file does not
+  declare (in practice the single-shot judge) is materialised into `config.yaml` by the first write that
+  targets it; after that the file entry is the only truth, and a deleted judge is not re-seeded.
+- **The judge is swappable.** `judge_alias` resolves through the alias table at call time, so it may
+  name a local Basalt alias, another provider, or a renamed/replaced entry. `judge_plan` /
+  `judge_check` call it directly and never through the subagent spawner; a single-shot entry is refused
+  as a child on its own `single_shot` capability, not because it is the judge. An unknown name raises
+  and lists every available alias.
+- **Subagents get no shell unless the task grants it.** `delegate_task` children run without
+  `terminal` / `execute_code` unless their task declares `allow_shell: true` (the default is `false`);
+  the refusal names `allow_shell`. As a secondary tripwire the plugin's `pre_tool_call` egress guard
+  refuses a code/shell call whose command string references `auth.json` / `.env` or a known/configured
+  model-provider host, and names the configured vision models. It is command-string scoped — a
+  deterrent and early warning, not a sandbox.
 
 ## 5. Smoke test
 

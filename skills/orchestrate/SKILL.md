@@ -1,6 +1,6 @@
 ---
 name: orchestrate
-description: Adaptive alias-table orchestration playbook — role chains, per-alias thinking/caps, vision routing, the configurable judge gate, and telemetry guardrails.
+description: Adaptive alias-table orchestration playbook — categories with per-category thresholds, role chains, per-alias thinking/caps, config-only vision, the swappable judge gate, and guardrails.
 ---
 
 # Orchestrate Playbook (adaptive alias table + guardrails)
@@ -11,19 +11,23 @@ Work is dispatched by **role** into an alias table the operator authors; the orc
 
 ## The team (shipped defaults — not a fixed set)
 
-| Alias | Roles (`agent_role`) | Model Examples | Use for |
-|---|---|---|---|
-| **`qwen4`** | `scout`, `worker`, `coder` | `qwen4-35b-a3b` (local Basalt) | **Read-only** parallel repo research, `file:line` mapping, grep sweeps; explicitly mapped mechanical edits on disjoint files; ordinary multi-turn coding and test loops. Vision. ONE task at a time. |
-| **`swift`** | picked explicitly (`alias: swift`) | `swift15-nvfp4-lamina` (local Basalt) | Harder coding where quality beats speed. Same box as qwen4 — one resident profile at a time. |
-| **`flint`** | overflow, not a role default | `recursive/flint-v1.1:free` | Equal-intelligence overflow when Basalt is offline, full, or you need light parallelism. **Text only.** |
-| **`solar`** | first offline route for `scout`/`worker`/`coder` | `upstage/solar-mini-4-5:free` | Same class as flint with a wider window, so long sweeps compact less. **Text only.** |
-| **`beam`** | `thinker`; offline route for `specialist`/`reviewer` | `reflection/beam-contributor:free` | **Reserved for work the small models cannot hold:** long-context synthesis, multi-file refactors, cross-module reasoning, debugging that spans modules. Not a bigger box for cheap work. **Text only.** |
-| **`deepseek`** | `specialist` / `reviewer` / main session | `deepseek/deepseek-v4.1-flash` | Hardest delegable thinking, complex cross-file architecture, UI/image tasks, escalations, independent adversarial review. Vision. |
-| **`sol`** | — (judge, not a dispatch role) | `gpt-6.2-sol` | The shipped default judge for `judge_plan` / `judge_check`. Cannot edit files, cannot be dispatched as a subagent. |
+| Alias | Category | Roles (`agent_role`) | Model Examples | Use for |
+|---|---|---|---|---|
+| **`qwen4`** | `local` | `scout`, `worker`, `coder` | `qwen4-35b-a3b` (local Basalt) | **Read-only** parallel repo research, `file:line` mapping, grep sweeps; explicitly mapped mechanical edits on disjoint files; ordinary multi-turn coding and test loops. Vision. ONE task at a time. |
+| **`swift`** | `local` | picked explicitly (`alias: swift`) | `swift15-nvfp4-lamina` (local Basalt) | Harder coding where quality beats speed. Same box as qwen4 — one resident profile at a time. |
+| **`flint`** | `supplemental` | overflow, not a role default | `recursive/flint-v1.1:free` | Equal-intelligence overflow when Basalt is offline, full, or you need light parallelism. **Text only.** |
+| **`solar`** | `supplemental` | first offline route for `scout`/`worker`/`coder` | `upstage/solar-mini-4-5:free` | Same class as flint with a wider window, so long sweeps compact less. **Text only.** |
+| **`beam`** | `supplemental` | `thinker`; offline route for `specialist`/`reviewer` | `reflection/beam-contributor:free` | **Reserved for work the small models cannot hold:** long-context synthesis, multi-file refactors, cross-module reasoning, debugging that spans modules. Not a bigger box for cheap work. **Text only.** |
+| **`deepseek`** | `main` | `specialist` / `reviewer` / main session | `deepseek/deepseek-v4.1-flash` | Hardest delegable thinking, complex cross-file architecture, UI/image tasks, escalations, independent adversarial review. Vision. |
+| **`sol`** | `main` (judge — not a rung) | — (judge, not a dispatch role) | `gpt-6.2-sol` | The shipped default judge for `judge_plan` / `judge_check`. Cannot edit files, cannot be dispatched as a subagent. |
 
 Read the **live** table (`orchestrate_status`, or the delegation tool schema) before assuming an alias exists: the operator can add, remove or retarget entries and the names above will drift. `Model Examples` is what each shape points at today, not a supported set.
 
-**Roles are chains, not rungs.** Each role walks `role_chain.<role>` — up to three hops, primary → secondary → tertiary. With no stored chain it derives the two legacy hops (`role_default_aliases` then `offline_role_aliases`). Auxiliary work (approval, compression, judge, vision, title generation) is assigned by alias name too, with its own fallback hops.
+**Escalate through the CATEGORY, never a name.** Each entry has `category` = `local` | `supplemental` | `main`, and that is the escalation order. Escalation, offline reroute and cap overflow offer only LATER categories, filtered to the aliases that can take the task, and within a category ordered cheapest-capability-first (smaller declared `context_length`). A cooldown alternative may also take a same-rung or cheaper free peer first, but never a `local` alias — a local 429 is the rig, not the request. YAML block order never decides routing. An entry with no category is `supplemental`, never `main`. `local` is a DESIGNATION: any provider can be declared local, so do not decide locality from a provider or model name.
+
+**Failure thresholds are per category**, not per model: `failure_thresholds: {local, supplemental, main}`, default 2 each. The old `local_fail_threshold` / `deepseek_fail_threshold` names are compatibility readers over the `local` / `main` numbers.
+
+**Roles are chains.** Each role walks `role_chain.<role>` — up to three hops, primary → secondary → tertiary. With no stored chain it derives the two legacy hops (`role_default_aliases` then `offline_role_aliases`). Auxiliary work (approval, compression, judge, vision, title generation) is assigned by alias name too, with its own fallback hops.
 
 **Thinking effort is per alias.** Where the provider supports a level set (local Basalt `qwen4`/`swift`, `commandcode`, `openai-codex`), the alias entry's `reasoning_effort` travels on the route; anywhere else the host ignores it and no control is offered. A level outside that alias's set is refused, not coerced. Set `alias` to any name in the live table to override a role's default. Give `scout` and `reviewer` read-only toolsets and state `"Do not edit files"` in their brief.
 
@@ -33,7 +37,24 @@ The text-only aliases in the shipped table (Flint 1.1, Solar Mini 4.5, Beam 1.0 
 
 - Set `vision_required: true` on any task that carries images. The plugin reroutes it to **deepseek** (vision), or to **local Basalt** when DeepSeek is unavailable, and tags the route `vision-rerouted`. Asking for `alias=flint`/`alias=beam` cannot override this.
 - Cheapest correct pattern: inspect the image yourself with `vision_analyze` and pass the findings to a text-only alias as text.
+- **Only configured models may do vision.** The permitted set is the host's `auxiliary.vision` plus every alias whose entry declares `supports_vision: true` (disabled aliases excluded). When none is usable the call fails closed and lists those candidates — report the error. Never invent a model id, probe a provider for one, POST raw HTTP to an endpoint, or read `auth.json` / `.env`. A subagent that does is blocked by the egress guard, and the durable fix is a config edit.
 - `qwen4` / `swift` (local Basalt) accept images, but the rig holds ONE resident profile and DOES swap on demand — measured `swift -> qwen4 -> swift` all HTTP 200 at ~20-25s per switch — so mixing them is expensive, not impossible. Vision is read from each alias's OWN model on the live endpoint, not from whichever quant happens to be resident.
+
+## Subagents: shell is opt-in
+
+A delegated child runs with **no `terminal` and no `execute_code`** unless its task declares
+`allow_shell: true`; the default is `false` and the host removes the shell toolsets plus
+`process_manage` / browser / desktop command runners. That is deliberate — children once answered a
+broken `vision_analyze` by opening `execute_code`, reading keys from `auth.json` / `.env` and POSTing
+raw HTTP to providers nobody had configured. So write briefs to that boundary: state the exact file
+edits and the proof command for the parent to run, or set `allow_shell: true` on the task that must run
+commands. A denied call fails naming `allow_shell`; do not work around it.
+
+The plugin's **egress guard** is the secondary tripwire, not the control: on code/shell calls it reads
+the command string and refuses a credential-file reference (`auth.json`, `.env`; templates exempt) or a
+known/configured model-provider host, naming the configured vision models in the refusal. It is
+command-string scoped — a helper script, base64, or an indirect URL gets past it — so never treat it as
+a sandbox. It runs before the mode/lane checks, so it applies even with orchestrate off.
 
 ## Local Basalt Availability & Offline Auto-Skip
 
@@ -43,7 +64,11 @@ Before every turn and before any local (`qwen4`/`swift`) dispatch, the plugin pr
 
 ## The table is yours to change
 
-Nothing in this playbook should be read as "the supported set". The operator can add an alias on the Config page (or in `config.yaml`) with its own provider, model id, billing class, vision flag, thinking effort, role-chain position, aux-route assignment, caps and judge selection. If a route is missing or misrouted, the fix is a config edit, not a code change — check `/orchestrate probe` and `/orchestrate status` before blaming the router.
+Nothing in this playbook should be read as "the supported set". The operator can add an alias on the Config page (or in `config.yaml`) with its own provider, model id, **category**, billing class, vision flag, thinking effort, role-chain position, aux-route assignment, caps and judge selection, and can set a failure threshold per category. If a route is missing or misrouted, the fix is a config edit, not a code change — check `/orchestrate probe` and `/orchestrate status` before blaming the router.
+
+The shipped table is a **seed**, not a second layer: the page and the writer share one definition of which aliases exist, and a shipped entry the file omits is materialised by the first write that targets it. So any alias — including the judge — can be renamed, repointed, recategorised or deleted, and the edit sticks.
+
+**The judge is swappable.** `judge_alias` (default `sol`) resolves through the alias table at call time, so it can name a local alias, another provider, or a replacement entry you added. `judge_plan` / `judge_check` call it directly — never through the subagent spawner — and `sol_plan` / `sol_check` are deprecated forwarding aliases. A single-shot entry is refused as a child on its own capability, not because it is the judge; an unknown `judge_alias` raises and lists the real names instead of silently judging with something else.
 
 ## Verifying a routing/capacity claim
 
@@ -275,13 +300,21 @@ within the gateway process. When an alias is exhausted the route overflows to `f
 (the shipped default is `deepseek`, paid) and is labelled `cap-overflow`; set it to `refuse` to fail
 instead. Check headroom with `/orchestrate budget`.
 
-## Escalation Ladder
+## Escalation and per-category thresholds
 
-The plugin tracks consecutive failing test/build commands in `post_tool_call`:
+The plugin tracks consecutive failing test/build commands in `post_tool_call`. The trigger points are
+per **category**, not per model, and each is independently configurable
+(`failure_thresholds: {local, supplemental, main}`, default 2, range 1–20):
+
 1. If local `worker` stalls on an edit, move up to `coder` or `thinker` (Beam) — failed delegated tasks also auto-escalate on retry.
-2. **2 consecutive test/build failures** → stop retrying on the small aliases; delegate to `agent_role=specialist` (`alias=deepseek`) with the failing command, exact error output, and prior attempts.
-3. **4 consecutive test/build failures** (2 more failures after escalating to DeepSeek) → call `judge_plan(gate="deadlock", ...)` once with the failing command, exact output, code excerpts, and failed hypotheses.
+2. **At the `local` threshold (default 2 consecutive failures)** the banner tells you to stop retrying on the local and supplemental rungs: delegate to `agent_role=specialist` — an alias in the `main` category (`deepseek` in the shipped table) — with the failing command, exact error output, and prior attempts.
+3. **At the `local` + `main` thresholds (default 4 total)** it declares the ladder stuck: call `judge_plan(gate="deadlock", ...)` once with the failing command, exact output, code excerpts, and failed hypotheses.
 4. If still blocked after the deadlock diagnosis, summarize the evidence and ask the user.
+
+The `supplemental` threshold is stored and editable beside the other two; the banner's two decision
+points are the local threshold and local + main. Raising the local number makes the plugin tolerate more
+churn before it recommends the paid rung; it never changes *which* rung that is — that is the category
+order.
 
 ## Brief Format (for `delegate_task`)
 
