@@ -1125,3 +1125,89 @@ edges across a timezone change, which no host-portability fixture can establish.
 migration, capacity and measurement tests remain green; the only behavioural expectation updated is
 R39.1's `ambiguous_cycle_row` fixture, which is now the stricter `foreign_cycle_row` because its
 addressed key is explicitly qualified.
+
+## R42 — Judge review round 13: a cumulative diff over the cap returned `stop`; slices are the remedy (2026-12-09)
+
+**Verdict.** The judge returned **`stop`** on the cumulative change `41f0e05`..`7c23cca` (9 commits,
+55 files, +12221/−1129) at fingerprint **`e02e2bbf2af6c5e3`**. R40 and R41 describe their own trees and
+are HISTORICAL here; no entry before this one described the cumulative tree, and this entry does not
+describe the working tree above `7c23cca` either (see the scope note at the end).
+
+**Why the `stop` could not unblock a commit — the mechanical reason, not a code defect.** The judge's
+diff input is capped at **500,000 characters**. This candidate submitted **983,544** characters
+(measured independently: `git diff 41f0e05 7c23cca | wc -c` = 985,055 including git's own headers); the
+judge received and reviewed the first 500,000 and never saw the remainder. A verdict returned over a
+truncated input cannot certify the tree it names, so **no commit or push may be released on it** — and
+the truncation, not the change, is what made the review incomplete. Re-submitting the same cumulative
+diff would hit the same cap and produce the same non-answer, which is why the remedy below is structural.
+
+### R42.1 — Five real findings in the reviewed half (each named once)
+
+1. **Judge identity matched on the model string only, plus a name-keyed `sol` retry.** Attribution
+   compared the response MODEL, so another provider serving the same model id was credited as the
+   selected judge and the judge budget was charged for it; on an override denial the legacy aux retry
+   was chosen because the alias was NAMED `sol`, not because it was the selected route. Pinned by
+   `tests/test_judge_route_identity.py`.
+2. **`judge_alias_map()` re-inserted a synthetic `sol`.** Renaming or deleting the judge left it in the
+   runtime's candidate set for ever while the page applied a different seeding rule and the writer
+   accepted `sol` from an alias table that omitted it. Pinned by `tests/test_judge_alias_candidates.py`.
+3. **The dashboard health check was never wired to exact-ID pairing.** `dispatch_matches_stop` and the
+   identical formula in `apply_remedy("reconcile_silent_dispatch")` subtracted lifetime totals —
+   `route rows - stop rows - acknowledged` — so two populations that never shared an id were compared,
+   an in-flight child counted as lost, and a stop belonging to nothing stayed invisible. Pinned by
+   `tests/test_dashboard_dispatch_pairing.py`.
+4. **An aux `route_disable` desynced the persisted `auxiliary.<task>` pair.** The page recomputes an
+   aux destination as the first ENABLED hop of `aux_chain`, but the host routes from
+   `auxiliary.<task>.{provider, model}`; `route_disable` changed the disabled set without touching that
+   pair, so the page reported the fallback while the host kept calling the disabled primary. Pinned by
+   `tests/test_aux_pair_sync.py`.
+5. **The supplemental threshold governed no decision.** The page saved
+   `failure_thresholds.supplemental`, but escalation jumped from the local threshold to a main-rung
+   recommendation and the deadlock threshold was local+main, so raising ONLY `supplemental` changed
+   nothing — a control that looked live and did nothing. Pinned by
+   `tests/test_supplemental_threshold.py`.
+
+**Status of the five, stated at its own level.** Each has a fix and a regression module in the change
+now sitting on top of `7c23cca` (uncommitted). Measured in the working tree at the time of writing:
+`python -m unittest tests.test_judge_route_identity tests.test_judge_alias_candidates
+tests.test_dashboard_dispatch_pairing tests.test_aux_pair_sync tests.test_supplemental_threshold -q`
+-> `Ran 38 tests ... OK`. **That is a unit measurement of a DIRTY tree, not a verdict**: `gates.py`,
+`settings.py`, `rules.py`, `dashboard/_aggregate.py` and the five test modules are being edited, so no
+green count here certifies a tree and none may be quoted as one. The unit status of these rows is
+`VERIFIED-TEST` at most; nothing here is `VERIFIED-LIVE`, and O1–O4 remain OPEN.
+
+### R42.2 — Remedy: judge SLICES under the cap, each bound to its own tree and proof
+
+The cap is not going to move because an entry is long. A slice is therefore the reviewable unit:
+
+- **One slice = one root cause**, small enough that `git diff <base> <head> | wc -c` stays clear of
+  500,000 characters. Measure it before submitting; the number belongs in the entry, because "it fit"
+  is a claim about a measurement.
+- **Each slice is bound to its own tree**: `git rev-parse HEAD`, `git write-tree` of the staged index,
+  the sha256 of its diff, and a proof record written OUTSIDE the tree (R40's rule — writing the tree id
+  into a file that is part of the tree changes the id it names). A slice's entry quotes only its own
+  numbers; no cumulative count, no "and also" from the previous slice.
+- **A slice that does not fit is split by FILE FAMILY**, never by "review the first half of one diff".
+  A truncated review has no boundary an author can act on, which is exactly what produced this `stop`.
+- When the slices are individually released, the cumulative tree is described by their composite — the
+  ledger says which slices it comprises, not a fresh 500,000-character draft.
+
+**Why this is the right answer and not a workaround:** a `stop` on a slice names a defect in code that
+was actually read. A `stop` on a truncated draft names only the truncation, and cannot distinguish a
+clean tree from a broken one — so it can neither unblock a commit nor direct a fix.
+
+### R42.3 — Earlier history, stated plainly
+
+The accounting change was committed and **pushed at `6100a92` before approval, on operator instruction**.
+Its commit message names `docs/REQUEST-LEDGER.md` R41 as the record of its three open findings; at that
+commit R41 did not yet exist — the entry was written afterwards, in `7c23cca`, and does document exactly
+those three (R41.1 A, R41.1 B1, R41.3 B2). That is a forward reference that was honoured, not an entry
+rewritten after the fact. The findings were then fixed **at the root** in `ce0a03f`: release request
+kinds became explicit (`qualified` / `bare` / `counter_only`), and cycle bounds are persisted on the
+booking row with a one-way legacy fallback, so the three no longer share the implicit-fallback cause.
+The push-before-approval is recorded here rather than retro-approved: it is why the review trail of this
+period is read from git and from the fingerprints in each entry, not from commit messages.
+
+**Scope of THIS entry.** It records a verdict, a cause and a process remedy, and claims no gate
+behaviour of its own. Unit tests only; O1–O4 remain OPEN and no live gateway was observed. R40 and R41
+are untouched; this entry is appended.

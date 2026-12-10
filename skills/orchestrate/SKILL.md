@@ -48,7 +48,10 @@ A delegated child runs with **no `terminal` and no `execute_code`** unless its t
 broken `vision_analyze` by opening `execute_code`, reading keys from `auth.json` / `.env` and POSTing
 raw HTTP to providers nobody had configured. So write briefs to that boundary: state the exact file
 edits and the proof command for the parent to run, or set `allow_shell: true` on the task that must run
-commands. A denied call fails naming `allow_shell`; do not work around it.
+commands. A denied call fails naming `allow_shell`; do not work around it. This denial is implemented by
+the installed host, not by this plugin: on a host without per-task `allow_shell` the child inherits the
+parent's toolsets and the egress guard below (command-string scoped) is the only mitigation — see
+`INTEGRATION.md` §5 for the preflight before relying on it.
 
 The plugin's **egress guard** is the secondary tripwire, not the control: on code/shell calls it reads
 the command string and refuses a credential-file reference (`auth.json`, `.env`; templates exempt) or a

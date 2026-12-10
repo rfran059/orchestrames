@@ -272,7 +272,8 @@ docs start claiming otherwise.
 ## Subagents: no shell unless the task asks
 
 A delegated child gets **no `terminal` and no `execute_code`** unless its task declares
-`allow_shell: true`. That is the default (`false`), decided by the host: the shell toolsets are removed
+`allow_shell: true`. That is the default (`false`), decided by the host — and only by a host revision
+that declares per-task `allow_shell` at all: the shell toolsets are removed
 from the child's enabled list and added to its disabled list, and shell-equivalent tools with harmless
 siblings (`process_manage`, `browser_exec`, `computer_use`) are dropped by name. It exists because
 subagents once hit a `vision_analyze` failure, opened `execute_code`, read keys out of `auth.json` /
@@ -290,6 +291,11 @@ base64, or an indirect URL gets past it — so treat it as a deterrent and an ea
 sandbox. It runs before the mode and lane checks, so it applies even with orchestrate mode off. The
 durable control is host-level credential isolation: do not mount `auth.json`/`.env` into a child, and
 allow egress only to the model router.
+
+Whether the denial exists at all is a property of the installed host, not of this plugin — nothing in
+this repository implements it. [`INTEGRATION.md` §5](INTEGRATION.md#5-host-revision-dependency-allow_shell)
+carries the non-destructive preflight that says which host you have, and what protects a child if it does
+not.
 
 ## Telemetry
 
@@ -340,7 +346,7 @@ the host-specific provider/endpoint corrections, and the smoke test.
 Standard library only, no network, no API keys:
 
 ```bash
-python -m unittest discover -s tests -q     # 962 tests
+python -m unittest discover -s tests -q     # 1000 tests
 ```
 
 ## Layout

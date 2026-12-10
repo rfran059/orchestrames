@@ -145,6 +145,7 @@ SOL_JUDGE_ALIAS: dict[str, Any] = {
     "model": "gpt-6.2-sol",
     "context_length": 1_050_000,
     "billing": "plan",
+    "allowance_unit": "plan",
     "supports_vision": False,
     "single_shot": True,
     # The judge's ALIAS entry carries a category like any other row, but the judge itself is not a
@@ -172,6 +173,61 @@ DEFAULT_ALIAS_ENTRIES: dict[str, dict[str, Any]] = {
     **{str(t["name"]): dict(t) for t in DEFAULT_ALIASES if t.get("name")},
     DEFAULT_JUDGE_ALIAS: dict(SOL_JUDGE_ALIAS),
 }
+
+
+def judge_seed_applies(
+    entries: Any, judge_alias: Any = "",
+) -> bool:
+    """Whether the shipped judge entry is the EFFECTIVE judge for this alias table.
+
+    THE one seeding rule. `judge_alias_map()` (what a verdict resolves against), the dashboard
+    payload (`_alias_table`) and the writer's validation all read it, so the three can never
+    disagree about whether `sol` exists — which is how the page could offer a judge the runtime
+    would not resolve, and how a deleted judge came back on the next read.
+
+    A seed is offered ONLY while the config has no judge of its own:
+
+    * a table with a `sol` entry already has it (the file entry wins);
+    * a table that names a DIFFERENT `judge_alias`, or that already carries a single-shot (judge)
+      entry, has decided for itself. Injecting `sol` there is the reported defect: deleting or
+      replacing the judge left it in the runtime candidate set forever.
+
+    A deletion therefore STICKS: removing the acting judge is refused (the writer will not leave
+    the gate resolving a name that does not exist), so a real removal is always preceded by
+    re-pointing `judge_alias`, and a reload of that config resolves without `sol`. No table at all
+    seeds nothing — inventing an alias for an empty config made every role look dangling.
+    """
+    rows = [
+        row for row in (entries or [])
+        if isinstance(row, Mapping) and str(row.get("name") or "").strip()
+    ]
+    if not rows:
+        return False
+    seed = canonical_alias(DEFAULT_JUDGE_ALIAS)
+    if seed in {canonical_alias(str(row.get("name"))) for row in rows}:
+        return False
+    wanted = canonical_alias(str(judge_alias or "").strip())
+    if wanted and wanted != seed:
+        return False
+    return not any(bool(row.get("single_shot")) for row in rows)
+
+
+def effective_alias_entries(
+    entries: Any, *, judge_alias: Any = "",
+) -> list[dict[str, Any]]:
+    """The alias rows the JUDGE resolves against: the configured entries plus, at most once, the
+    shipped judge seed — materialised HERE, in one migration, instead of injected at every read.
+
+    Returns copies, so a caller (the dashboard payload, a writer) can edit a row without mutating
+    the settings object it came from.
+    """
+    rows = [
+        dict(row) for row in (entries or [])
+        if isinstance(row, Mapping) and str(row.get("name") or "").strip()
+    ]
+    if judge_seed_applies(rows, judge_alias):
+        rows.append(dict(SOL_JUDGE_ALIAS))
+    return rows
 
 
 # ---------------------------------------------------------------------------------- categories
@@ -975,14 +1031,18 @@ class OrchestrateSettings:
         return {str(t["name"]): dict(t) for t in self.aliases if isinstance(t, dict) and t.get("name")}
 
     def judge_alias_map(self) -> dict[str, dict[str, Any]]:
-        """The alias table as the JUDGE sees it: every configured alias plus the built-in Sol entry.
+        """The alias table as the JUDGE sees it: the configured aliases plus, under ONE rule
+        (`judge_seed_applies`), the shipped `sol` entry.
 
         `sol` is not a dispatchable alias (it is single-shot and never a subagent), so it does not
-        live in `self.aliases`. It still has to be resolvable by name, and a config that defines its
-        own `sol` entry must WIN over the built-in one.
+        live in `self.aliases`. It is resolved through `effective_alias_entries`, the same helper
+        the dashboard payload and its writer validate against — so removing or replacing the judge
+        takes it out of this candidate set too, instead of a synthetic row resurrecting it.
         """
-        table = self.alias_map()
-        table.setdefault(canonical_alias(DEFAULT_JUDGE_ALIAS), dict(SOL_JUDGE_ALIAS))
+        table: dict[str, dict[str, Any]] = {}
+        for entry in effective_alias_entries(self.aliases, judge_alias=self.judge_alias):
+            key = canonical_alias(str(entry.get("name")))
+            table[key] = {**entry, "name": key}
         return table
 
     def judge_alias_names(self) -> list[str]:
@@ -1150,8 +1210,33 @@ class OrchestrateSettings:
 
         The two ends of the ladder, not a sum over every category: `supplemental` sits between them
         and its threshold governs when to leave IT, not when the ladder has failed as a whole.
+
+        ONE ORDERING GUARD: the ladder cannot be declared dead before the main rung was ever
+        recommended, so an operator who raises `supplemental` past `local + main` gets the deadlock
+        point one failure after that recommendation instead of a deadlock that swallows it. With the
+        shipped thresholds (and any sane ordering) this is exactly `local + main`.
         """
-        return self.failure_threshold_for("local") + self.failure_threshold_for("main")
+        return max(
+            self.failure_threshold_for("local") + self.failure_threshold_for("main"),
+            self.main_escalation_threshold() + 1,
+        )
+
+    def main_escalation_threshold(self) -> int:
+        """Consecutive failures at which the banner may recommend the MAIN rung.
+
+        The `supplemental` threshold governs the step the middle rung is responsible for, so a
+        main-rung recommendation needs BOTH rungs cleared: `max(local, supplemental)`.
+
+        This is what keeps the supplemental control alive. With the shipped defaults (2/2) the two
+        rungs trip together and escalation goes straight to `main`, exactly as before. Raise only
+        `supplemental` and the recommendation moves to the new number, with a real intermediate step
+        (move to the supplemental rung) in between — so changing that one control changes a
+        decision instead of being saved and ignored.
+        """
+        return max(
+            self.failure_threshold_for("local"),
+            self.failure_threshold_for("supplemental"),
+        )
 
     #: Back-compat readers for code that predates categories (the runtime's failure counter).
     #: They resolve THROUGH the categories, so there is one stored number per category and no

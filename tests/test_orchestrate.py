@@ -824,6 +824,17 @@ class TestDashboardAggregate(unittest.TestCase):
         agg.data_dir = lambda: tmp  # type: ignore[assignment]
         self.addCleanup(shutil.rmtree, tmp.parent.parent, True)
 
+        # DETERMINISTIC FIXTURE: a dispatch that started four hours ago and never reported back
+        # guarantees one red check with an actionable remedy, whatever the machine's own ledger
+        # happens to hold. Without it this test silently skipped on a clean ledger.
+        import json as _json
+        import time as _time
+
+        _stale = _time.strftime("%Y-%m-%dT%H:%M:%SZ", _time.gmtime(_time.time() - 4 * 3600))
+        with open(tmp / "ledger.jsonl", "a", encoding="utf-8") as fh:
+            fh.write(_json.dumps({"ts": _stale, "event": "dispatch_start",
+                                  "dispatch_id": "remedy-fixture-1"}) + "\n")
+
         before = {c["id"]: c["ok"] for c in agg.overview()["health"]["checks"]}
         remedy_actions = [
             c["action"] for c in agg.overview()["health"]["checks"]

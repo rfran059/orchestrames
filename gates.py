@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 
 from . import gitstate, planfile, vision_policy
 from .schemas import JUDGE_CHECK_VERDICT_SCHEMA, JUDGE_PLAN_VERDICT_SCHEMA
-from .settings import DEFAULT_JUDGE_ALIAS, OrchestrateSettings, canonical_alias
+from .settings import OrchestrateSettings
 from .store import OrchestrateStore
 
 # ── Provider egress / credential guard ────────────────────────────────────────────────────────
@@ -382,6 +382,62 @@ def _answered_by(model: str | None, patterns: list[str] | tuple[str, ...]) -> bo
     return False
 
 
+def _provider_matches(provider: Any, route_provider: Any) -> bool:
+    """Whether a responding provider is the provider the resolved judge route names.
+
+    A model id is not an identity: two providers can serve the same id, and the auxiliary ladder's
+    quota fallback lands on whichever provider still has allowance. Crediting that answer to the
+    selected judge (and charging its budget) is the reported defect, so the provider half is
+    checked too.
+
+    A route that declares NO provider cannot be checked on that half and is settled by the model
+    (a bare-model alias). A response with NO provider is never accepted as proof, and a
+    ``custom:<name>`` route accepts the bare family (``custom``) because that is the same configured
+    provider entry reported without its qualifier — but not another ``custom:<other>``.
+    """
+    want = str(route_provider or "").strip().lower()
+    got = str(provider or "").strip().lower()
+    if not want:
+        return True
+    if not got:
+        return False
+    if got == want:
+        return True
+    return ":" in want and got == want.split(":", 1)[0]
+
+
+def _answered_by_judge(
+    provider: Any,
+    model: Any,
+    *,
+    judge_provider: Any,
+    patterns: list[str] | tuple[str, ...],
+) -> bool:
+    """A verdict belongs to the judge only when BOTH provider and model match its route."""
+    if not _provider_matches(provider, judge_provider):
+        return False
+    return _answered_by(model, patterns)
+
+
+def _aux_task_route(settings: OrchestrateSettings, task: str) -> tuple[str, str]:
+    """The provider/model pair the HOST routes an auxiliary task from (`auxiliary.<task>`).
+
+    This — not the task's NAME — is the route a task-only judge call actually takes. Reading it
+    from the active profile's config is the only way to tell whether the legacy retry is the
+    operator's selected route or a different one. Unreadable config yields ("", ""), which never
+    verifies.
+    """
+    try:
+        cfg = vision_policy.load_hermes_config() or {}
+    except Exception:
+        return "", ""
+    aux = cfg.get("auxiliary") if isinstance(cfg, dict) else None
+    entry = aux.get(str(task)) if isinstance(aux, dict) else None
+    if not isinstance(entry, dict):
+        return "", ""
+    return str(entry.get("provider") or "").strip(), str(entry.get("model") or "").strip()
+
+
 def _deprecation_warned_once(key: str, message: str) -> None:
     """Emit a deprecation notice ONCE per process.
 
@@ -466,21 +522,35 @@ def _call_structured_judge(
             except Exception as exc:
                 if not _is_llm_override_trust_error(exc):
                     raise
-                if canonical_alias(judge_alias) != canonical_alias(DEFAULT_JUDGE_ALIAS):
-                    # The host refuses the override AND this is a non-default judge, so the aux
-                    # task's route is NOT the operator's choice. Fail loudly rather than review
-                    # with an alias they did not pick.
+                # The host refuses the provider/model override. The plugin-owned aux task is only
+                # the SAME route while its persisted pair (`auxiliary.<task>.{provider, model}`,
+                # what the host actually routes from) equals the selected judge route — verified
+                # here, never inferred from the alias NAME. A repointed alias still called `sol`
+                # used to retry through the legacy task purely because of its name, sending the
+                # release diff to a model the operator did not select.
+                task_provider, task_model = _aux_task_route(settings, settings.sol_task)
+                verified = (
+                    bool(judge_model)
+                    and task_model.strip().lower() == judge_model.strip().lower()
+                    and _provider_matches(task_provider, judge_provider)
+                    and (bool(task_provider) or not bool(judge_provider))
+                )
+                if not verified:
                     raise _JudgeConfigError(
                         f"judge_alias={judge_alias!r} resolves to "
                         f"{judge_provider or '?'}/{judge_model or '?'}, but the host refuses that "
-                        "provider/model override. Grant llm.provider_override and "
-                        "llm.model_override to the orchestrate plugin (hermes plugins capabilities), "
-                        "or point judge_alias at the default judge alias "
-                        f"{DEFAULT_JUDGE_ALIAS!r}."
+                        "provider/model override, and the auxiliary task "
+                        f"{settings.sol_task!r} routes to "
+                        f"{task_provider or 'unset'}/{task_model or 'unset'} — NOT the selected "
+                        "judge route. Retrying through it would review the diff with a model you "
+                        "did not choose. Grant llm.provider_override and llm.model_override to the "
+                        "orchestrate plugin (hermes plugins capabilities), point judge_alias at the "
+                        f"{settings.sol_task!r} route, or update auxiliary.{settings.sol_task} to "
+                        f"{judge_provider or '?'}/{judge_model or '?'}."
                     ) from exc
-                # DEFAULT judge alias: the plugin-owned aux task already routes there, so the
-                # task-only call is the exact legacy path. This keeps an install that has not
-                # granted override consent working unchanged.
+                # VERIFIED: the plugin-owned aux task already routes exactly where the judge was
+                # pointed, so the task-only call is the same route without the override. This keeps
+                # an install that has not granted override consent working unchanged.
                 res = ctx.llm.complete_structured(
                     instructions=instructions,
                     input=[{"type": "text", "text": prompt_text}],
@@ -491,9 +561,12 @@ def _call_structured_judge(
             model = getattr(res, "model", None)
             provider = getattr(res, "provider", None)
             # The auxiliary ladder silently falls back to the main provider when the judge is rate
-            # limited (HTTP 429 on a used-up plan). A call that never reached the judge must not be
-            # reported as a judge verdict: the gate's whole value is knowing which judge ruled.
-            if not _answered_by(model, patterns):
+            # limited (HTTP 429 on a used-up plan), and another provider can serve the same model
+            # id. A call that was not answered by BOTH the selected provider and its model must not
+            # be reported as a judge verdict: the gate's whole value is knowing which judge ruled.
+            if not _answered_by_judge(
+                provider, model, judge_provider=judge_provider, patterns=patterns
+            ):
                 return {
                     "parsed": res.parsed,
                     "model": model,
@@ -503,7 +576,8 @@ def _call_structured_judge(
                     "fallback_used": True,
                     "fallback_reason": (
                         f"{judge_alias}_unavailable: {settings.sol_task} answered by "
-                        f"{provider or '?'}/{model or '?'} instead of {judge_alias}"
+                        f"{provider or '?'}/{model or '?'} instead of {judge_alias} "
+                        f"({judge_provider or '?'}/{judge_model or '?'})"
                     ),
                 }
             # Spend is billed only once the judge is proven to have answered; the old code counted

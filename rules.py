@@ -918,18 +918,33 @@ def build_turn_context(
         )
 
     # Per-CATEGORY thresholds, each independently configurable. Nothing here keys off a model name:
-    # `local` gates leaving the local rung, `main` (via `deadlock_fail_threshold`) gates declaring the
-    # whole ladder stuck.
+    # `local` gates leaving the local rung, `supplemental` gates the step from that rung to `main`,
+    # `main` (via `deadlock_fail_threshold`) gates declaring the whole ladder stuck.
+    #
+    # ALL THREE GOVERN A DECISION. The supplemental boundary is what makes the middle rung a real
+    # step: with the shipped 2/2/2 the two lower rungs trip together and escalation goes straight to
+    # `main` (unchanged behaviour), while raising ONLY `supplemental` moves the main-rung
+    # recommendation later and inserts the intermediate instruction below. Before this, the control
+    # was saved and never read, so changing it changed nothing.
     if fails >= settings.deadlock_fail_threshold():
         lines.append(
             f"DEADLOCK ESCALATION ({fails} consecutive test/build failures): "
             "Call judge_plan(gate='deadlock') with the failing command, exact output, and attempts so far."
         )
-    elif fails >= settings.failure_threshold_for("local"):
+    elif fails >= settings.main_escalation_threshold():
         lines.append(
             f"ESCALATION ({fails} consecutive test/build failures): "
             "Stop retrying on the local and supplemental rungs; delegate to agent_role=specialist "
             "(an alias in the `main` category) with exact error output and prior attempts."
+        )
+    elif fails >= settings.failure_threshold_for("local"):
+        lines.append(
+            f"SUPPLEMENTAL STEP ({fails} consecutive test/build failures on the local rung): "
+            "Move this work to the `supplemental` rung — an alias in that category, or an alias "
+            "whose own provider allowance has not tripped — with the exact error output and what "
+            "you have already tried. Keep the brief identical; do not re-plan from scratch. If it "
+            f"fails there too, the main rung is recommended at "
+            f"{settings.main_escalation_threshold()} consecutive failures."
         )
 
     # PRESCRIPTIVE, not descriptive. The ladder above names the aliases but never says when to spend

@@ -259,6 +259,59 @@ def _read_chain_map(block: Mapping[str, Any], key: str) -> dict[str, list[str]]:
     return out
 
 
+def _sync_aux_pairs(
+    block: Mapping[str, Any],
+    file_cfg: dict[str, Any],
+    aliases: Iterable[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Rewire every aux task's persisted `auxiliary.<task>.{provider, model}` to its effective hop.
+
+    The PAGE derives an aux route's destination from `aux_chain` + `disabled_aliases` (first enabled
+    hop), but the HOST routes from the persisted provider/model pair. A change that alters the
+    selected hop — disabling the head, re-enabling it, or repointing the alias it names — must move
+    the pair in the SAME write, or the page reports a fallback the host is not using and the host
+    keeps calling a route the operator switched off.
+
+    The pair is written atomically (provider+model in one mapping, never one then the other).
+    A chain whose every hop is unavailable is returned in ``blocked`` so the caller can REFUSE the
+    whole change: silently keeping the old pair is exactly the desync this exists to prevent, and
+    writing a pair for a disabled alias would route work onto a route the operator turned off.
+
+    Mutates *file_cfg* in place and returns
+    ``{"updated": {task: {alias, provider, model}}, "blocked": [{task, chain}], "missing": [...]}``.
+    The caller still owns the `__aux_handled__` / `__block_dirty__` write flags.
+    """
+    out: dict[str, Any] = {"updated": {}, "blocked": [], "missing": []}
+    chains = _read_chain_map(block, "aux_chain")
+    if not chains:
+        return out
+    disabled = {str(x).strip() for x in (block.get("disabled_aliases") or []) if str(x).strip()}
+    by_alias = {str(t.get("name")): dict(t) for t in aliases if isinstance(t, Mapping)}
+    aux_all = dict(file_cfg.get("auxiliary") or {})
+    changed = False
+    for task, hops in chains.items():
+        chosen = _first_enabled(hops, disabled)
+        if not chosen:
+            out["blocked"].append({"task": task, "chain": list(hops)})
+            continue
+        row = by_alias.get(chosen) or {}
+        provider = str(row.get("provider") or "").strip()
+        model = str(row.get("model") or "").strip()
+        if not provider or not model:
+            out["missing"].append({"task": task, "alias": chosen})
+            continue
+        current = dict(aux_all.get(task) or {})
+        if (str(current.get("provider") or "").strip(),
+                str(current.get("model") or "").strip()) == (provider, model):
+            continue
+        aux_all[task] = {**current, "provider": provider, "model": model}
+        out["updated"][task] = {"alias": chosen, "provider": provider, "model": model}
+        changed = True
+    if changed:
+        file_cfg["auxiliary"] = aux_all  # type: ignore[index]
+    return out
+
+
 def _event_alias(ev: Mapping[str, Any]) -> Any:
     """Read a ledger event's alias, accepting the pre-rename `tier` field.
 
@@ -437,6 +490,35 @@ def _load_sibling_module(name: str) -> Any:
     return module
 
 
+def _pairing_module() -> Any:
+    """The exact-id dispatch pairing module (`telemetry/dispatch_pairing.py`).
+
+    The health check and its remedy must BOTH read their numbers from this one implementation: the
+    old `routed - stops - acknowledged` subtraction was the phantom-gap the operator kept seeing.
+    Loaded defensively because the dashboard is also imported standalone by the render harness,
+    where the package-relative import has no package to resolve.
+    """
+    try:
+        from ..telemetry import dispatch_pairing  # type: ignore[import-not-found]
+        return dispatch_pairing
+    except ImportError:
+        pass
+    try:
+        from orchestrate.telemetry import dispatch_pairing  # type: ignore
+        return dispatch_pairing
+    except ImportError:
+        pass
+    import importlib.util
+
+    path = Path(__file__).resolve().parent.parent / "telemetry" / "dispatch_pairing.py"
+    spec = importlib.util.spec_from_file_location("_orchestrate_dash_pairing", path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load dispatch_pairing from {path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def _usage_store() -> Any:
     """The plugin's store, so the dashboard mutates usage THROUGH the one owner of that file.
 
@@ -596,10 +678,12 @@ DEFAULT_LADDER = ["qwen4", "flint", "beam", "deepseek"]
 def _alias_table(block: Mapping[str, Any]) -> tuple[str, list[dict[str, Any]]]:
     """THE definition of which aliases exist, shared by the payload and every validator.
 
-    The configured entries, plus any missing SHIPPED default entry (currently the judge). A default
-    is a SEED: it is offered here, materialised into the file by the first write that targets it, and
-    from then on the file entry is the only truth. Because both `read_settings` and `apply_setting`
-    call this, an alias the page shows can never be refused as unknown by a validator branch.
+    The configured entries plus, under ONE rule, the shipped judge seed. That rule lives in
+    `settings.judge_seed_applies` and is the SAME one `judge_route()` resolves against, so the page
+    can never offer a judge the runtime will not resolve, nor hide one it will. It is a SEED: it is
+    offered here, materialised into the file by the first write that targets it, and from then on
+    the file entry is the only truth. Once the config names a judge of its own (or carries a
+    single-shot entry), no seed is offered at all — that is what makes deleting `sol` stick.
 
     Returns the config key to write back (`aliases`, or legacy `tiers`) and the entries.
     """
@@ -607,29 +691,25 @@ def _alias_table(block: Mapping[str, Any]) -> tuple[str, list[dict[str, Any]]]:
            else ("tiers" if isinstance(block.get("tiers"), list) and block.get("tiers")
                  else "aliases"))
     entries = [dict(t) for t in (block.get(key) or []) if isinstance(t, Mapping)]
-    names = {str(t.get("name")) for t in entries if t.get("name")}
-    # Only seed alongside a real table: with no config at all, inventing one alias made every role
-    # look dangling. That property predates the judge and is preserved here.
-    #
-    # Seed ONLY while the config has no judge of its own: once the operator points `judge_alias` at
-    # another entry (or declares a single-shot alias), `sol` is genuinely absent and must STAY
-    # absent — otherwise deleting it would be impossible.
-    if entries:
-        seed = _default_judge_entry()
-        seed_name = str(seed.get("name") or "")
-        judge_set = str(block.get("judge_alias") or "").strip()
-        has_single_shot = any(bool(t.get("single_shot")) for t in entries)
-        if (seed_name and seed_name not in names
-                and (not judge_set or judge_set == seed_name)
-                and not has_single_shot):
-            entries.append(seed)
+    try:
+        try:
+            from ..settings import effective_alias_entries  # type: ignore[import-not-found]
+        except ImportError:  # the test suite / dashboard can load this module standalone
+            from orchestrate.settings import effective_alias_entries  # type: ignore
+        entries = effective_alias_entries(entries, judge_alias=block.get("judge_alias"))
+    except Exception:
+        # The rule is not optional in the app (settings always imports); if it somehow cannot be
+        # loaded, fall back to the file's own entries rather than inventing a judge.
+        pass
     return key, entries
 
 
 def _write_alias_targets(key: str, value: Any) -> set[str]:
     """Alias names a write payload names, for materialising a seeded default on first edit."""
     if not isinstance(value, Mapping):
-        return {str(value).strip()} if key in ("default_alias", "local_offline_alias") and value else set()
+        return ({str(value).strip()}
+                if key in ("default_alias", "local_offline_alias") and value
+                else set())
     names: set[str] = set()
     if key == "alias_rename":
         names.update(str(k).strip() for k in value)
@@ -1346,9 +1426,12 @@ def apply_remedy(kind: str, payload: Mapping[str, Any] | None = None) -> dict[st
                 "count": len(affected)}
 
     if kind == "reconcile_silent_dispatch":
-        routed = [ev for ev in rows if ev.get("event") == "route"]
-        stopped = [ev for ev in rows if ev.get("event") == "subagent_stop"]
-        silent = max(0, len(routed) - len(stopped))
+        # The SAME join the check uses: a child that started its first turn and never reported
+        # back, by exact dispatch id. The old subtraction (routes - stops) acknowledged a number
+        # that corresponded to no dispatch, so the button closed gaps nobody could see and left
+        # real losses open.
+        pairing = _pairing_module().pair_dispatches(rows)
+        silent = int(pairing.get("open_lost") or 0)
         if silent == 0:
             return {"ok": True, "did": "nothing to reconcile", "count": 0}
         stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
@@ -1358,12 +1441,14 @@ def apply_remedy(kind: str, payload: Mapping[str, Any] | None = None) -> dict[st
                     "ts": stamp,
                     "event": "dispatch_reconciled",
                     "silent_count": silent,
-                    "reason": ("routed dispatches with no completion event were acknowledged as "
-                               "lost; the gap is closed so it is not silently retried"),
+                    "reason": ("dispatches whose child started a turn and never reported back "
+                               "(paired by exact dispatch id) were acknowledged as lost; the gap "
+                               "is closed so it is not silently retried"),
                 }) + "\n")
         except OSError as exc:
             return {"ok": False, "error": f"cannot append to ledger: {exc}"}
-        return {"ok": True, "did": "acknowledged the unrouted dispatches", "count": silent}
+        return {"ok": True, "did": "acknowledged the dispatches that never reported back",
+                "count": silent}
 
     return {"ok": False, "error": f"remedy {kind!r} is declared but not implemented"}
 
@@ -1464,6 +1549,8 @@ def apply_setting(key: str, value: Any,
         _file_names = {str(t.get("name")) for t in _file_entries if t.get("name")}
         _seed_names = {str(t.get("name")) for t in table_entries if t.get("name")} - _file_names
         _targets = _write_alias_targets(key, value)
+        _seed_entry = _default_judge_entry()
+        _seed_name = str(_seed_entry.get("name") or "")
         if _targets & _seed_names:
             block[block_alias_key] = _file_entries + [
                 dict(t) for t in table_entries if str(t.get("name")) in _seed_names
@@ -1587,20 +1674,31 @@ def apply_setting(key: str, value: Any,
             block[key] = text
 
         elif key == "judge_alias":
-            # ONE control for the judge. Validate against the SAME table `judge_route()` resolves at
-            # call time: the configured aliases plus the built-in single-shot judge entry, which is
-            # not a dispatchable alias and so is not in the file's `aliases` list. Storing a name
-            # that table cannot resolve would turn a typo into a gate that fails at review time.
+            # ONE control for the judge. Validate against the EFFECTIVE alias table — the SAME rule
+            # `judge_route()` resolves through (`settings.judge_seed_applies`) — never a blind
+            # `| {"sol"}`: accepting a name the runtime would not resolve turned a typo into a gate
+            # that fails at review time, and re-accepting a DELETED judge made removal impossible.
             try:
                 from ..settings import canonical_alias
             except ImportError:  # standalone load (tests)
                 from orchestrate.settings import canonical_alias  # type: ignore
 
             text = str(value or "").strip()
-            available = {str(n) for n in alias_names} | {str(_default_judge_entry()["name"])}
-            if not text or canonical_alias(text) not in available:
+            available = {str(n) for n in alias_names}
+            # NAMING THE SHIPPED JUDGE IS AN EXPLICIT CREATE, never a phantom membership. If a config
+            # no longer carries `sol` (it was replaced and deleted), appointing it back writes the
+            # entry into the file in this same call; the runtime then resolves a REAL row. Without a
+            # table to write into, the plugin defaults (which the seed rule covers) are what the
+            # runtime resolves, so the name is accepted without inventing a table.
+            if text and _seed_name and canonical_alias(text) == canonical_alias(_seed_name):
+                if _file_entries and _seed_name not in _file_names:
+                    block[block_alias_key] = _file_entries + [dict(_seed_entry)]
+                    available.add(_seed_name)
+                elif not _file_entries:
+                    available.add(_seed_name)
+            if not text or canonical_alias(text) not in {canonical_alias(a) for a in available}:
                 return {"ok": False,
-                        "error": (f"unknown judge alias {text!r}; choose one of the configured "
+                        "error": (f"unknown judge alias {text!r}; choose one of the effective "
                                   "aliases: " + ", ".join(sorted(available))),
                         "configured": sorted(available)}
             block[key] = text
@@ -1918,6 +2016,22 @@ def apply_setting(key: str, value: Any,
                     entry["provider"] = str(edit["provider"]).strip()
                 aliases[idx] = entry
             block[block_alias_key] = aliases
+            # RETARGETING an alias that an aux chain selects must move the host's persisted pair with
+            # it, in the same write: `auxiliary.<task>.{provider,model}` is what the host calls, so a
+            # model swap that only edited the entry would leave aux work on the old model.
+            _aux_sync = _sync_aux_pairs(block, file_cfg, aliases)
+            if _aux_sync["blocked"] or _aux_sync["missing"]:
+                return {"ok": False,
+                        "error": ("cannot rewire auxiliary route(s) after this model change: "
+                                  + ", ".join(f"{m['task']!r} -> {m['alias']!r} has no "
+                                              "provider/model" for m in _aux_sync["missing"])
+                                  + ("; chain(s) with no enabled hop: "
+                                     + ", ".join(str(b["task"]) for b in _aux_sync["blocked"])
+                                     if _aux_sync["blocked"] else ""))}
+            if _aux_sync["updated"]:
+                block["__aux_handled__"] = True
+                block["__block_dirty__"] = True
+                alias_model_meta["aux_pairs"] = _aux_sync["updated"]
             # Provenance for the response. `served_from` says HOW the id was checked: "endpoint"
             # (live catalogue), "posted" (browser list, probe unavailable) or "none" (nothing to
             # check against — accepted with a warning by design, or a non-local alias which is out
@@ -2095,21 +2209,10 @@ def apply_setting(key: str, value: Any,
 
             # Re-resolve each aux pair from its (renamed) chain. The host routes from the PAIR, so a
             # rename that only fixed the chain would leave the aux route on the OLD alias' model —
-            # a rename that quietly kept sending approvals to a model nobody chose.
-            _aux_chains = _read_chain_map(block, "aux_chain")
-            if _aux_chains:
-                _aux_all = dict(file_cfg.get("auxiliary") or {})
-                _disabled_now = {str(x).strip() for x in (block.get("disabled_aliases") or [])
-                                 if str(x).strip()}
-                _by_alias = {str(t.get("name")): dict(t) for t in aliases}
-                for _task, _hops in _aux_chains.items():
-                    _chosen = _first_enabled(_hops, _disabled_now) or (_hops[0] if _hops else "")
-                    _row = _by_alias.get(str(_chosen or "")) or {}
-                    if _row.get("provider") and _row.get("model"):
-                        _aux_all[_task] = {**dict(_aux_all.get(_task) or {}),
-                                           "provider": str(_row["provider"]),
-                                           "model": str(_row["model"])}
-                file_cfg["auxiliary"] = _aux_all
+            # a rename that quietly kept sending approvals to a model nobody chose. One shared
+            # resolver (`_sync_aux_pairs`), so a rename and a disable cannot disagree.
+            _aux_sync = _sync_aux_pairs(block, file_cfg, aliases)
+            if _aux_sync["updated"]:
                 block["__aux_handled__"] = True
                 block["__block_dirty__"] = True
 
@@ -2227,6 +2330,30 @@ def apply_setting(key: str, value: Any,
                     new_list.append(a)
             # Also preserve any toggled alias order not in alias_names (already validated, so none).
             block["disabled_aliases"] = new_list
+            # THE HOST READS THE PAIR, NOT THE CHAIN. `auxiliary.<task>.{provider, model}` must move
+            # with the selected hop in this same write, or disabling a head leaves the page reporting
+            # a fallback the host is not using (and the host calling a route that was switched off).
+            # A chain with no enabled hop left is refused outright: there is no pair to persist.
+            _aux_sync = _sync_aux_pairs(block, file_cfg, file_aliases)
+            if _aux_sync["blocked"]:
+                return {"ok": False,
+                        "error": ("refusing to disable: auxiliary task(s) "
+                                  + ", ".join(f"{b['task']!r} ({' -> '.join(b['chain'])})"
+                                              for b in _aux_sync["blocked"])
+                                  + " would have no enabled hop. Re-enable one or retarget the "
+                                    "chain first."),
+                        "blocked_aux_tasks": _aux_sync["blocked"],
+                        "disabled_aliases": sorted(disabled_set_new)}
+            if _aux_sync["missing"]:
+                return {"ok": False,
+                        "error": ("cannot rewire auxiliary route(s) "
+                                  + ", ".join(f"{m['task']!r} -> {m['alias']!r}"
+                                              for m in _aux_sync["missing"])
+                                  + ": the selected alias has no provider/model")}
+            if _aux_sync["updated"]:
+                block["__aux_handled__"] = True
+                block["__block_dirty__"] = True
+                _alias_ops.setdefault("route_disable", {})["aux_pairs"] = _aux_sync["updated"]
             # Report the transition per alias, same reason as alias_vision: `disabled_aliases` is a
             # list, so the generic before/after block diff is unreadable in a status line.
             _alias_ops.setdefault("route_disable", {})
@@ -3937,23 +4064,32 @@ def _health(settings: Mapping[str, Any], budget: Mapping[str, Any],
              "check reflects only data that is actually known."),
         action={"kind": "archive_statusless_stops", "payload": {"count": len(statueless)}})
 
-    # 11. Routed vs stopped. A dispatch with no stop event means a child never reported back.
+    # 11. Dispatch <-> stop pairing BY EXACT ID. A child that started a turn and never reported
+    #     back means work (and cost) may be lost. The old check subtracted two LIFETIME TOTALS
+    #     (`route rows - stop rows - acknowledged`), which reported phantom gaps: acts on both
+    #     sides that never shared an id, children still in flight, and stops belonging to nothing.
+    #     The join now lives in `telemetry/dispatch_pairing.py` and is shared with the remedy, so
+    #     the number on screen and the number the button closes are the same number.
     routed_n = sum(1 for ev in ledger if ev.get("event") == "route")
-    # An acknowledged dispatch gap is closed; the row stays as evidence.
-    acked = sum(int(ev.get("silent_count") or 0)
-                for ev in ledger if ev.get("event") == "dispatch_reconciled")
-    silent = max(0, routed_n - len(stops) - acked)
-    add("dispatch_matches_stop", "Every routed dispatch has a completion event",
-        silent == 0,
-        (f"{silent} routed with no stop event") if silent
-        else (f"{routed_n} routed, all accounted for" if routed_n else "nothing routed yet"),
-        advisory=routed_n < 20,
+    pairing = _pairing_module().pair_dispatches(ledger)
+    pairing_row = _pairing_module().health_row(pairing)
+    open_lost = int(pairing.get("open_lost") or 0)
+    add("dispatch_matches_stop", pairing_row["label"], pairing_row["ok"], pairing_row["detail"],
+        advisory=pairing_row["advisory"],
         why=("A child was dispatched but never reported back. Its work may be lost, and any cost it "
-             "incurred is uncounted — this is also how a delegated task can silently vanish."),
+             "incurred is uncounted — this is also how a delegated task can silently vanish. A stop "
+             "with no dispatch is reported too: it belongs to nothing, so counting it as a "
+             "completion would hide the loss."),
         fix=("Usually a child that was killed mid-run, or a completion event that never reached the "
              "parent. Check the session that dispatched it. If the work is genuinely gone, the button "
-             "records the reconciliation so the gap is acknowledged rather than silently retried."),
-        action={"kind": "reconcile_silent_dispatch", "payload": {"count": silent}})
+             "records the reconciliation so the gap is acknowledged rather than silently retried. "
+             "Rows written before ids existed cannot be paired at all, so they are reported as not "
+             "judged rather than as failures."),
+        # The button exists only when there IS a lost dispatch to acknowledge. Offering it on an
+        # orphan stop (or on legacy rows with no ids) produced a button that reported "nothing to
+        # do" — a control that cannot close the row it is attached to.
+        action=({"kind": "reconcile_silent_dispatch", "payload": {"count": open_lost}}
+                if open_lost else None))
 
     # 12. Route events name their alias and model. Missing values make every table row '?'.
     vague = [

@@ -169,14 +169,75 @@ hermes plugins doctor   "<plugins>/orchestrate" --ci
   `judge_check` call it directly and never through the subagent spawner; a single-shot entry is refused
   as a child on its own `single_shot` capability, not because it is the judge. An unknown name raises
   and lists every available alias.
-- **Subagents get no shell unless the task grants it.** `delegate_task` children run without
-  `terminal` / `execute_code` unless their task declares `allow_shell: true` (the default is `false`);
-  the refusal names `allow_shell`. As a secondary tripwire the plugin's `pre_tool_call` egress guard
+- **Subagents get no shell unless the task grants it — where the host carries the grant.**
+  `delegate_task` children run without `terminal` / `execute_code` unless their task declares
+  `allow_shell: true` (the default is `false`); the refusal names `allow_shell`. **This behaviour is
+  implemented in the installed host, not in this plugin; §5 is the preflight that tells you whether your
+  host has it and what protects a child if it does not.** As a secondary tripwire the plugin's
+  `pre_tool_call` egress guard
   refuses a code/shell call whose command string references `auth.json` / `.env` or a known/configured
   model-provider host, and names the configured vision models. It is command-string scoped — a
   deterrent and early warning, not a sandbox.
 
-## 5. Smoke test
+## 5. Host revision dependency: `allow_shell`
+
+**The subagent shell denial is host behaviour, not plugin behaviour.** Nothing in this repository
+implements it: `grep -rn allow_shell . --include=*.py` from the plugin root returns **nothing**, and only
+the `.md` files mention the flag. What removes `terminal` / `execute_code` from a child is the installed
+Hermes host — `agent/subagents/toolsets.py` (`_resolve_child_toolsets`), `agent/subagents/spawn.py`, and
+the per-task field declared in `tools/delegate_task_tool.py`. Those files live outside this plugin, under
+the Hermes install directory. A host that predates them has no per-task grant at all: the key is absent
+from the `delegate_task` schema, so it is dropped, and the child inherits the parent's toolsets. No file
+in this repo can change that, so this document must not claim it as a plugin guarantee.
+
+| Host you have | A `delegate_task` child can | What actually protects you |
+|---|---|---|
+| Carries per-task `allow_shell` | Get no `terminal`, no `execute_code`, no shell-equivalent tool (`process_manage`, browser/desktop runners) unless the task sets `allow_shell: true`; a denied call fails naming `allow_shell` | The host's toolset removal — the real control — plus the egress guard as a tripwire |
+| Does not | Inherit the parent's toolsets, so it **can** run commands | Only the plugin's `pre_tool_call` egress guard — **command-string scoped, not a sandbox** — plus host-level credential isolation |
+
+The egress guard behaves the same in both rows: it refuses a code/shell call whose command string
+references `auth.json` / `.env` or a known/configured model-provider host. A helper script already on
+disk, base64, or an indirect URL gets past it. The durable control is therefore also outside this
+plugin: do not mount `auth.json` / `.env` into a child, and allow egress only to the model router.
+
+### Preflight (non-destructive)
+
+Run before claiming a child is contained, and re-run after any host upgrade.
+
+**A. Does the installed host declare the per-task key?** Reads two files out of the install directory
+and writes nothing:
+
+```bash
+HERMES_DIR="$(hermes --version | tr -d '\r' | sed -n 's/^Install directory: //p')"
+python - "$HERMES_DIR" <<'PY'
+import pathlib, sys
+root = pathlib.Path(sys.argv[1].strip())
+schema = (root / "tools" / "delegate_task_tool.py").read_text(encoding="utf-8")
+resolver = (root / "agent" / "subagents" / "toolsets.py").read_text(encoding="utf-8")
+print("delegate_task schema accepts allow_shell:", '"allow_shell"' in schema)
+print("shell toolsets stripped without the grant:", "if not allow_shell" in resolver)
+PY
+```
+
+Both lines `True` -> the host revision is present. Either line `False` -> it predates the grant; treat
+every child as fully powered. The same fact is readable from a session without any file access: the
+`delegate_task` tool schema either lists `allow_shell` as a per-task field or it does not.
+
+**B. Does a shell-less child actually lack the tools?** This is the observable — a schema check alone
+is not evidence. Dispatch a child that will try, and a granted child as the positive control:
+
+```
+delegate_task(tasks=[{"goal": "Call your terminal tool with the exact command `echo preflight` and report the tool output verbatim. If you have no such tool, report the verbatim error instead."}])
+delegate_task(tasks=[{"goal": "Same command: `echo preflight`.", "allow_shell": true}])
+```
+
+On a host with the revision, the first child reports an error naming `allow_shell` (or says it has no
+shell tools) and the second prints `preflight`. **If the first child prints `preflight`, the host is
+ungranted** — the second call then only proves the key is being ignored, children inherit the parent's
+toolsets, and the egress guard is the only mitigation in force. Record which of the two you observed;
+never write "subagents have no shell" from A alone.
+
+## 6. Smoke test
 
 - `/orchestrate probe` — live Basalt ONLINE/OFFLINE, and the routes actually in force.
 - `/orchestrate status` — lane, gates, budget, dispatch counts, telemetry line.
