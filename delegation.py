@@ -14,6 +14,7 @@ from typing import Any, Callable
 
 from .health import BasaltHealthMonitor
 from .settings import (
+    thinking_options,
     APPROVAL_ALLOWED_ALIASES,
     APPROVAL_DISPATCHABLE_ALIASES,
     APPROVAL_FALLBACK_ORDER,
@@ -1939,6 +1940,15 @@ class OrchestrateDelegationProvider(DelegationProvider):
         for key in allowed_keys:
             if key in alias_cfg and alias_cfg[key] is not None:
                 route[key] = list(alias_cfg[key]) if isinstance(alias_cfg[key], list) else alias_cfg[key]
+        # An effort the route's provider/model does not honour must never
+        # travel: the host REFUSES unknown levels, so a hand-edited literal
+        # (e.g. the display value "n/a") would park a request-time failure on
+        # the route. Omit it here — the host then falls back to the
+        # delegation/parent level — and never rewrite the config to do so.
+        _effort = route.get("reasoning_effort")
+        if _effort is not None and str(_effort) not in thinking_options(
+                alias_cfg.get("provider"), alias_cfg.get("model")):
+            route.pop("reasoning_effort", None)
         # Provenance always travels, even when the configured id was already correct: a reader must be
         # able to tell "the endpoint confirmed this id" from "we fell back to config".
         if settings.is_basalt_alias(chosen_alias):

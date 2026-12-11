@@ -39,15 +39,20 @@ ALIASES = [
 class _TempConfig:
     """A throwaway HERMES_HOME holding one config.yaml for the write path to edit."""
 
+    def __init__(self, block_extra: dict | None = None) -> None:
+        self._block_extra = dict(block_extra or {})
+
     def __enter__(self) -> Path:
         self._prev_home = os.environ.get("HERMES_HOME")
         self._dir = Path(tempfile.mkdtemp(prefix="orch-cat-"))
         path = self._dir / "config.yaml"
+        block = {
+            "default_alias": "qwen4",
+            "aliases": [dict(a) for a in ALIASES],
+        }
+        block.update(self._block_extra)
         path.write_text(
-            yaml.safe_dump({"delegation": {"backends": {"orchestrate": {
-                "default_alias": "qwen4",
-                "aliases": [dict(a) for a in ALIASES],
-            }}}}, sort_keys=False),
+            yaml.safe_dump({"delegation": {"backends": {"orchestrate": block}}}, sort_keys=False),
             encoding="utf-8",
         )
         os.environ["HERMES_HOME"] = str(self._dir)
@@ -97,6 +102,39 @@ class CategoryInheritanceTests(unittest.TestCase):
         s = self._settings([{"name": "nova", "provider": "acme", "model": "nova-1"}])
         self.assertEqual(s.category_of("nova"), "supplemental")
         self.assertNotEqual(s.category_of("nova"), "main")
+
+
+class DashboardCategoryPayloadTests(unittest.TestCase):
+    """The page's payload keeps the shipped three-rung contract for this slice.
+
+    Categories-as-data (an arbitrary ordered ladder, `local_category`, `default_category`) is
+    DEFERRED: the readers, the writer, the UI and the runtime must ship together. Until then a raw
+    `categories:` block in the file changes nothing the page advertises, and the payload lists
+    exactly `local -> supplemental -> main`.
+    """
+
+    def _payload(self, block_extra: dict | None = None) -> tuple[dict, dict]:
+        with _TempConfig(block_extra) as cfg:
+            return _block(cfg), agg.read_settings()
+
+    def test_the_payload_lists_the_three_shipped_rungs(self) -> None:
+        _, payload = self._payload()
+        self.assertEqual(payload["categories"], ["local", "supplemental", "main"])
+        self.assertEqual(payload["category_classes"], ["local", "supplemental", "main"])
+        self.assertEqual(set(payload["failure_thresholds"]),
+                         {"local", "supplemental", "main"},
+                         "the threshold control still addresses exactly the three rungs")
+
+    def test_a_raw_categories_block_is_not_advertised(self) -> None:
+        """No fourth rung leaks into the page from a config key the writer cannot honour."""
+        _, payload = self._payload({"categories": [
+            {"name": "local", "threshold": 2},
+            {"name": "experimental", "threshold": 3},
+            {"name": "main", "threshold": 2},
+        ]})
+        self.assertEqual(payload["categories"], ["local", "supplemental", "main"],
+                         "the page must not offer a ladder the Config writer cannot save")
+        self.assertNotIn("experimental", set(payload["failure_thresholds"]))
 
 
 class AliasCategoryIntentTests(unittest.TestCase):

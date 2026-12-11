@@ -10,7 +10,7 @@ a reader who needs label -> role reads this table and nothing else.
 |---|---|
 | `model-L1` | the local runtime's default local seat: on-host endpoint, 262,144-token context, vision, no plugin cap |
 | `model-L2` | the local runtime's second seat: another worker on the same host, mutually exclusive with `model-L1` |
-| `model-M1` | the main provider's metred lead route: 1M context, vision; direct dispatches of it are capped at four |
+| `model-M1` | the main provider's metred lead route: 1M context, vision; four direct dispatches is the requested limit, not an enforced limit (see R16b) |
 | `model-M2` | a monthly-cycled alias read independently by two surfaces — the row that once rendered `273/0` and read `0/1000` |
 | `model-M3` | the main provider's free 262k text-only alias, and the local runtime's offline fallback |
 | `model-M4` | the main provider's free 1M text-only alias, reserved for long-context (thinker-class) work |
@@ -36,18 +36,20 @@ in `## Requests`.
 
 | Item | Now |
 |---|---|
-| **Current candidate** | R46: standalone dashboard import repair only, on `be90c44`. Broader config, routing, gate and desktop work is deferred to separately reviewed slices. Candidates named in R43–R45 are historical. |
-| **Release state** | `be90c44` is the base. The import repair is not released until an explicit `judge_check` verdict for its exact diff. |
+| **Current candidate** | R47a: the incremental config slice on R46 (`3b9543a`), **STAGED ONLY** — no commit, no push, no release verdict. Scope: alias-table move order, positional role/aux chains (including the legacy assignment writer), the deferred-`n/a` write refusal, and their compatibility regressions. The atomically published bounded config backups are R47b, explicitly DEFERRED and not part of this candidate or its test evidence. WRITING `n/a` as a thinking level is deferred. R46 is HISTORICAL. Custom categories and declaration-driven escalation policy are deferred. |
+| **Release state** | R46 was released and is pushed on `release/orchestrate-r46-store-hotfix` at `3b9543a`. R47a exists only as a staged index in scratch; nothing in R47a (or the deferred R47b) is committed or pushed. |
 | **Open findings — round 14** | (1) `INTEGRATION.md` §5's preflight overclaimed -> three steps (PRELIMINARY / EFFECTIVE / CONTROL PAIR) with the evidence actually run, and the claim narrowed to `terminal` + `execute_code` (R43.2, `INTEGRATION.md` §5.1–§5.2). (2) This ledger's index was stale and its dispatch statements disagreed with the wiring -> **R43.3 was the ONE dispatch acceptance contract; R45 now supersedes its conflicting clauses**. (3) A truncated ledger cannot be reviewed -> this block, plus R43.4's tree-bound proof rule |
-| **Open findings — round 15** | (1) The docs still asserted an assurance that was never obtained: §5.1 read as if terminal/execute_code denial were established on this host. Now stated as EXPECTED behaviour, with the recorded probe labelled resolver-only and the effective observation + control pair marked UNVERIFIED (R45.2, `INTEGRATION.md` §5.1/§5.2, `README.md`, `skills/orchestrate/SKILL.md`). (2) This ledger was truncated by its own reviewer -> the historical entries R31–R42 now live in `docs/REQUEST-LEDGER-ARCHIVE.md` and this file is ~55 KB instead of ~151 KB, with every moved range listed one line at a time in the index. (3) Two contracts disagreed on `ok` for unverified data -> **R45 is the ONE reconciled contract**, with a proof-record block bound at review time |
-| **Slice policy** | One root cause per slice (R42.2 — archived). The `1217728` slice was a historical exception (R43.1). The 500,000-character cap applies to the collector snapshot, not the raw Git patch's byte count. R46 defines the current proof protocol and supersedes the measurement shorthand in R43.4 and R45.3. |
+| **Open findings — round 15** | (1) The docs still asserted an assurance that was never obtained: §5.1 read as if terminal/execute_code denial were established on this host. Now stated as EXPECTED behaviour, with the recorded probe labelled resolver-only and the effective observation + control pair marked UNVERIFIED (R45.2, `INTEGRATION.md` §5.1/§5.2, `README.md`, `skills/orchestrate/SKILL.md`). (2) This ledger was truncated by its own reviewer -> the historical entries R31–R42 now live in `docs/REQUEST-LEDGER-ARCHIVE.md` and this file is ~57 KB instead of ~151 KB, with every moved range listed one line at a time in the index. (3) Two contracts disagreed on `ok` for unverified data -> **R45 is the ONE reconciled contract**, with a proof-record block bound at review time |
+| **Slice policy** | One root cause per slice (R42.2 — archived). The `1217728` slice was a historical exception (R43.1, archived). The 500,000-character cap applies to the collector snapshot, not the raw Git patch's byte count. R46 (archived) defines the current proof protocol and supersedes the measurement shorthand in R43.4 and R45.3. |
 | **Dispatch contract** | exact `dispatch_id` pairs only; legacy id-less rows are `unverified` with `ok: null` — no remedy, counting as neither pass nor contradiction; totals count every contradiction including advisory ones; acknowledgements bind exact ids and are revalidated at write time. One contract: **R45** |
-| **R46 source verification** | Use the external proof submitted with `judge_check`: exact staged tree and patch measurements, cold-load regression, and full-suite result. Results for earlier trees are historical. |
-| **R46 live deployment** | OPEN. Verify that the running gateway serves settings, pairing, and health without the `store` import error. Source tests and a release verdict do not establish this. |
-| **Historical detail** | R31–R42 (judge rounds 2–13) moved verbatim to `docs/REQUEST-LEDGER-ARCHIVE.md`; this file keeps the index, the contract tables, the verification protocol and R43–R45. Nothing deleted |
+| **R46 source verification** | HISTORICAL. Released commit `3b9543a` on `release/orchestrate-r46-store-hotfix`; its measurements remain bound to its own submitted tree (R43.4/R46). They do not certify R47. |
+| **R46 live deployment** | Not established by the source verdict. Live gateway verification remains OPEN. |
+| **R47a source verification** | STAGED ONLY on base `3b9543a`. The exact staged tree, patch and collector-snapshot measurements, and the suite output are bound at review time outside the tree (R45.3/R46). R47b (backups/locks) is future work with no measurements claimed here. |
+| **R47a live deployment** | NOT ATTEMPTED. A staged-only slice has no deployment and claims no live gateway behaviour. |
+| **Historical detail** | R31–R42, R43.1, R43.2, R44, R46 and the superseded pre-R45 `ok`/totals block moved VERBATIM to `docs/REQUEST-LEDGER-ARCHIVE.md`; this file keeps the index, the contract tables, the verification protocol, R43 (without R43.1/R43.2), R43.3, R43.4, R45 and R47a (R47b backups deferred). Nothing deleted |
 
 **Where the history went, one line per archived range** — the detail is in
-[`docs/REQUEST-LEDGER-ARCHIVE.md`](REQUEST-LEDGER-ARCHIVE.md), moved byte for byte, never summarised:
+[`docs/REQUEST-LEDGER-ARCHIVE.md`](REQUEST-LEDGER-ARCHIVE.md), moved byte for byte (entry text only; the archive labels its two non-entry additions), never summarised:
 
 | Archived entry | One line |
 |---|---|
@@ -62,6 +64,11 @@ in `## Requests`.
 | Round 11 — R40 | identification order, evidence reconciliation, required-field validity |
 | Round 12 — R41 | explicit release requests, persisted cycle bounds, one resolver |
 | Round 13 — R42 | a cumulative diff over the cap returned `stop`; slices are the remedy |
+| Round 14 candidate and slice policy — R43.1 | the `1217728` tree and its numbers, the nine commits pushed with no verdict, and the five-root exception |
+| Round 14 finding A — R43.2 | the preflight's three steps, the two-name scope, the host and the step 1–3 probe (resolver-only) |
+| Round 14 closure — R44 | the clauses R43.3 called owed, implemented, with mutation proofs; its contract clauses were later superseded by R45 |
+| R46 — dashboard standalone loading | the cold-loader change, its release checks, its scope, and its historical status at `3b9543a` |
+| Superseded pre-R45 block | the `ok`/totals/aggregate paragraph R45.1 replaced — marked HISTORICAL and kept verbatim, never current |
 
 ---
 
@@ -117,7 +124,7 @@ records and only two are authoritative — stating which is which is the point o
 |---|---|---|
 | `docs/REQUEST-LEDGER.md` at `git show 2ff31e1` | the ORIGINAL wording of R1–R30 | current status, current criteria |
 | the live index below | CURRENT status, criteria and evidence pointers | original wording |
-| `docs/REQUEST-LEDGER-ARCHIVE.md` | the verbatim historical entries R31–R42, moved unchanged from this file | current status, and the original wording of R1–R30 (that is the git revision) |
+| `docs/REQUEST-LEDGER-ARCHIVE.md` | the verbatim historical entries R31–R42, R43.1, R43.2, R44, R46 and the superseded pre-R45 block, moved unchanged from this file | current status, and the original wording of R1–R30 (that is the git revision) |
 
 A request text is never edited to reflect a later decision; the correction is added as a new statement
 in the index or in a judge-review round (R31–R33 are the append-only record of those corrections).
@@ -128,8 +135,10 @@ unchanged. That commit — not any `.md` copy — is the immutable pre-move reco
 
     git show 2ff31e1:docs/REQUEST-LEDGER.md
 
-`REQUEST-LEDGER-ARCHIVE.md` now holds the historical entries R31–R42 (judge rounds 2–13), MOVED byte for
-byte when this file was split so that it could be read end to end. It is a storage location, not a second
+`REQUEST-LEDGER-ARCHIVE.md` now holds the historical entries R31–R42 (judge rounds 2–13) plus R43.1,
+R43.2, R44 and R46 and the superseded pre-R45 block. R31–R42 were MOVED byte for byte when this file
+was split so that it could be read end to end; R43.1, R43.2, R44, R46 and the block were moved from
+the `3b9543a` ledger without change. It is a storage location, not a second
 authority: the index above is the authoritative view of CURRENT status, and the commit is the
 authoritative record of what was ORIGINALLY asked. A check that the referenced revision still resolves
 and is unchanged is the honest form of the append-only requirement — a copy cannot satisfy it by itself,
@@ -168,7 +177,7 @@ which is why this is stated as a git-pinned baseline rather than claimed as byte
 | R28 | More health checks | `BUILD` — see the check contract below |
 | R29 | Routes must show current routes only | `VERIFIED-MARKUP` |
 | R30a | A draft over the diff cap is REFUSED | `VERIFIED-TEST` — threshold `DEFAULT_MAX_DIFF_CHARS = 500_000` (minimum 40_000), enforced in the release gate; an oversized draft is refused with an instruction to split by subsystem. Test: the release-gate size test asserts refusal at the threshold |
-| R30b | Deliver the work in smaller independently tested and reviewed commits | `TODO` — R46 on `be90c44` is the current loader-only candidate. Later slices require their own evidence and verdict. The 741-, 823-, 881-, and 835-test reports and the `1217728` candidate belong to earlier work and are historical (R40, R42.3, R43.1). |
+| R30b | Deliver the work in smaller independently tested and reviewed commits | `TODO` — R47 is the current candidate, STAGED ONLY on base `3b9543a`, the pushed R46 release. Nothing is committed or pushed, there is no release verdict and no live observation; R47's live deployment is NOT ATTEMPTED and R46's live deployment remains OPEN (source verdict only). Later slices require their own evidence and verdict. The 741-, 823-, 881- and 835-test reports, the `1217728` candidate, the earlier loader-only candidate `be90c44` and the round-14 closure R44 belong to earlier work and are historical (R40, R42.3, R43.1, R43.4, R46) |
 
 **Required checks — the ACTUAL 23 registered ids** (read from `dashboard/_aggregate.py`, so this list is
 verifiable rather than asserted). Pass/fail uses one rule everywhere: **pass = the invariant is
@@ -219,25 +228,11 @@ R43.3 restates as the acceptance rule.
 **`verdict` is the authoritative outcome.** The two compatibility flags are separate and must not be
 read as outcomes:
 
-> **HISTORICAL — superseded by R45.1 (kept verbatim, do not read as current behaviour).** The two
-> bullets below and the aggregate paragraph that follows state the pre-R44 contract: an unverified row
-> as `ok: true`, and totals a legacy `silent_count` row could reduce. R44 implemented `ok: null` +
-> `verdict: "unverified"` for unjudgeable data, and **R45 is the current contract**. What is below is
-> the record of what was claimed then.
-
-- `ok` answers only "is this a DEFECT?" — `false` exactly when `verdict == "contradicted"`. An
-  unverified row is `ok: true` because nothing is broken; the distinction is in `verdict`.
-- `advisory` says the row does not BLOCK top-level health. It can accompany any verdict, so
-  `advisory: true` never implies "passed" and an advisory contradiction is visible in the totals
-  without flipping the board.
-
-**Aggregate behaviour.** `failed` counts only NON-ADVISORY contradictions (they drive `ok`/`status`);
-`contradicted_total` counts every contradiction including advisory ones; `passed` counts only
-`demonstrated`; `unverified` counts only unverified. `verdict_totals` reports all three. `status` is
-`ok` with no non-advisory contradiction, `warn` with one or two, `fail` above that.
-
-**End of the historical block.** Current definitions: **R45.1** — `ok: null` for unjudgeable data, the
-outcome carried by `verdict` alone, and a contradiction total that includes advisory rows.
+> **HISTORICAL — superseded by R45.1 (moved VERBATIM to `docs/REQUEST-LEDGER-ARCHIVE.md`, under
+> "Superseded by R45.1 — pre-R45 `ok`/totals contract"; do not read it as current behaviour).** The
+> two bullets and the aggregate paragraph that followed state the pre-R44 contract: an unverified row
+> as `ok: true`, and totals a legacy `silent_count` row could reduce. R44 implemented
+> `ok: null` + `verdict: "unverified"` for unjudgeable data, and **R45 is the current contract**.
 
 The sample-floor rule: below 20 routed dispatches, `evidence_sufficient` is `unverified` — it asserts
 only that the sample is too small to support any status claim, and does not certify the statuses.
@@ -324,7 +319,7 @@ checks. Every other check in the table above is independent of sample size and b
 contradicted. (An earlier version of this paragraph said the advisory flag was simply false at 20+, and
 that `evidence_sufficient` was the only sample-sensitive row; both were wrong.)
 
-## Verification protocol (non-negotiable)
+## UI deployment verification (not R47 source review)
 
 1. Edit source under `plugins/orchestrate/`.
 2. `node tests/render_config.cjs` -> `leaks:false`; dump markup and GREP for the literal text.
@@ -381,82 +376,11 @@ own.
 
 ### R43.1 — ONE current candidate; the slice policy, and the exception it carries
 
-> **Historical record.** The candidate, release claims, and slice exception in this section describe round 14 only. The current candidate is R46; this section grants no release authorization.
-
-**The round-14 candidate was `1217728` plus its pending fix** — that commit plus the uncommitted working tree
-above it. ONE. Everything else is historical and bound to the tree that produced it:
-
-| Tree | State |
-|---|---|
-| `1217728` + pending fix | **CURRENT.** The only tree a release verdict may address. While the fix is uncommitted the candidate is a working tree: `git diff 1217728 \| wc -c` read **37,071** characters when first measured mid-edit and **84,962** a few minutes later as the fix landed — so the figure moves, and the only one that counts is measured from the submitted bytes (R43.4). SNAPSHOT, not a proof |
-| `1217728` alone | THE SLICE. `git diff 7c23cca 1217728 \| wc -c` = **102,217** characters, comfortably under the 500,000 cap. 14 files, +1528/−94 |
-| `7c23cca` and the nine commits under it | HISTORICAL — reviewed only as the cumulative draft that was truncated (R42) |
-| R40's 835-test tree, R41's tree, the 881 / 823 / 741 trees | HISTORICAL. Each count is bound to its own tree and certifies nothing about the current one |
-
-The stale statement this replaces: the request index said **R40 was the current candidate** and that **no
-commit had been made**. Both were true when written and false when read — R42 committed and pushed work that
-R40 predates. An index that is not re-read decays silently, which is why the status index now sits at the TOP
-of this file instead of inside an entry.
-
-**Nine commits were pushed with no release verdict.** `origin/main` reached `7c23cca` — nine commits,
-`6100a92` through `7c23cca` — **before any release verdict on that work**, on operator instruction. R42.3
-already records the first of them; this entry records the count and the endpoint. It is recorded, not
-retro-approved. Standing consequence: the review trail is read from git plus the per-entry fingerprints,
-never from "a pushed tree must have been reviewed".
-
-**Slice policy, stated honestly.** R42.2's rule is **one root cause per slice**. This slice is an
-**EXCEPTION**: `1217728` carries **five** fixes — judge route identity, the synthetic `judge-alias` re-insertion,
-dashboard exact-id pairing, aux `route_disable` pair sync, and the supplemental threshold. The reason it was
-bounded rather than split: all five were found in ONE review of ONE cumulative draft, each is a small,
-localised defect with its own regression module, and splitting them would have produced five review rounds
-over five diffs that individually change the same three files (`gates.py`, `settings.py`,
-`dashboard/_aggregate.py`) — the reviewer would have read overlapping slices and no single tree would have
-been coherent. The exception is bounded by what it does NOT license: it does not make multi-root-cause slices
-the default, it does not apply to the pending fix (which stays inside the same five roots), and the next
-slice returns to one root cause. A second exception would need its own entry and its own reason.
+> **Moved VERBATIM to `docs/REQUEST-LEDGER-ARCHIVE.md`** (under R43.1). Round 14 only: the `1217728` tree and numbers, the nine commits pushed with no verdict, and the five-root exception. No release authorization; the current candidate is R47.
 
 ### R43.2 — Finding A: the preflight has three steps and claims two names
 
-Judge, verbatim: *"The preflight claims that a child which says it has no terminal establishes shell denial,
-while the table extends that claim to several shell-equivalent tools. A child's narrative and two
-source-string checks do not verify the effective toolset on the running host. Conversely, an ungranted
-terminal call succeeding shows that denial failed, not that the host necessarily ignored the field."*
-
-Fixed in `INTEGRATION.md` §5, which now separates the steps and prints the assurance of each — and states, in
-the document itself, that a claim may only be as strong as the highest step actually run, for the names
-actually observed:
-
-| Step | Method | Establishes | Does NOT establish |
-|---|---|---|---|
-| **PRELIMINARY** | the two source-string checks | intent in the installed source | that this build is running, that the key is read, that any child lacks any tool |
-| **EFFECTIVE** | the child's registered tool list, or an authoritative call trace, on the running host | what a child of THIS revision holds, per NAME observed | any unobserved name, any other revision |
-| **CONTROL PAIR** | an ungranted child and a granted child must DIFFER | that the grant changes behaviour here | which mechanism did it |
-
-The document now also states the two limits the finding names: **a child's narrative is not evidence** at any
-step, and **one ungranted success localises the failure without establishing the mechanism** (key absent from
-the schema, unread on this spawn path, re-hydration after the drop set was computed, or a tool outside the
-drop list). The host-class table lost its blanket "no shell-equivalent tool" wording and carries a
-`Verified names` column instead.
-
-**Scope, narrowed to two names.** The documented protection is `terminal` and `execute_code`. `process_manage`,
-`browser_exec` and `computer_use` are DECLARED — they are in the host's `SHELL_EQUIVALENT_TOOLS` and in the
-deny set the host computes — and explicitly **not verified**, because no child's registered tool list was
-read. `README.md` and `skills/orchestrate/SKILL.md` now point at §5.1 instead of repeating the wider claim.
-
-**What was actually run, and its result.** Host: Hermes Agent v1.0.0 (2026.9.24) · local `2e0157dd9307`,
-install `C:\Users\rbf70\AppData\Local\hermes\hermes-agent`, python 3.14.9 (the install's own venv).
-
-| Step | Run | Result |
-|---|---|---|
-| 1 | `grep -n 'allow_shell' tools/delegate_task_tool.py` | line 65 (docstring), line 177 — `"allow_shell": _p(` in the per-task schema |
-| 1 | `grep -n 'if not allow_shell' agent/subagents/toolsets.py` | line 156, inside `_resolve_child_toolsets`; `SHELL_TOOLSETS = ("terminal","code_execution")` at line 31 |
-| between 1 and 2 | the host's own `_resolve_child_toolsets` and `agent_tool_drops` executed with a stand-in parent whose toolsets were `[terminal, code_execution, file, web, browser, delegation]` | no grant -> enabled `['file','web','browser']`, disabled `['clarify','cronjob','delegation','memory','project','kanban','terminal','code_execution']`; grant -> `terminal` and `code_execution` enabled; drops for a denied child `{terminal, execute_code, process_manage, browser_exec, computer_use}`, for a granted child only `{manage_catalog, setup_beat}` |
-| 2 | a spawned child's registered tool list, or a call trace | **NOT RUN.** The session that wrote this entry is a delegated subagent and holds no `delegate_task`, so it cannot dispatch a child; no other session's child registration was read |
-| 3 | the control pair | **NOT RUN**, same reason |
-
-So the assurance recorded here is **between steps 1 and 2**, and `INTEGRATION.md` §5.2 B says exactly that in
-its own caveat: the probe ran the host's resolver, not a spawn. No claim stronger than that appears in this
-round, and the executor of the control pair must be a parent session — it cannot be done from inside a child.
+> **Moved VERBATIM to `docs/REQUEST-LEDGER-ARCHIVE.md`** (under R43.2, in full: quote, fix paragraph and table, limits, scope, run record). Finding A of round 14; the current outcome contract is R45.1.
 
 ### R43.3 — Finding B: ONE dispatch acceptance contract
 
@@ -529,41 +453,7 @@ live gateway was observed.
 
 ## R44 — Round-14 findings closed: the clauses R43.3 called owed are implemented (2026-12-09)
 
-R43.3 recorded two dispatch-contract clauses as still owed and the judge retry as still
-permissive. All three are implemented in the pending fix; this entry supersedes that status
-without rewriting R43.
-
-**Judge retry is fail-closed.** `gates.py` `_provider_confirms_route` requires exact provider
-*instance* equality (a bare family such as `custom` does not confirm the `custom:<model>` route
-instance, and an unresolved route provider confirms nothing). The retry authorisation uses
-`_same_route_instance`, which additionally requires a non-empty model on both sides, and never the
-attribution helper.
-A response is credited and charged only when host metadata names the selected instance.
-
-**Acknowledgement is bound to dispatch IDs.** The remedy payload carries the IDs the page
-displayed; the write recomputes pairing, revalidates each ID as still overdue, persists
-`dispatch_ids` and no longer a `silent_count`, and reports `refused` and `still_overdue`.
-`telemetry/dispatch_pairing.py` closes only the intersection of lost and acknowledged IDs, so
-an acknowledgement for a dispatch that completed while the page was open closes nothing, and a
-different dispatch that became overdue is not silently acknowledged.
-
-**Legacy-only data is unverified, not contradicted.** `dashboard/_aggregate.py` records
-`ok: null` with `verdict: "unverified"`; the summary counts passed, contradicted, unverified and
-advisory separately, and unjudgeable data offers no remedy. Applied to `dispatch_matches_stop`,
-`local_models_served` and `no_banned_profile_resident`.
-
-**A rename cannot strand the host.** `alias_rename` rejects a rename whose chain cannot be
-rewired before committing any side effect, leaving the configuration byte-identical.
-
-Mutation proofs, each obtained by reverting the fix: permissive provider confirmation produced
-four failures including `'model-L1' != 'fallback_quota'`; a count-based acknowledgement accepted a
-dispatch that had never been displayed; folding `unverified` back into `ok` produced
-`measuring nothing is neither a pass nor a failure`; disabling the rename guard produced
-`a rename that cannot rewire the chain must be refused`.
-
-**Still not claimed:** the effective-toolset observation in `INTEGRATION.md` §5.2 step 2 and the
-granted/ungranted control pair in step 3 were not executed in this round, because a delegated
-child cannot spawn children. Section 5 states that limit rather than asserting the guarantee.
+> **Moved VERBATIM to `docs/REQUEST-LEDGER-ARCHIVE.md`** (under R44). Records that the three clauses R43.3 called owed were implemented in the round-14 pending fix, with mutation proofs, and what was still not claimed; its contract clauses are superseded by R45.1, and it is not a current claim.
 
 ## R45 — One reconciled contract: outcome, `ok`, totals, legacy rows, acknowledgements, and a proof record bound at review time (2026-12-09)
 
@@ -576,7 +466,7 @@ data while R44 and the staged diff use `ok: null`, and the older health contract
 
 **Structural fix for (A), done here, not promised.** The historical entries R31–R42 were MOVED byte for
 byte to `docs/REQUEST-LEDGER-ARCHIVE.md`; this file now keeps the status index, the contract tables, the
-verification protocol and R43–R45. Nothing was deleted: the retained parts plus the archive body
+verification protocol and R43–R45 (R44/R46 now archived). Nothing was deleted: the retained parts plus the archive body
 reconstruct the pre-split file exactly (`cmp` on the reassembled file), and the index names the archive
 and summarises each archived range in one line.
 
@@ -655,18 +545,99 @@ was observed.
 
 ### R46 — Restore standalone dashboard loading
 
-- Cold loader: remove both the plugin directory and its parent from `sys.path`. Load the dashboard
-  by file path and resolve `telemetry.config` and its sibling store. Expected: settings, pairing,
-  and health data are returned without changing global import paths.
-- Release checks: pass the cold-load regression (`tests.test_dashboard_standalone_load`), the
-  complete suite on the isolated candidate, and `git diff --check HEAD`. Outside the tree, record
-  the base commit, staged tree, and suite result. Record character count, UTF-8 byte count, and
-  SHA-256 separately for the raw Git patch and the collector snapshot. For this staged-only slice,
-  verify that the snapshot equals the collector's fixed heading plus the raw patch decoded as
-  UTF-8. Match the judge receipt's fingerprint to the recomputed collector fingerprint and require
-  the receipt's seen and total character counts to equal the measured snapshot count, with no
-  truncation. The cap is 500,000 snapshot characters; UTF-8 bytes identify the artifacts, not the cap.
-- Scope: dashboard module loading, its test, and candidate identification in this ledger. Config,
-  routing, release guards, dispatch contracts, and desktop UI changes are deferred. Desktop
-  rendering and bundle sync are not release checks for this Python-only fix. Live gateway
-  deployment verification remains open separately.
+> **Moved VERBATIM to `docs/REQUEST-LEDGER-ARCHIVE.md`** (under R46; the entry is unchanged, and a status note follows it outside the entry). Records the cold-loader change, its release checks and scope, and its HISTORICAL status at `3b9543a`. R46 does not certify R47; live behaviour is not established by its source verdict.
+
+### R47a — Alias order, positional chains, and deferred `n/a` thinking
+
+- **Split record.** The combined chains+backups candidate exceeded the 500,000-char judge cap
+  (507,634) and could not be reviewed. The operator split it: R47a (this entry) ships alias order,
+  positional chains, and the deferred-`n/a` refusal; R47b ships the backup/lock subsystem. Both
+  slices share the same `apply_setting` writer; R47a leaves backup behaviour byte-identical to
+  `3b9543a`. This does not include caps, judge routing, gate behavior, or desktop changes.
+- **Alias order (requirement).** `alias_move` resolves the requested alias against the SAME rendered table the
+  Config page draws — the shipped judge row included, even when it is a seed rather than a file
+  entry — swaps that row, and persists the FILE rows in the new order. The response reports `after`
+  (the order the table will draw) and `written` (what the file now holds). A move that would CROSS
+  an unstored row (a stored row swapping past the judge seed) is REFUSED with no write and the
+  seeded name in the error: the file cannot hold that order, so a "success" would snap back on the
+  next payload. A seeded row that moves UP is materialised into the file in the same write, so the
+  readback equals the reported order. The list order remains the only truth; no `order:` field is
+  introduced, and a move never consults `disabled_aliases`: a disabled route still holds a row.
+  Refuse a reorder that cannot preserve every stored list entry; leave the original bytes intact.
+- **Chains (requirement).** `role_chain`/`aux_chain` are stored POSITIONALLY — slot 0 primary … slot 3 escalation,
+  an unused slot is `null`. Trailing holes are trimmed and only trailing ones; a deliberate repeated
+  hop is kept. The writer accepts a list/tuple, a single string, or a mapping keyed by slot name.
+  A slot-keyed mapping naming ANY key outside the four labels (a misspelling, or unknown keys
+  beside valid ones) is refused whole with the keys named and nothing written — never decoded as
+  an empty chain. The accepted clear form is an empty list/mapping or all-blank slots in a list or
+  mapping. Bare null and blank scalar strings are invalid whole chains, not clear requests; null
+  remains valid inside a slot container.
+  A submitted clear removes its target only; whole-map rebuilds retain untouched empty entries.
+  A clear-only role edit never materializes unrelated legacy fallback entries, which remain readable.
+  For a direct auxiliary route update matching an alias, compare the entire stored map for all
+  three cases: a populated target replaces slot 0 while preserving the tail, an empty target stays
+  empty, and an absent target stays absent.
+  Before rebuilding a chain map, refuse a present non-mapping field (including an explicit null)
+  and validate the raw stored entries, including untouched ones. Absent maps remain valid.
+  The same writer/map matrix must preserve malformed top-level fields byte-for-byte without a backup.
+  Refuse non-string role/task entry keys before decoding, including distinct YAML keys `1` and `'1'`
+  that would otherwise collide after conversion. For each successful writer/map control, compare
+  the entire reloaded chain map with the expected map, including the requested edit and no extra
+  entries. On rename, require the exact original alias list with only the source name replaced in
+  place; matching chain slots change in place and holes, repeats and unrelated entries survive.
+  Refuse rather than lose an unknown slot in any stored mapping; name the config field and key.
+  For unknown-only and mixed stored mappings, require a named refusal, byte-identical config and
+  no new backup. The matrix covers `role_chain`, `alias_assignment`, and `alias_rename` rebuilding
+  the role map, and `aux_chain`, `aux_route`, and `alias_rename` rebuilding the auxiliary map.
+  Both dashboard and runtime read non-string slots as holes. Writers refuse stored or posted
+  non-string, non-null slots and populated slots beyond position four without changing file bytes
+  or making a backup. Before migrating or updating legacy role maps, refuse a present non-mapping
+  field by name (including explicit null); missing legacy maps count as empty. In a valid legacy
+  map a null or absent alias is a hole. A non-string, non-null alias or non-string role key refuses
+  with the field and role named, unchanged file bytes and no new backup, in both role writers.
+  The legacy `alias_assignment` writer keeps a chain in step POSITIONALLY too: the online/offline
+  pair fills slots 0-1 and slots 2-3 (tertiary, escalation) stay where they are, including when the
+  pair is cleared or has a leading hole; a legacy file with no chain is still written maps-only.
+  The dashboard and runtime keep the same positions, including `[null, offline]` from a legacy
+  offline-only map after an unrelated assignment: an absent or YAML-null primary stays a hole,
+  the file stays maps-only, and dashboard/runtime reads agree. If either legacy map names a role,
+  an absent counterpart stays a hole in both readers and in migration; defaults apply when neither
+  map names the role. The R46 cold loader (`_plugin_module`) and
+  its regression (`tests.test_dashboard_standalone_load`) must stay unchanged from `3b9543a`.
+- **`n/a` write support is deferred.** Mutation tests exercise BOTH writers on (a) a route with a
+  nonempty ladder and (b) a route whose `thinking_options` is demonstrably EMPTY, requiring refusal
+  of the literal `n/a` with identical config bytes and no new alias. A pre-existing literal in a
+  hand-edited file is proven by THREE separate observations: (1) the dashboard payload reports
+  `''` for both thinking keys; (2) the runtime-built outbound route for that alias omits
+  `reasoning_effort` (the delegation route builder filters unhonoured efforts, with a
+  supported-effort control proving the same builder carries honoured ones); (3) the config bytes
+  are identical after both reads. The read-only empty-ladder check alone is not evidence of a
+  write refusal. No rendered label or desktop behavior is claimed.
+- **Escalation is UNCHANGED from R46 (scope).** The runtime must still climb category order, and the
+  settings successor must keep the base policy: a valid declared target wins; a missing,
+  self-referential or ineligible target falls back to the same category walk. Compatibility
+  regressions must pin that base answer (`test_escalation_category_climb`) and pin that the page
+  advertises exactly the three shipped rungs (`test_category_intents`). The fourth routing dropdown's
+  routing contract is NOT part of this slice.
+- **Deferred.** Arbitrary category definitions (`categories`, `local_category`, `default_category`,
+  `local_provider`), the category-as-data reader/writer/UI, declaration-driven escalation policy,
+  and WRITING the literal `n/a` as a thinking level. They ship only when their reader, writer, UI
+  and runtime contracts land together. `telemetry/escalation.py` stays byte-identical to `3b9543a`,
+  and escalation policy in `delegation.py` is frozen — with ONE narrow exception: the
+  `reasoning_effort` membership filter at the route copy (plus its `thinking_options` import),
+  which exists solely so an unhonoured stored level never reaches dispatch. No other
+  `delegation.py` change is in this slice.
+- **Required regressions.** The external exact-tree proof must include, on the IDENTICAL
+  staged tree: full Windows discovery. It must also include
+  `test_alias_move_order`, `test_thinking_na_deferred`,
+  `test_positional_chain_slots`, `test_role_chain_loader_positions`, `test_category_intents`,
+  `test_escalation_category_climb`, the unchanged R46 cold-load regression, a complete suite run on
+  the isolated staged tree, and a clean `git diff --check HEAD`. The count guard must also require
+  README's stated suite total to equal the measured total. Caps, judge fallback, gate/release work
+  and desktop UI are NOT part of this slice.
+- **External release acceptance.** End this slice at an Astra-only `release` verdict for the exact
+  proven staged tree. No fallback, commit, push, or deployment in this slice.
+- **Deployment status.** STAGED ONLY: not committed, not pushed, no release verdict for R47a, no live
+  gateway behaviour claimed; R47a's live deployment is NOT ATTEMPTED. R46 is the released-and-pushed
+  historical baseline (`3b9543a` on `release/orchestrate-r46-store-hotfix`; its entry is in the
+  archive).

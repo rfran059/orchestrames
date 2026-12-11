@@ -178,6 +178,66 @@ class CategoryClimbTests(unittest.TestCase):
         self.assertIn("escalated", route["label"])
 
     # 6 -----------------------------------------------------------------------------------------
+    def test_a_declared_target_never_replaces_the_category_walk_at_runtime(self) -> None:
+        """The RUNTIME keeps the legacy category answer; the entry's slot is not a second route.
+
+        `next_alias`/`resolve_route` have no declared-target reader, so an entry that names one
+        still climbs by CATEGORY. That is the pre-release behaviour this slice restores: the
+        fourth routing dropdown ships with the full reader/writer/UI contract, not ahead of it.
+        """
+        aliases = [
+            _entry("edge", "local", escalation="top"),
+            _entry("mid", "supplemental"),
+            _entry("top", "main"),
+        ]
+        settings, tracker, eligible = self._tracker(aliases, ("edge", "mid", "top"), "t6")
+
+        self.assertEqual(
+            tracker.next_alias("edge", eligible=eligible, category_of=settings.category_of),
+            "mid",
+            "the runtime must still climb the category ladder, not follow the declared slot",
+        )
+        chosen, escalated = self._resolve(tracker, settings, eligible, "edge", "edge")
+        self.assertTrue(escalated)
+        self.assertEqual(chosen, "mid")
+
+    def test_no_target_missing_target_self_target_and_ineligible_target_all_climb(self) -> None:
+        """Every unusable declaration falls back to CATEGORY ORDER — never to a refusal.
+
+        This pins the base answer for the four shapes the runtime can encounter: no slot,
+        a dangling name, the entry itself, and a target the capability filter rejects. The
+        category climb is the single fallback in all four cases.
+        """
+        base = [
+            _entry("mid", "supplemental"),
+            _entry("top", "main"),
+            _entry("marked", "main", single_shot=True),
+        ]
+        for label, extra in (
+            ("no target", {}),
+            ("missing", {"escalation": "ghost"}),
+            ("self", {"escalation": "edge"}),
+            ("ineligible", {"escalation": "marked"}),
+        ):
+            with self.subTest(target=label):
+                aliases = [_entry("edge", "local", **extra)] + base
+                settings = load_settings(_block(aliases))
+                table = {t["name"]: t for t in aliases}
+                eligible = lambda n: not OrchestrateDelegationProvider._is_single_shot_alias(  # noqa: E731
+                    n, table, settings
+                )
+                self.assertEqual(
+                    settings.escalation_successor("edge", eligible=eligible),
+                    "mid",
+                    "an unusable declared target must fall back to the category successor",
+                )
+                self.assertEqual(
+                    settings.escalation_candidates("edge", eligible=eligible),
+                    ["mid", "top"],
+                    "the category walk still offers every eligible later rung",
+                )
+
+    # 7 -----------------------------------------------------------------------------------------
     def test_the_vendor_keyed_sibling_map_is_gone_from_the_escalation_path(self) -> None:
         """The rewrite must not keep a name-keyed sibling table as a hidden second rule."""
         source = (PLUGIN_ROOT / "telemetry" / "escalation.py").read_text(encoding="utf-8")

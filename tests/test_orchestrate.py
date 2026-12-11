@@ -270,7 +270,9 @@ class TestDashboardAggregate(unittest.TestCase):
         """
         agg = self._agg()
 
-        # Basalt OFFLINE: the intent is the offline fallback map (scout -> flint).
+        from orchestrate.settings import OFFLINE_ROLE_ALIASES
+
+        # Basalt OFFLINE: use the runtime's shipped fallback, not a dashboard copy.
         roles = {r["role"]: r for r in agg.overview(basalt_online=False)["roles"]}
         self.assertIn("scout", roles)
         # The fixture has two scout route events: one on flint (with the offline reroute flag) and
@@ -281,7 +283,7 @@ class TestDashboardAggregate(unittest.TestCase):
         # flint and local tie at 1 each; most_common returns the first seen (flint).
         # The fixture carries a pre-rename `qwen4x4` row on purpose; it must render as `qwen4`.
         self.assertIn(roles["scout"]["alias"], {"flint", "qwen4", "swift"})
-        self.assertEqual(roles["scout"]["intended_alias"], "flint")
+        self.assertEqual(roles["scout"]["intended_alias"], OFFLINE_ROLE_ALIASES["scout"])
         self.assertEqual(roles["scout"]["intent_state"], "offline")
 
         # Basalt ONLINE: the intent is the online default map, not the offline fallback. A scout

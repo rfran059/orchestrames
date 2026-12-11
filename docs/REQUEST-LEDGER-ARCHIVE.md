@@ -31,13 +31,18 @@ in the handover manifest beside them.
 **What this file is.** `docs/REQUEST-LEDGER.md` had grown past the size a reviewer can read end to end,
 and a ledger that is truncated by its own reader cannot be reviewed at all. The historical judge-review
 entries were therefore MOVED here, byte for byte, and the live file keeps only its status index, its
-contract material and the entries still in force.
+contract material and the entries still in force. In the R47 consolidation the round-14/15 tail
+(R43.1, R43.2, R44 and R46) and the superseded pre-R45 `ok`/totals block were moved from the same
+ledger without change, keeping the live file under the 60,000-character plan-review cap.
 
-**Nothing was rewritten, summarised or dropped in the move.** Each entry below is the exact text the live
-ledger carried at the moment of the split, apart from vendor, product and model names, which were replaced
-by the role labels defined above when this copy was prepared for publication — nothing else in an entry was
-altered. The live ledger names this file, the range it holds, and a one-line summary of each archived
-entry; `git show <pre-split commit>:docs/REQUEST-LEDGER.md` remains the way to see the pre-split file whole.
+**Nothing was rewritten, summarised or dropped in the moves.** Each entry below is the exact text the
+live ledger carried at the moment it was moved — R31–R42 at the original split, and R43.1/R43.2/R44/R46
+plus the pre-R45 block from the `3b9543a` ledger — apart from vendor, product and model names, which
+were replaced by the role labels defined above when this copy was prepared for publication. The only
+added text is a locator heading above the pre-R45 block and a status note after R46's entry; neither
+alters an entry. The live ledger names this file, the range it holds, and a one-line summary of each
+archived entry; `git show 3b9543a:docs/REQUEST-LEDGER.md` remains the way to see the pre-move ledger
+whole.
 
 **Authority, unchanged and restated here so it cannot be misread.** The ORIGINAL wording of R1–R30 lives
 in git at revision `2ff31e1`, not in any `.md` copy. The live ledger's status index is authoritative for
@@ -57,6 +62,11 @@ live ledger still cites, and where an archived entry and a live one disagree, th
 | R40 | Judge review round 11: identification order, evidence reconciliation, required-field validity | Three findings on identification, reconciliation and required counts |
 | R41 | Judge review round 12: explicit release requests, persisted cycle bounds, one resolver | Release request kinds, persisted cycle bounds, one resolver |
 | R42 | Judge review round 13: a cumulative diff over the cap returned `stop`; slices are the remedy | The truncation `stop`, its mechanical cause, and the slice remedy (its rule is restated in the live index) |
+| R43.1 | Round 14's candidate, the nine pushes without a verdict, and the slice-policy exception | The round-14 tree and its numbers, the stale index statement it replaced, and why `1217728` was a five-root exception |
+| R43.2 | Finding A: the preflight has three steps and claims two names | The judge quote, the three-step fix and table, the two-name scope, the host and the step 1–3 probe (resolver-only) |
+| R44 | Round-14 closure: the clauses R43.3 called owed, implemented | The three implementation clauses, the mutation proofs, and what was still not claimed |
+| R46 | Restore standalone dashboard loading | The cold-loader change, release checks, scope, and its historical status at `3b9543a` |
+| Superseded pre-R45 block | The pre-R45 `ok`/totals/aggregate contract, superseded by R45.1 | The blockquote, the two `ok`/`advisory` bullets, the aggregate paragraph and the end marker, recovered unchanged from the live ledger at `3b9543a` under a locator heading |
 
 Only the entries listed above are in this file. Anything a reader needs about the CURRENT candidate,
 the current health/dispatch contract, the current proof-record rule, or the current open findings is in
@@ -991,6 +1001,185 @@ are untouched; this entry is appended.
 
 ---
 
-**End of archive.** The live ledger (`docs/REQUEST-LEDGER.md`) carries the current status index, the
-contract tables, the verification protocol and entries R43–R45. This file exists so that history is
-readable without making the live file unreadable; it is not a second source of truth.
+### R43.1 — ONE current candidate; the slice policy, and the exception it carries
+
+> **Historical record.** The candidate, release claims, and slice exception in this section describe round 14 only. The current candidate is R46; this section grants no release authorization.
+
+**The round-14 candidate was `1217728` plus its pending fix** — that commit plus the uncommitted working tree
+above it. ONE. Everything else is historical and bound to the tree that produced it:
+
+| Tree | State |
+|---|---|
+| `1217728` + pending fix | **CURRENT.** The only tree a release verdict may address. While the fix is uncommitted the candidate is a working tree: `git diff 1217728 \| wc -c` read **37,071** characters when first measured mid-edit and **84,962** a few minutes later as the fix landed — so the figure moves, and the only one that counts is measured from the submitted bytes (R43.4). SNAPSHOT, not a proof |
+| `1217728` alone | THE SLICE. `git diff 7c23cca 1217728 \| wc -c` = **102,217** characters, comfortably under the 500,000 cap. 14 files, +1528/−94 |
+| `7c23cca` and the nine commits under it | HISTORICAL — reviewed only as the cumulative draft that was truncated (R42) |
+| R40's 835-test tree, R41's tree, the 881 / 823 / 741 trees | HISTORICAL. Each count is bound to its own tree and certifies nothing about the current one |
+
+The stale statement this replaces: the request index said **R40 was the current candidate** and that **no
+commit had been made**. Both were true when written and false when read — R42 committed and pushed work that
+R40 predates. An index that is not re-read decays silently, which is why the status index now sits at the TOP
+of this file instead of inside an entry.
+
+**Nine commits were pushed with no release verdict.** `origin/main` reached `7c23cca` — nine commits,
+`6100a92` through `7c23cca` — **before any release verdict on that work**, on operator instruction. R42.3
+already records the first of them; this entry records the count and the endpoint. It is recorded, not
+retro-approved. Standing consequence: the review trail is read from git plus the per-entry fingerprints,
+never from "a pushed tree must have been reviewed".
+
+**Slice policy, stated honestly.** R42.2's rule is **one root cause per slice**. This slice is an
+**EXCEPTION**: `1217728` carries **five** fixes — judge route identity, the synthetic `judge-alias` re-insertion,
+dashboard exact-id pairing, aux `route_disable` pair sync, and the supplemental threshold. The reason it was
+bounded rather than split: all five were found in ONE review of ONE cumulative draft, each is a small,
+localised defect with its own regression module, and splitting them would have produced five review rounds
+over five diffs that individually change the same three files (`gates.py`, `settings.py`,
+`dashboard/_aggregate.py`) — the reviewer would have read overlapping slices and no single tree would have
+been coherent. The exception is bounded by what it does NOT license: it does not make multi-root-cause slices
+the default, it does not apply to the pending fix (which stays inside the same five roots), and the next
+slice returns to one root cause. A second exception would need its own entry and its own reason.
+
+---
+
+## R44 — Round-14 findings closed: the clauses R43.3 called owed are implemented (2026-12-09)
+
+R43.3 recorded two dispatch-contract clauses as still owed and the judge retry as still
+permissive. All three are implemented in the pending fix; this entry supersedes that status
+without rewriting R43.
+
+**Judge retry is fail-closed.** `gates.py` `_provider_confirms_route` requires exact provider
+*instance* equality (a bare family such as `custom` does not confirm the `custom:<model>` route
+instance, and an unresolved route provider confirms nothing). The retry authorisation uses
+`_same_route_instance`, which additionally requires a non-empty model on both sides, and never the
+attribution helper.
+A response is credited and charged only when host metadata names the selected instance.
+
+**Acknowledgement is bound to dispatch IDs.** The remedy payload carries the IDs the page
+displayed; the write recomputes pairing, revalidates each ID as still overdue, persists
+`dispatch_ids` and no longer a `silent_count`, and reports `refused` and `still_overdue`.
+`telemetry/dispatch_pairing.py` closes only the intersection of lost and acknowledged IDs, so
+an acknowledgement for a dispatch that completed while the page was open closes nothing, and a
+different dispatch that became overdue is not silently acknowledged.
+
+**Legacy-only data is unverified, not contradicted.** `dashboard/_aggregate.py` records
+`ok: null` with `verdict: "unverified"`; the summary counts passed, contradicted, unverified and
+advisory separately, and unjudgeable data offers no remedy. Applied to `dispatch_matches_stop`,
+`local_models_served` and `no_banned_profile_resident`.
+
+**A rename cannot strand the host.** `alias_rename` rejects a rename whose chain cannot be
+rewired before committing any side effect, leaving the configuration byte-identical.
+
+Mutation proofs, each obtained by reverting the fix: permissive provider confirmation produced
+four failures including `'model-L1' != 'fallback_quota'`; a count-based acknowledgement accepted a
+dispatch that had never been displayed; folding `unverified` back into `ok` produced
+`measuring nothing is neither a pass nor a failure`; disabling the rename guard produced
+`a rename that cannot rewire the chain must be refused`.
+
+**Still not claimed:** the effective-toolset observation in `INTEGRATION.md` §5.2 step 2 and the
+granted/ungranted control pair in step 3 were not executed in this round, because a delegated
+child cannot spawn children. Section 5 states that limit rather than asserting the guarantee.
+
+---
+
+### R46 — Restore standalone dashboard loading
+
+- Cold loader: remove both the plugin directory and its parent from `sys.path`. Load the dashboard
+  by file path and resolve `telemetry.config` and its sibling store. Expected: settings, pairing,
+  and health data are returned without changing global import paths.
+- Release checks: pass the cold-load regression (`tests.test_dashboard_standalone_load`), the
+  complete suite on the isolated candidate, and `git diff --check HEAD`. Outside the tree, record
+  the base commit, staged tree, and suite result. Record character count, UTF-8 byte count, and
+  SHA-256 separately for the raw Git patch and the collector snapshot. For this staged-only slice,
+  verify that the snapshot equals the collector's fixed heading plus the raw patch decoded as
+  UTF-8. Match the judge receipt's fingerprint to the recomputed collector fingerprint and require
+  the receipt's seen and total character counts to equal the measured snapshot count, with no
+  truncation. The cap is 500,000 snapshot characters; UTF-8 bytes identify the artifacts, not the cap.
+- Scope: dashboard module loading, its test, and candidate identification in this ledger. Config,
+  routing, release guards, dispatch contracts, and desktop UI changes are deferred. Desktop
+  rendering and bundle sync are not release checks for this Python-only fix. Live gateway
+  deployment verification remains open separately.
+---
+
+### Status note for R46 (not part of the entry above)
+
+R46 was released and pushed on `release/orchestrate-r46-store-hotfix` at `3b9543a`. Its measurements
+remain bound to its own submitted tree. R46 does not certify R47, and live gateway behaviour is not
+established by its source verdict.
+
+---
+
+### R43.2 — Finding A: the preflight has three steps and claims two names
+
+Judge, verbatim: *"The preflight claims that a child which says it has no terminal establishes shell denial,
+while the table extends that claim to several shell-equivalent tools. A child's narrative and two
+source-string checks do not verify the effective toolset on the running host. Conversely, an ungranted
+terminal call succeeding shows that denial failed, not that the host necessarily ignored the field."*
+
+Fixed in `INTEGRATION.md` §5, which now separates the steps and prints the assurance of each — and states, in
+the document itself, that a claim may only be as strong as the highest step actually run, for the names
+actually observed:
+
+| Step | Method | Establishes | Does NOT establish |
+|---|---|---|---|
+| **PRELIMINARY** | the two source-string checks | intent in the installed source | that this build is running, that the key is read, that any child lacks any tool |
+| **EFFECTIVE** | the child's registered tool list, or an authoritative call trace, on the running host | what a child of THIS revision holds, per NAME observed | any unobserved name, any other revision |
+| **CONTROL PAIR** | an ungranted child and a granted child must DIFFER | that the grant changes behaviour here | which mechanism did it |
+
+The document now also states the two limits the finding names: **a child's narrative is not evidence** at any
+step, and **one ungranted success localises the failure without establishing the mechanism** (key absent from
+the schema, unread on this spawn path, re-hydration after the drop set was computed, or a tool outside the
+drop list). The host-class table lost its blanket "no shell-equivalent tool" wording and carries a
+`Verified names` column instead.
+
+**Scope, narrowed to two names.** The documented protection is `terminal` and `execute_code`. `process_manage`,
+`browser_exec` and `computer_use` are DECLARED — they are in the host's `SHELL_EQUIVALENT_TOOLS` and in the
+deny set the host computes — and explicitly **not verified**, because no child's registered tool list was
+read. `README.md` and `skills/orchestrate/SKILL.md` now point at §5.1 instead of repeating the wider claim.
+
+**What was actually run, and its result.** Host: Hermes Agent v1.0.0 (2026.9.24) · local `2e0157dd9307`,
+install `C:\Users\rbf70\AppData\Local\hermes\hermes-agent`, python 3.14.9 (the install's own venv).
+
+| Step | Run | Result |
+|---|---|---|
+| 1 | `grep -n 'allow_shell' tools/delegate_task_tool.py` | line 65 (docstring), line 177 — `"allow_shell": _p(` in the per-task schema |
+| 1 | `grep -n 'if not allow_shell' agent/subagents/toolsets.py` | line 156, inside `_resolve_child_toolsets`; `SHELL_TOOLSETS = ("terminal","code_execution")` at line 31 |
+| between 1 and 2 | the host's own `_resolve_child_toolsets` and `agent_tool_drops` executed with a stand-in parent whose toolsets were `[terminal, code_execution, file, web, browser, delegation]` | no grant -> enabled `['file','web','browser']`, disabled `['clarify','cronjob','delegation','memory','project','kanban','terminal','code_execution']`; grant -> `terminal` and `code_execution` enabled; drops for a denied child `{terminal, execute_code, process_manage, browser_exec, computer_use}`, for a granted child only `{manage_catalog, setup_beat}` |
+| 2 | a spawned child's registered tool list, or a call trace | **NOT RUN.** The session that wrote this entry is a delegated subagent and holds no `delegate_task`, so it cannot dispatch a child; no other session's child registration was read |
+| 3 | the control pair | **NOT RUN**, same reason |
+
+So the assurance recorded here is **between steps 1 and 2**, and `INTEGRATION.md` §5.2 B says exactly that in
+its own caveat: the probe ran the host's resolver, not a spawn. No claim stronger than that appears in this
+round, and the executor of the control pair must be a parent session — it cannot be done from inside a child.
+
+---
+
+### Superseded by R45.1 — pre-R45 `ok`/totals contract (locator heading; the block below is the original text, unchanged)
+
+> **HISTORICAL — superseded by R45.1 (kept verbatim, do not read as current behaviour).** The two
+> bullets below and the aggregate paragraph that follows state the pre-R44 contract: an unverified row
+> as `ok: true`, and totals a legacy `silent_count` row could reduce. R44 implemented `ok: null` +
+> `verdict: "unverified"` for unjudgeable data, and **R45 is the current contract**. What is below is
+> the record of what was claimed then.
+
+- `ok` answers only "is this a DEFECT?" — `false` exactly when `verdict == "contradicted"`. An
+  unverified row is `ok: true` because nothing is broken; the distinction is in `verdict`.
+- `advisory` says the row does not BLOCK top-level health. It can accompany any verdict, so
+  `advisory: true` never implies "passed" and an advisory contradiction is visible in the totals
+  without flipping the board.
+
+**Aggregate behaviour.** `failed` counts only NON-ADVISORY contradictions (they drive `ok`/`status`);
+`contradicted_total` counts every contradiction including advisory ones; `passed` counts only
+`demonstrated`; `unverified` counts only unverified. `verdict_totals` reports all three. `status` is
+`ok` with no non-advisory contradiction, `warn` with one or two, `fail` above that.
+
+**End of the historical block.** Current definitions: **R45.1** — `ok: null` for unjudgeable data, the
+outcome carried by `verdict` alone, and a contradiction total that includes advisory rows.
+
+---
+
+**End of archive.** This file holds R31–R42, R43.1, R43.2, R44, R46 and the superseded pre-R45
+`ok`/totals block. Every entry is the exact text the live ledger carried when it was moved — R31–R42
+at the original split, and R43.1/R43.2/R44/R46 plus the pre-R45 block from the `3b9543a` ledger —
+with two additions that are not entry text: a locator heading above the pre-R45 block and a status
+note after R46's entry. The live ledger (`docs/REQUEST-LEDGER.md`) carries the current status index,
+the contract tables, the verification protocol, and entries R43 (without R43.1/R43.2), R43.3, R43.4,
+R45 and R47. This file exists so that history is readable without making the live file unreadable; it
+is not a second source of truth.

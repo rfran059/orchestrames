@@ -13,16 +13,19 @@ is a one-function change rather than a hunt through the views.
 from __future__ import annotations
 
 import calendar
+import contextlib
 import datetime as dt
 import json
 import os
 import re
+import stat
 import sys
+import threading
 import time
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Iterable, Mapping
+from typing import Callable, NoReturn, Any, Iterable, Mapping
 
 # Billing classes, mirrored from `orchestrate.settings`. DUPLICATED rather than imported: this module
 # is loaded standalone by the test suite (spec_from_file_location, no package parent), so a relative
@@ -61,6 +64,8 @@ ROLE_NAMES: tuple[str, ...] = ("scout", "worker", "coder", "thinker", "specialis
 CHAIN_SLOTS: int = 4
 #: The three CHAIN slot names a per-ALIAS entry declares. Its escalation target is `escalation`.
 CHAIN_SLOT_NAMES: tuple[str, ...] = ("primary", "secondary", "tertiary")
+#: The FOUR slots the routing box submits, in order; slot 3 is the escalation target.
+CHAIN_SLOT_LABELS: tuple[str, ...] = (*CHAIN_SLOT_NAMES, "escalation")
 
 # ------------------------------------------------------------------------- routing categories
 #: The three routing categories, in ASCENT order: work starts at `local` and escalates upward.
@@ -209,19 +214,49 @@ def thinking_options(provider: Any, model: Any) -> list[str]:
     return []
 
 
-def _chain_hops(value: Any) -> list[str]:
-    """1..CHAIN_SLOTS alias names from a stored or posted chain value.
+def _chain_slots(value: Any) -> list[str | None]:
+    """A stored or posted chain as POSITIONS: index i is slot i, an unused slot is `None`.
 
-    Accepts a list/tuple or a single string (a one-hop chain), strips blanks, drops a repeated hop
-    (a chain that names the same alias twice has no second fallback) and caps at CHAIN_SLOTS.
+    Positions are DATA, not whitespace. The routing box submits four slots per entry, so
+    escalation-only arrives as `['', '', '', 'deepseek']`: the three leading blanks are the
+    operator saying "nothing here" three times, and compacting them moves `deepseek` into primary.
+    Accepts a list/tuple, a single string (slot 0), or a mapping keyed by slot name. Returned at
+    FULL width so a caller can index a slot without guessing whether the list is padded.
     """
-    raw = value if isinstance(value, (list, tuple)) else ([] if value is None else [value])
-    hops: list[str] = []
-    for item in raw:
-        name = str(item or "").strip()
-        if name and name not in hops:
-            hops.append(name)
-    return hops[:CHAIN_SLOTS]
+    if isinstance(value, Mapping):
+        raw: list[Any] = [value.get(slot) for slot in CHAIN_SLOT_LABELS]
+    elif isinstance(value, (list, tuple)):
+        raw = list(value)
+    else:
+        raw = [] if value is None else [value]
+    slots: list[str | None] = []
+    for item in raw[:CHAIN_SLOTS]:
+        text = item.strip() if isinstance(item, str) else ""
+        slots.append(text or None)
+    return slots + [None] * (CHAIN_SLOTS - len(slots))
+
+
+def _stored_chain(value: Any) -> list[str | None]:
+    """The list to PERSIST for a chain: positions preserved, TRAILING empties dropped.
+
+    `[None, None, None, 'deepseek']` is stored exactly like that, so escalation-only reloads into
+    escalation. Trailing holes carry no information, so trimming them keeps the file readable and
+    keeps every chain the OLD writer produced byte-identical to its positional reading — that
+    writer stripped blanks, so its output never had a hole at all.
+    """
+    slots = _chain_slots(value)
+    while slots and slots[-1] is None:
+        slots.pop()
+    return slots
+
+
+def _chain_hops(value: Any) -> list[str]:
+    """The hops a chain actually NAMES, in slot order — empty positions skipped, never shifted.
+
+    This is the walker. Skipping an empty slot is not compaction: a secondary hop stays secondary,
+    it is only not a hop of its own. Callers that need positions use `_chain_slots`.
+    """
+    return [h for h in _chain_slots(value) if h]
 
 
 def _padded_chain(hops: Iterable[str | None]) -> list[str | None]:
@@ -242,21 +277,41 @@ def chain_payload(value: Any) -> dict[str, str | None]:
 
 
 def _chain_refusal(value: Any, label: str) -> dict[str, Any] | None:
-    """A structured refusal when a posted chain names MORE hops than the router walks.
-
-    `_chain_hops` trims silently, which is how a fourth hop (the escalation the routing box
-    submits) would vanish. A FIFTH is refused explicitly instead of being dropped.
-    """
+    """Reject shapes that would be lost or misinterpreted by slot decoding."""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return {"ok": False,
+                "error": (f"{label} must be a nonblank alias, slot list or slot mapping; "
+                          "use an empty list or mapping to clear. Nothing was written.")}
     if isinstance(value, Mapping):
-        raw = [value.get(slot) for slot in ("primary", "secondary", "tertiary", "escalation")]
+        # UNKNOWN SLOT KEYS REFUSE THE WHOLE WRITE. `_chain_slots` reads only
+        # the known labels, so a misspelled key ({"escalaton": ...}) would
+        # decode to an all-empty chain — and the writers treat empty as an
+        # explicit clear, turning a typo into a DELETION of routing config.
+        # A mixed mapping is refused too: applying the recognised part while
+        # dropping the rest is the same silent loss. The accepted clear form
+        # is an empty list / empty mapping / all-blank slots.
+        _unknown_keys = [str(k) for k in value.keys() if str(k) not in CHAIN_SLOT_LABELS]
+        if _unknown_keys:
+            return {"ok": False,
+                    "error": (f"{label} names unknown slot key(s) "
+                              f"{', '.join(repr(k) for k in _unknown_keys)}; valid keys are "
+                              f"{', '.join(CHAIN_SLOT_LABELS)}. Nothing was written."),
+                    "unknown_slot_keys": _unknown_keys,
+                    "valid_slot_keys": list(CHAIN_SLOT_LABELS)}
+        raw = [value.get(slot) for slot in CHAIN_SLOT_LABELS]
     elif isinstance(value, (list, tuple)):
         raw = list(value)
     else:
         raw = [] if value is None else [value]
-    names = [str(x).strip() for x in raw if str(x or "").strip()]
-    if len(names) > CHAIN_SLOTS:
+    for position, slot in enumerate(raw, 1):
+        if slot is not None and not isinstance(slot, str):
+            return {"ok": False,
+                    "error": (f"{label} slot {position} must be a string or null, "
+                              f"got {type(slot).__name__}. Nothing was written.")}
+    if any(slot and slot.strip() for slot in raw[CHAIN_SLOTS:]):
         return {"ok": False,
-                "error": (f"{label} holds {len(names)} hops; a chain is at most {CHAIN_SLOTS} "
+                "error": (f"{label} has a populated slot beyond position {CHAIN_SLOTS}; "
+                          f"a chain is at most {CHAIN_SLOTS} slots "
                           "(primary, secondary, tertiary, escalation)"),
                 "max_hops": CHAIN_SLOTS}
     return None
@@ -275,17 +330,28 @@ def _first_enabled(hops: Iterable[str | None], disabled: set[str]) -> str | None
     return None
 
 
-def _read_chain_map(block: Mapping[str, Any], key: str) -> dict[str, list[str]]:
-    """{role|task: [alias, ...]} from a config block, malformed entries dropped."""
+def _read_chain_map(block: Mapping[str, Any], key: str) -> dict[str, list[str | None]]:
+    """{role|task: [slot, ...]} from a config block, malformed entries dropped.
+
+    Each chain is read POSITIONALLY (`_stored_chain`): a hole in the middle or at the front is the
+    operator's choice of slot and survives the read, so `[null, null, null, 'deepseek']` stays an
+    escalation-only chain instead of reloading as primary.
+    """
     raw = block.get(key)
     if not isinstance(raw, Mapping):
         return {}
-    out: dict[str, list[str]] = {}
+    out: dict[str, list[str | None]] = {}
     for name, chain in raw.items():
-        hops = _chain_hops(chain)
-        if hops:
-            out[str(name)] = hops
+        slots = _stored_chain(chain)
+        if slots:
+            out[str(name)] = slots
     return out
+
+
+def _chain_map_for_write(block: Mapping[str, Any], key: str) -> dict[str, list[str | None]]:
+    """Decode the validated map without losing a stored empty entry."""
+    raw = block.get(key)
+    return {name: _stored_chain(spec) for name, spec in raw.items()} if isinstance(raw, Mapping) else {}
 
 
 def _sync_aux_pairs(
@@ -1188,38 +1254,25 @@ def read_settings() -> dict[str, Any]:
             if period in ("day", "daily", "month", "monthly"):
                 cap_period[str(k)] = "day" if period.startswith("day") else "month"
 
-    offline = dict(DEFAULT_OFFLINE)
-    if isinstance(backend.get("offline_role_aliases"), Mapping):
-        for k, v in backend["offline_role_aliases"].items():
-            offline[str(k)] = str(v)
-
-    # The ONLINE intent. Omitting it made the role strip compare every role against the offline
-    # fallback, so a coder correctly served by local Basalt was labelled "not the configured alias".
-    online = dict(DEFAULT_ROLE_ALIASES)
-    if isinstance(backend.get("role_default_aliases"), Mapping):
-        for k, v in backend["role_default_aliases"].items():
-            online[str(k)] = str(v)
-    else:
-        # Before the tier->alias rename these lived under `role_default_tiers`. Reading only the new
-        # key made the Config UI show built-in DEFAULTS for a legacy config, so a subsequent save
-        # wrote those defaults back over the operator's actual overrides.
-        _legacy_online = backend.get(_legacy_key_for("role_default_aliases") or "")
-        if isinstance(_legacy_online, Mapping):
-            for k, v in _legacy_online.items():
-                online[str(k)] = str(v)
-
-    # The OFFLINE fallbacks need the same treatment. A read that shows a built-in default for a role the
-    # operator configured makes the desktop SEND that default back on the next primary-role save, which
-    # overwrites the real legacy fallback even though the write path preserves other roles.
-    offline: dict[str, str] = {}
-    if isinstance(backend.get("offline_role_aliases"), Mapping):
-        for k, v in backend["offline_role_aliases"].items():
-            offline[str(k)] = str(v)
-    else:
-        _legacy_offline = backend.get(_legacy_key_for("offline_role_aliases") or "")
-        if isinstance(_legacy_offline, Mapping):
-            for k, v in _legacy_offline.items():
-                offline[str(k)] = str(v)
+    raw_online = backend.get("role_default_aliases")
+    if not isinstance(raw_online, Mapping):
+        raw_online = backend.get(_legacy_key_for("role_default_aliases") or "")
+    raw_offline = backend.get("offline_role_aliases")
+    if not isinstance(raw_offline, Mapping):
+        raw_offline = backend.get(_legacy_key_for("offline_role_aliases") or "")
+    role_settings = _settings_module()
+    online = dict(getattr(role_settings, "ROLE_DEFAULT_ALIASES", DEFAULT_ROLE_ALIASES))
+    offline = dict(getattr(role_settings, "OFFLINE_ROLE_ALIASES", DEFAULT_OFFLINE))
+    if isinstance(raw_online, Mapping):
+        for role, value in raw_online.items():
+            online[str(role)] = value.strip() if isinstance(value, str) else ""
+            if not isinstance(raw_offline, Mapping) or role not in raw_offline:
+                offline[str(role)] = ""
+    if isinstance(raw_offline, Mapping):
+        for role, value in raw_offline.items():
+            offline[str(role)] = value.strip() if isinstance(value, str) else ""
+            if not isinstance(raw_online, Mapping) or role not in raw_online:
+                online[str(role)] = ""
 
     models = raw.get("model") if isinstance(raw.get("model"), Mapping) else {}
     # ROLE CHAINS: primary, secondary, tertiary. `role_chain` is the stored shape; when it is
@@ -1230,7 +1283,8 @@ def read_settings() -> dict[str, Any]:
     role_chain: dict[str, list[str | None]] = {}
     for _role in ROLE_NAMES:
         _chain = stored_role_chain.get(_role) or [online.get(_role), offline.get(_role)]
-        role_chain[_role] = _padded_chain([str(a) for a in _chain if str(a or "").strip()])
+        # POSITIONAL: a hole in the middle or at the front is the operator's chosen slot.
+        role_chain[_role] = _padded_chain(_chain)
     # What each role would ACTUALLY use right now: a disabled hop is skipped, not offered. Reported
     # beside the stored intent so the UI can show both without having to re-implement the rule.
     role_chain_effective = {
@@ -1273,7 +1327,8 @@ def read_settings() -> dict[str, Any]:
         current = normalize_thinking(row.get("reasoning_effort"))
         # `thinking_effort` is the contract's name for the value; `thinking`/`thinking_options`
         # survive for the older reader and the option set the control cycles.
-        return {"thinking": current, "thinking_effort": current, "thinking_options": opts}
+        honoured = current if current in opts else ""
+        return {"thinking": honoured, "thinking_effort": honoured, "thinking_options": opts}
 
     alias_rows = [{**row, **_thinking_row(row)} for row in alias_rows]
     return {
@@ -1735,6 +1790,43 @@ def apply_setting(key: str, value: Any,
         # One-way migration of every removed setting, BEFORE anything reads the block, so a write
         # can never re-persist a dead key or validate against a stale second knob.
         _migrate_retired(block)
+        if key in ("role_chain", "alias_assignment"):
+            for field in ("role_default_aliases", "offline_role_aliases"):
+                legacy = block.get(field, {})
+                if not isinstance(legacy, Mapping):
+                    return {"ok": False,
+                            "error": (f"stored {field} must be a mapping. Correct it in config.yaml "
+                                      "before retrying. Nothing was written.")}
+                for role, slot in legacy.items():
+                    if not isinstance(role, str) or (slot is not None and not isinstance(slot, str)):
+                        return {"ok": False,
+                                "error": (f"stored {field} entry for role {role!r} requires a string "
+                                          "role key and a string or null alias. Nothing was written.")}
+        # Chain writers rebuild whole maps. Validate before decoding so an edit
+        # cannot discard an unknown slot in an unrelated stored entry.
+        rebuilds = {
+            "role_chain": ("role_chain",), "alias_assignment": ("role_chain",),
+            "aux_chain": ("aux_chain",), "aux_route": ("aux_chain",),
+            "alias_rename": ("role_chain", "aux_chain"),
+        }
+        for field in rebuilds.get(key, ()):
+            if field not in block:
+                continue
+            stored = block[field]
+            if not isinstance(stored, Mapping):
+                return {"ok": False,
+                        "error": (f"stored {field} must be a mapping, got {type(stored).__name__}. "
+                                  "Correct it in config.yaml before retrying. Nothing was written.")}
+            for entry, spec in stored.items():
+                if not isinstance(entry, str):
+                    return {"ok": False,
+                            "error": (f"stored {field} entry key {entry!r} must be a string "
+                                      f"(got {type(entry).__name__}). Correct it in config.yaml "
+                                      "before retrying. Nothing was written.")}
+                refusal = _chain_refusal(spec, f"stored {field}.{entry}")
+                if refusal:
+                    refusal["error"] += " Correct the stored chain in config.yaml before retrying."
+                    return refusal
         # THE alias table (the SAME helper `read_settings` uses). A write that TARGETS a seeded
         # default first materialises it into the file, so every branch below edits a real entry and
         # the next payload reads config alone. Validation and payload therefore cannot disagree
@@ -2007,13 +2099,13 @@ def apply_setting(key: str, value: Any,
             # No alias matches the pair -> the chain can no longer describe this route, so the
             # task's chain is dropped (and the response says so).
             if isinstance(block.get("aux_chain"), Mapping):
-                chains = {t: list(h) for t, h in _read_chain_map(block, "aux_chain").items()}
-                if task in chains:
+                chains = _chain_map_for_write(block, "aux_chain")
+                if chains.get(task):
                     match = next((str(t.get("name")) for t in file_aliases
                                   if str(t.get("provider") or "") == provider
                                   and str(t.get("model") or "") == model), "")
                     if match:
-                        chains[task] = _chain_hops([match] + chains[task][1:])
+                        chains[task] = _stored_chain([match, *chains[task][1:]])
                     else:
                         chains.pop(task, None)
                         _alias_ops.setdefault("aux_route", {})["chain_cleared"] = task
@@ -2274,12 +2366,12 @@ def apply_setting(key: str, value: Any,
             # shrinks. Both chains are renamed, and the aux pairs they resolve onto are rewritten
             # below (the host reads those, not the chain).
             if isinstance(block.get("role_chain"), Mapping):
-                _rc = _read_chain_map(block, "role_chain")
+                _rc = _chain_map_for_write(block, "role_chain")
                 block["role_chain"] = {
                     r: [renamed.get(a, a) for a in hops] for r, hops in sorted(_rc.items())
                 }
             if isinstance(block.get("aux_chain"), Mapping):
-                _ac = _read_chain_map(block, "aux_chain")
+                _ac = _chain_map_for_write(block, "aux_chain")
                 block["aux_chain"] = {
                     t: [renamed.get(a, a) for a in hops] for t, hops in sorted(_ac.items())
                 }
@@ -2410,32 +2502,100 @@ def apply_setting(key: str, value: Any,
                 return {"ok": False,
                         "error": (f"alias_move direction must be 'up' or 'down', got "
                                   f"{value.get('direction')!r}")}
-            aliases = list(block.get(block_alias_key) or [])
-            by_name = {str(t.get("name")): i for i, t in enumerate(aliases)}
+            # Resolve against the SAME list the payload RENDERS (`table_entries`), not the raw file
+            # list. They differ whenever the shipped judge is a SEED rather than a file entry: the
+            # table shows that row, so its arrow must move it, and an `after` built from the file
+            # list would silently omit it and could never match what the table draws.
+            block_alias_key, table_entries = _alias_table(block)
+            _file_entries = [dict(t) for t in (block.get(block_alias_key) or [])
+                             if isinstance(t, Mapping)]
+            _file_names = {str(t.get("name")) for t in _file_entries}
+            _table = [dict(t) for t in table_entries if isinstance(t, Mapping)]
+            # A REORDER REBUILDS THE STORED LIST, so any stored row the table cannot represent is
+            # about to be DROPPED — including an operator's unrelated scalar/list row and a mapping
+            # with no name. That is silent data loss, so REFUSE before the swap and leave the file
+            # untouched; the operator can repair the row and try again.
+            _stored_rows = block.get(block_alias_key) or []
+            _unrepresentable = [
+                row for row in _stored_rows
+                if not (isinstance(row, Mapping) and str(row.get("name") or "").strip())
+            ]
+            if _unrepresentable:
+                return {
+                    "ok": False,
+                    "error": (
+                        f"refusing to move {name!r}: the stored {block_alias_key!r} list holds "
+                        f"{len(_unrepresentable)} row(s) that are not named mapping entries "
+                        f"(first: {repr(_unrepresentable[0])[:80]}). Reordering rebuilds that list "
+                        "from the table, so persisting it would DISCARD those rows. Repair them in "
+                        "config.yaml first; nothing was written."
+                    ),
+                    "unrepresentable_rows": len(_unrepresentable),
+                }
+            by_name = {str(t.get("name")): i for i, t in enumerate(_table)}
             if name not in by_name:
                 return {"ok": False, "error": f"unknown alias {name!r}",
                         "configured": sorted(by_name)}
+            # AMBIGUOUS NAMES ARE REFUSED, never guessed. The rendered table
+            # is deduplicated by name, so duplicates live only in the STORED
+            # rows — and a reorder rebuilds the stored list from the table,
+            # which would silently DROP one duplicate's distinct payload and
+            # move whichever row `by_name` happened to keep. Refuse whenever
+            # stored names repeat; nothing is written.
+            _stored_names = [str(_t.get("name")) for _t in _file_entries]
+            _dupes = sorted({n for n in _stored_names if _stored_names.count(n) > 1})
+            if _dupes:
+                return {"ok": False,
+                        "error": (f"refusing to move {name!r}: the stored alias list holds "
+                                  f"duplicate name(s) {', '.join(repr(d) for d in _dupes)}. "
+                                  "A move must identify exactly one row, and reordering "
+                                  "would discard a duplicate's payload; repair the "
+                                  "duplicates in config.yaml first. Nothing was written."),
+                        "duplicate_aliases": _dupes}
             idx = by_name[name]
             target = idx - 1 if direction == "up" else idx + 1
-            order_now = [str(t.get("name")) for t in aliases]
+            order_now = [str(t.get("name")) for t in _table]
             if target < 0:
                 return {"ok": False,
                         "error": (f"alias {name!r} is already first in the alias order; "
                                   "it cannot move up"),
                         "order": order_now}
-            if target >= len(aliases):
+            if target >= len(_table):
                 return {"ok": False,
                         "error": (f"alias {name!r} is already last in the alias order; "
                                   "it cannot move down"),
                         "order": order_now}
-            aliases[idx], aliases[target] = aliases[target], aliases[idx]
-            block[block_alias_key] = aliases
-            # Report the ORDER, not the entry: the transition the operator asked for is a position
-            # change, and the generic before/after block diff cannot show it.
+            # A DISABLED NEIGHBOUR IS STILL A POSITION. `disabled_aliases` decides whether a route
+            # is dispatched, never whether it holds a row, so the swap never consults it.
+            _moving_seed = name not in _file_names
+            # A STORED ROW CANNOT CROSS AN UNSTORED ONE. The table appends the seeded rows the file
+            # does not hold, so swapping a stored row with a seed has no persisted form: the file
+            # keeps its own order, the next payload appends the seed again, and the table snaps back
+            # although the response said the move succeeded. Refuse and write NOTHING — the only
+            # honest answer while the seed stays out of the file.
+            _target_seed = str(_table[target].get("name")) not in _file_names
+            if _target_seed and not _moving_seed:
+                return {"ok": False,
+                        "error": (f"alias {name!r} cannot move {direction} across "
+                                  f"{_table[target].get('name')!r}: that row is a seeded default "
+                                  f"the config does not store, so the file cannot hold the new "
+                                  f"order. Save a change to that row first (which stores it), "
+                                  f"then move it."),
+                        "order": order_now,
+                        "seeded": str(_table[target].get("name"))}
+            _table[idx], _table[target] = _table[target], _table[idx]
+            # Persist the FILE's rows in the new order. A seeded row is materialised only when the
+            # move TARGETS it — the same "materialise on first write that targets it" rule every
+            # other per-alias write follows — so moving an ordinary alias never grows the file.
+            _persisted = [_t for _t in _table
+                          if _moving_seed or str(_t.get("name")) in _file_names]
+            block[block_alias_key] = _persisted
+            # Report the ORDER the TABLE will draw, seeds included, not a silent success.
             _alias_ops.setdefault("alias_move", {}).update(
                 {"alias": name, "direction": direction,
                  "before": order_now,
-                 "after": [str(t.get("name")) for t in aliases]})
+                 "after": [str(t.get("name")) for t in _table],
+                 "written": [str(t.get("name")) for t in _persisted]})
 
         elif key == "route_disable":
             # Flip membership of `disabled_aliases`. Cascades NOTHING else: it is not a
@@ -2796,6 +2956,10 @@ def apply_setting(key: str, value: Any,
                                   f"it, so the control would be cosmetic"),
                         "thinking_options": []}
             wanted = normalize_thinking(value.get("thinking"))
+            # `n/a` is a DISPLAY value the page derives from an empty `thinking_options`, never a
+            # stored level: delegation forwards `reasoning_effort` verbatim and a strict relay
+            # rejects an unknown effort, so writing the literal would park a 400 on the route.
+            # Accepting it here is deferred until the host has a vocabulary for "no control".
             if wanted and wanted not in opts:
                 return _thinking_refusal(name, wanted, opts, entry.get("provider"), entry.get("model"))
             before_thinking = normalize_thinking(entry.get("reasoning_effort"))
@@ -2817,15 +2981,8 @@ def apply_setting(key: str, value: Any,
                 return {"ok": False, "error": "role_chain must be an object {role: [alias, ...]}"}
             # Start from the CURRENT chain so a one-role save cannot wipe the others (the same
             # partial-save defect the caps and role maps were fixed for).
-            current_chains = _read_chain_map(block, "role_chain")
-            if not current_chains:
-                for _role in ROLE_NAMES:
-                    _derived = [str(block.get("role_default_aliases", {}).get(_role) or "").strip(),
-                                str(block.get("offline_role_aliases", {}).get(_role) or "").strip()]
-                    _derived = [a for a in _derived if a]
-                    if _derived:
-                        current_chains[_role] = _derived
-            updates: dict[str, list[str]] = {}
+            current_chains = _chain_map_for_write(block, "role_chain")
+            updates: dict[str, list[str | None]] = {}
             for role, spec in value.items():
                 r = str(role).strip()
                 if r not in ROLE_NAMES:
@@ -2834,20 +2991,32 @@ def apply_setting(key: str, value: Any,
                 _refused = _chain_refusal(spec, f"role {r!r} chain")
                 if _refused:
                     return _refused
-                hops = _chain_hops(spec)
-                if not hops:
+                # POSITIONS, not a compacted hop list. A mapping keyed by slot name is accepted
+                # too, so `{primary: …, escalation: …}` lands in the same storage.
+                slots = _stored_chain(spec)
+                if not slots:
                     # An empty chain is "no explicit intent": drop the role rather than store [].
                     updates[r] = []
                     continue
-                unknown = [a for a in hops if a not in alias_names]
+                unknown = [a for a in slots if a and a not in alias_names]
                 if unknown:
                     return {"ok": False,
                             "error": f"unknown alias(es) {unknown} for role {r!r}",
                             "configured": sorted(alias_names)}
-                updates[r] = hops
-            for role, hops in updates.items():
-                if hops:
-                    current_chains[role] = hops
+                updates[r] = slots
+            # A populated edit may migrate the legacy pair; a clear-only edit
+            # must not create unrelated stored chains from legacy fallbacks.
+            if any(updates.values()) and not any(current_chains.values()):
+                for existing_role in ROLE_NAMES:
+                    derived = _stored_chain([
+                        block.get("role_default_aliases", {}).get(existing_role),
+                        block.get("offline_role_aliases", {}).get(existing_role),
+                    ])
+                    if derived:
+                        current_chains.setdefault(existing_role, derived)
+            for role, slots in updates.items():
+                if slots:
+                    current_chains[role] = slots
                 else:
                     current_chains.pop(role, None)
             block["role_chain"] = {r: list(h) for r, h in sorted(current_chains.items())}
@@ -2857,9 +3026,25 @@ def apply_setting(key: str, value: Any,
             online_map = dict(block.get("role_default_aliases") or {})
             offline_map = dict(block.get("offline_role_aliases") or {})
             for role in updates:
-                chain = current_chains.get(role) or []
-                live = [a for a in chain if a not in disabled_now] or list(chain)
-                if live:
+                # A HOLE IS NOT A HOP, and the ESCALATION SLOT IS NOT A PRIMARY. The two legacy
+                # keys can only express a primary and an offline fallback, so they are filled from
+                # slots 0-2 and never from slot 3: promoting an escalation target to primary is how
+                # `deepseek` became the primary of a role that only ever named it as where to
+                # escalate. A chain that names nothing in 0-2 leaves both maps unset.
+                _slots = _chain_slots(current_chains.get(role) or [])
+                expressible = [a for a in _slots[:len(CHAIN_SLOT_NAMES)] if a]
+                live = [a for a in expressible if a not in disabled_now] or expressible
+                if _slots and _slots[0] is None:
+                    # NO PRIMARY IS A POSITION, not permission to promote the next hop. The legacy
+                    # pair can still carry that, as maps-only `[None, offline]`.
+                    tail = [a for a in _slots[1:len(CHAIN_SLOT_NAMES)] if a]
+                    tail_live = [a for a in tail if a not in disabled_now] or tail
+                    online_map.pop(role, None)
+                    if tail_live:
+                        offline_map[role] = tail_live[0]
+                    else:
+                        offline_map.pop(role, None)
+                elif live:
                     online_map[role] = live[0]
                     if len(live) > 1:
                         offline_map[role] = live[1]
@@ -2882,8 +3067,8 @@ def apply_setting(key: str, value: Any,
             if not isinstance(value, Mapping):
                 return {"ok": False, "error": "aux_chain must be an object {task: [alias, ...]}"}
             known_tasks = [a[0] for a in AUX_ROUTES]
-            merged = _read_chain_map(block, "aux_chain")
-            updates: dict[str, list[str]] = {}
+            merged = _chain_map_for_write(block, "aux_chain")
+            updates: dict[str, list[str | None]] = {}
             for task, spec in value.items():
                 name = _AUX_RENAMES.get(str(task), str(task))
                 if name not in known_tasks:
@@ -2892,11 +3077,12 @@ def apply_setting(key: str, value: Any,
                 _refused = _chain_refusal(spec, f"aux task {name!r} chain")
                 if _refused:
                     return _refused
-                hops = _chain_hops(spec)
-                if not hops:
+                slots = _stored_chain(spec)
+                if not slots:
                     updates[name] = []
                     continue
-                unknown = [a for a in hops if a not in alias_names]
+                named = [a for a in slots if a]
+                unknown = [a for a in named if a not in alias_names]
                 if unknown:
                     return {"ok": False,
                             "error": f"unknown alias(es) {unknown} for aux task {name!r}",
@@ -2905,15 +3091,15 @@ def apply_setting(key: str, value: Any,
                 # aliases are disabled, rather than writing a pair the router cannot use.
                 disabled_now = {str(x).strip() for x in (block.get("disabled_aliases") or [])
                                 if str(x).strip()}
-                if not [a for a in hops if a not in disabled_now]:
+                if not [a for a in named if a not in disabled_now]:
                     return {"ok": False,
                             "error": (f"every alias in the {name!r} chain is disabled "
-                                      f"({', '.join(hops)}); re-enable one or name another"),
+                                      f"({', '.join(named)}); re-enable one or name another"),
                             "disabled_aliases": sorted(disabled_now)}
-                updates[name] = hops
-            for task, hops in updates.items():
-                if hops:
-                    merged[task] = hops
+                updates[name] = slots
+            for task, slots in updates.items():
+                if slots:
+                    merged[task] = slots
                 else:
                     merged.pop(task, None)
             block["aux_chain"] = {t: list(h) for t, h in sorted(merged.items())}
@@ -3011,15 +3197,19 @@ def apply_setting(key: str, value: Any,
             block["offline_role_aliases"] = offline_map
             # KEEP THE CHAIN IN STEP. A legacy caller writes the two maps; if a `role_chain` also
             # exists the dispatcher/UI reads THAT, so a legacy save would appear to do nothing. The
-            # chain's first two hops follow the pair; a third hop is preserved (this write cannot
-            # express it). Only an EXISTING chain is touched — a legacy config stays legacy-shaped.
+            # pair IS slots 0-1, so it is written POSITIONALLY: slots 2-3 (tertiary, escalation)
+            # are left exactly where they are, and an empty side is an EMPTY SLOT, not permission
+            # to compact the rest of the chain forward. The old sync compacted the pair and
+            # re-appended the tail, which turned an escalation target into a primary. Only an
+            # EXISTING chain is touched — a legacy config stays legacy-shaped.
             if isinstance(block.get("role_chain"), Mapping):
-                chains = {r: list(h) for r, h in _read_chain_map(block, "role_chain").items()}
+                chains = _chain_map_for_write(block, "role_chain")
                 for role in value:
                     r = str(role)
-                    hops = [online_map.get(r), offline_map.get(r)]
-                    tail = chains.get(r, [])[2:]
-                    chains[r] = _chain_hops([h for h in hops if h] + tail)
+                    slots = _chain_slots(chains.get(r) or [])
+                    slots[0] = online_map.get(r) or None
+                    slots[1] = offline_map.get(r) or None
+                    chains[r] = _stored_chain(slots)
                     if not chains[r]:
                         chains.pop(r, None)
                 block["role_chain"] = {r: list(h) for r, h in sorted(chains.items())}

@@ -417,6 +417,11 @@ CHAIN_MAX_HOPS: int = 4
 #: Storage keeps plain lists so the YAML stays one line per route.
 CHAIN_SLOTS: tuple[str, ...] = ("primary", "secondary", "tertiary")
 
+#: The FOUR POSITIONS a role/aux chain holds, in order. Slot 3 is the escalation target the
+#: routing box renders as its fourth dropdown. This is the same vocabulary the dashboard writes
+#: (`CHAIN_SLOT_LABELS` there), so a slot-keyed mapping decodes identically on both sides.
+CHAIN_SLOT_LABELS: tuple[str, ...] = (*CHAIN_SLOTS, "escalation")
+
 
 def normalize_alias_chain(value: Any) -> list[str]:
     """1..CHAIN_MAX_HOPS alias names from a stored/posted chain.
@@ -446,6 +451,40 @@ def chain_payload(value: Any) -> dict[str, str | None]:
         slot: (hops[i] if i < len(hops) else None)
         for i, slot in enumerate(CHAIN_SLOTS)
     }
+
+
+def positional_chain(value: Any, max_hops: int = CHAIN_MAX_HOPS) -> list[str | None]:
+    """A stored chain with its SLOT POSITIONS intact: slot 0 primary … slot 3 escalation.
+
+    A blank slot is `None` — an empty POSITION, not a hop for the next name to slide into.
+    Compacting (dropping every blank) turned escalation-only `[None, None, None, 'deepseek']`
+    into `['deepseek']`, which every reader then treats as PRIMARY. Only TRAILING empties are
+    dropped, so the value stays compact while a filled slot keeps its index.
+
+    ONE decoder for every stored spelling: a sequence, a single name, or a MAPPING keyed by slot
+    name (`{escalation: deepseek}` → slot 3). A mapping is positions too; `str(mapping)` used to
+    put a Python dict literal in slot 0, so the page said escalation and the runtime dispatched
+    `"{'escalation': 'deepseek'}"` as the primary alias. The dashboard's `_chain_slots` reads the
+    same vocabulary, and a shared test keeps the two interpretations from drifting.
+
+    No migration is needed: the old compactor's output was always hole-free, so a legacy
+    compacted `['deepseek']` still reads as slot 0. Callers must SKIP `None`.
+    """
+    if value is None:
+        return []
+    if isinstance(value, Mapping):
+        raw = [value.get(slot) for slot in CHAIN_SLOT_LABELS]
+    elif isinstance(value, (list, tuple)):
+        raw = list(value)
+    else:
+        raw = [value]
+    slots: list[str | None] = [(h.strip() or None) if isinstance(h, str) else None for h in raw]
+    while slots and slots[-1] is None:
+        slots.pop()
+    slots = slots[:max_hops]
+    while slots and slots[-1] is None:
+        slots.pop()
+    return slots
 
 
 # ------------------------------------------------------------------------------------ thinking
@@ -994,14 +1033,14 @@ class OrchestrateSettings:
     pass_context_length_in_route: bool = False
     aliases: list[dict[str, Any]] = field(default_factory=lambda: [dict(t) for t in DEFAULT_ALIASES])
     role_default_aliases: dict[str, str] = field(default_factory=lambda: dict(ROLE_DEFAULT_ALIASES))
-    #: role -> [alias, ...] (1..3). Stored as `role_chain`; when absent the role's chain IS the
+    #: role -> [alias, ...] (1..4). Stored as `role_chain`; when absent the role's chain IS the
     #: legacy pair (primary from role_default_aliases, then the Basalt-offline fallback), which is
     #: what the router walks today. `role_chain_for` is the one reader of that rule.
-    role_chain: dict[str, list[str]] = field(default_factory=dict)
-    #: aux task -> [alias, ...] (1..3), BY NAME. The host routes aux work from
+    role_chain: dict[str, list[str | None]] = field(default_factory=dict)
+    #: aux task -> [alias, ...] (1..4), BY NAME. The host routes aux work from
     #: `auxiliary.<task>.{provider, model}`, so a chain is only an intent until the write path
     #: resolves its first enabled hop onto that pair. Kept here so the file has ONE spelling.
-    aux_chain: dict[str, list[str]] = field(default_factory=dict)
+    aux_chain: dict[str, list[str | None]] = field(default_factory=dict)
     # Per-route disable toggles (model layer). A alias listed here is treated as unavailable by
     # routing: never dispatched, never charged, and the ladder falls through to the next candidate.
     # Stored as a list so the YAML stays human-editable; membership goes through disabled_alias_set().
@@ -1161,19 +1200,28 @@ class OrchestrateSettings:
             if str(x).strip()
         }
 
-    def role_chain_for(self, role: str) -> list[str]:
-        """The role's chain: the stored `role_chain`, else the two legacy hops.
+    def role_chain_for(self, role: str) -> list[str | None]:
+        """The role's chain POSITIONALLY: slot 0 primary … slot 3 escalation.
 
-        One reader for the back-compat rule. When `role_chain` is absent the chain is exactly
-        [role_default_aliases[role], offline_role_aliases[role]] — the pair the router walks today —
-        so an older file reports the same intent a newer one stores explicitly.
+        Positions are the operator's intent, so an empty slot stays `None` here instead of being
+        compacted: escalation-only `[None, None, None, 'deepseek']` must be walked as the
+        escalation hop, not as a primary. Callers SKIP `None`.
+
+        One reader for the back-compat rule: when `role_chain` is absent the chain is exactly
+        [role_default_aliases[role], offline_role_aliases[role]] — the pair the router walks today.
         """
-        chain = [str(a).strip() for a in (self.role_chain.get(str(role)) or []) if str(a or "").strip()]
-        if chain:
-            return chain[:CHAIN_MAX_HOPS]
+        chain = positional_chain(self.role_chain.get(str(role)) or [])
+        if any(chain):
+            return chain
         primary = str(self.role_default_aliases.get(str(role)) or "").strip()
         offline = str(self.offline_role_aliases.get(str(role)) or "").strip()
-        return [a for a in (primary, offline) if a][:CHAIN_MAX_HOPS]
+        # POSITIONAL fallback too: a maps-only config that names an offline fallback and NO primary
+        # is `[None, offline]`, not `[offline]`. Compacting it would make the router treat the
+        # fallback as the primary — the same promotion the stored-chain reader refuses.
+        fallback: list[str | None] = [primary or None, offline or None]
+        while fallback and fallback[-1] is None:
+            fallback.pop()
+        return fallback[:CHAIN_MAX_HOPS]
 
     def alias_chain_for(self, alias: str) -> list[str]:
         """The routing chain DECLARED on one alias ENTRY (primary/secondary/tertiary), else [].
@@ -2054,7 +2102,7 @@ def load_settings(raw_config: Any = None) -> OrchestrateSettings:
     if isinstance(block.get("offline_role_aliases"), dict):
         merged_off = dict(OFFLINE_ROLE_ALIASES)
         for k, v in block["offline_role_aliases"].items():
-            merged_off[str(k)] = str(v)
+            merged_off[str(k)] = v.strip() if isinstance(v, str) else ""
         s.offline_role_aliases = merged_off
         # The previously shipped example mapped `scout` to `beam`. An installation still carrying
         # that value keeps spending the 1M model on cheap research, which is exactly what the
@@ -2129,24 +2177,33 @@ def load_settings(raw_config: Any = None) -> OrchestrateSettings:
     if isinstance(block.get("disabled_aliases"), list):
         s.disabled_aliases = [str(x) for x in block["disabled_aliases"]]
 
-    if isinstance(block.get("role_default_aliases"), dict):
-        merged = dict(ROLE_DEFAULT_ALIASES)
-        for k, v in block["role_default_aliases"].items():
-            merged[str(k)] = str(v)
-        s.role_default_aliases = merged
+    raw_online = block.get("role_default_aliases")
+    raw_offline = block.get("offline_role_aliases")
+    if isinstance(raw_online, Mapping):
+        for role, alias in raw_online.items():
+            s.role_default_aliases[str(role)] = alias.strip() if isinstance(alias, str) else ""
+            if not isinstance(raw_offline, Mapping) or role not in raw_offline:
+                s.offline_role_aliases[str(role)] = ""
+    if isinstance(raw_offline, Mapping):
+        for role in raw_offline:
+            if not isinstance(raw_online, Mapping) or role not in raw_online:
+                s.role_default_aliases[str(role)] = ""
 
     # Chains are stored BY NAME, so they need no alias resolution here — the dispatcher and the
     # write-through resolver both read the alias table themselves. A malformed chain is dropped
     # rather than guessed at: an empty role falls back to the legacy pair, which is a real answer.
+    #
+    # AND CHAINS ARE POSITIONAL. Slot 0 is primary, slot 3 is escalation; a hole in slot 0 means
+    # "the operator left primary empty", not "shift the next hop up". `positional_chain` keeps
+    # every filled slot at its index and trims only TRAILING empties.
     for _chain_key in ("role_chain", "aux_chain"):
         _raw_chains = block.get(_chain_key)
         if isinstance(_raw_chains, dict):
-            _clean: dict[str, list[str]] = {}
+            _clean: dict[str, list[str | None]] = {}
             for _name, _chain in _raw_chains.items():
-                _hops = _chain if isinstance(_chain, (list, tuple)) else [_chain]
-                _items = [str(h).strip() for h in _hops if str(h or "").strip()]
+                _items = positional_chain(_chain)
                 if _items:
-                    _clean[str(_name)] = _items[:CHAIN_MAX_HOPS]
+                    _clean[str(_name)] = _items
             setattr(s, _chain_key, _clean)
 
     if isinstance(block.get("free_alias_monthly_cap"), dict):
