@@ -1465,23 +1465,24 @@ def _splice_top_level_map(raw: str, name: str, mapping: dict[str, Any]) -> str:
     return "".join(lines[:start]) + dumped + "".join(lines[end:])
 
 
-def _splice_orchestrate_block(raw: str, block: dict[str, Any]) -> str:
-    """Rewrite ONLY the `delegation.backends.orchestrate` mapping inside config.yaml.
+def _orchestrate_block_bounds(raw: str) -> tuple[int, int, int]:
+    """Locate the exact editable backend block in the YAML source."""
+    import yaml  # type: ignore
 
-    Serialising the whole file would reorder and reformat every unrelated key, so the block is
-    located by indentation and replaced in place. This is the same approach the earlier repair used
-    after a whole-file dump silently dropped 22 top-level keys.
-
-    The child indent is MEASURED from the existing first child, never assumed. config.yaml mixes
-    2- and 4-space steps (the orchestrate mapping indents its children by 4), so `parent + 2` produced
-    a block that swallowed the two keys after it and the file reparsed with 46 of 108 top-level keys.
-    """
+    # Resolve the YAML path, not the first line named `orchestrate:`. The
+    # plugin registry can have an identically named entry earlier in the file.
+    node = yaml.compose(raw, Loader=yaml.SafeLoader)
+    for part in ("delegation", "backends", "orchestrate"):
+        pairs = [(k, v) for k, v in node.value if k.value == part] if isinstance(node, yaml.MappingNode) else []
+        if len(pairs) != 1:
+            raise ValueError("expected one delegation.backends.orchestrate block in config.yaml")
+        key_node, node = pairs[0]
     lines = raw.splitlines(keepends=True)
-    try:
-        start = next(i for i, ln in enumerate(lines) if ln.rstrip().endswith("orchestrate:"))
-    except StopIteration:
-        raise ValueError("delegation.backends.orchestrate block not found in config.yaml")
-    indent = len(lines[start]) - len(lines[start].lstrip())
+    start = key_node.start_mark.line
+    if (not isinstance(node, yaml.MappingNode) or node.flow_style
+            or node.start_mark.line <= start or lines[start][:key_node.start_mark.column].strip()):
+        raise ValueError("delegation.backends.orchestrate must be a block mapping")
+    indent = key_node.start_mark.column
     # End of the block: first non-blank line indented at or below the parent.
     end = len(lines)
     for i in range(start + 1, len(lines)):
@@ -1495,6 +1496,12 @@ def _splice_orchestrate_block(raw: str, block: dict[str, Any]) -> str:
         if lines[i].strip():
             child_indent = len(lines[i]) - len(lines[i].lstrip())
             break
+    return start, end, child_indent
+
+
+def _splice_orchestrate_block(raw: str, block: dict[str, Any]) -> str:
+    start, end, child_indent = _orchestrate_block_bounds(raw)
+    lines = raw.splitlines(keepends=True)
     dump = yaml_safe_dump({"orchestrate": block}).splitlines(keepends=True)[1:]
     # The dump indents children by 2 relative to `orchestrate:`. Strip THAT base before re-indenting,
     # otherwise the two add up (8 wanted, 10 produced) and the block swallows its siblings.
@@ -1507,6 +1514,42 @@ def _splice_orchestrate_block(raw: str, block: dict[str, Any]) -> str:
         pad + ln[base:] if ln.strip() else ln for ln in dump
     )
     return ("".join(lines[:start]) + lines[start] + body + "".join(lines[end:]))
+
+
+def _typed_yaml_key(key: Any) -> tuple[type, Any]:
+    # SafeLoader keys are hashable scalars. Normalize NaN, which is unequal to itself.
+    return type(key), None if isinstance(key, float) and key != key else key
+
+
+def _same_yaml_values(left: Any, right: Any) -> bool:
+    """Compare parsed config, including shared YAML nodes and exact scalar types."""
+    pending = [(left, right)]
+    seen = set()
+    while pending:
+        a, b = pending.pop()
+        if type(a) is not type(b):
+            return False
+        if isinstance(a, (dict, list, tuple)):
+            pair = (id(a), id(b))
+            if pair in seen:
+                continue
+            seen.add(pair)
+            if len(a) != len(b):
+                return False
+            if isinstance(a, dict):
+                aa = {_typed_yaml_key(k): v for k, v in a.items()}
+                bb = {_typed_yaml_key(k): v for k, v in b.items()}
+                if aa.keys() != bb.keys():
+                    return False
+                pending.extend((value, bb[key]) for key, value in aa.items())
+            else:
+                pending.extend(zip(a, b))
+        elif isinstance(a, set):
+            if {_typed_yaml_key(k) for k in a} != {_typed_yaml_key(k) for k in b}:
+                return False
+        elif _typed_yaml_key(a) != _typed_yaml_key(b):
+            return False
+    return True
 
 
 def yaml_safe_dump(data: Any) -> str:
@@ -3369,22 +3412,26 @@ def apply_setting(key: str, value: Any,
         # reported success while the file kept no chain at all. So both are applied, in order, to
         # the same text.
         block_dirty = bool(block.pop("__block_dirty__", False))
-        if block.pop("__aux_handled__", False):
-            new_raw = _splice_top_level_map(raw, "auxiliary", dict(file_cfg.get("auxiliary") or {}))
-            if block_dirty:
-                new_raw = _splice_orchestrate_block(new_raw, block)
-        else:
-            new_raw = _splice_orchestrate_block(raw, block)
-        # Verify before writing. A splice that drops unrelated keys must never reach disk.
-        reparsed = yaml.safe_load(new_raw)
-        if not isinstance(reparsed, dict):
-            return {"ok": False, "error": "refusing to write: result did not parse as a mapping"}
-        if set(reparsed) != set(file_cfg):
-            missing = sorted(set(file_cfg) - set(reparsed))
-            added = sorted(set(reparsed) - set(file_cfg))
-            return {"ok": False,
-                    "error": (f"refusing to write: top-level keys would change "
-                              f"(missing: {missing[:5]}, added: {added[:5]})")}
+        aux_handled = bool(block.pop("__aux_handled__", False))
+        rewrite_backend = not aux_handled or block_dirty
+        new_raw = (_splice_top_level_map(raw, "auxiliary", dict(file_cfg.get("auxiliary") or {}))
+                   if aux_handled else raw)
+        expected = yaml.safe_load(raw)
+        if aux_handled:
+            expected["auxiliary"] = dict(file_cfg.get("auxiliary") or {})
+        if rewrite_backend:
+            prior_lines = new_raw.splitlines(keepends=True)
+            start, end, _ = _orchestrate_block_bounds(new_raw)
+            prefix, suffix = "".join(prior_lines[:start + 1]), "".join(prior_lines[end:])
+            new_raw = _splice_orchestrate_block(new_raw, block)
+            if (len(new_raw) < len(prefix) + len(suffix)
+                    or not new_raw.startswith(prefix) or not new_raw.endswith(suffix)):
+                return {"ok": False, "error": "refusing to write: config splice did not match the intended changes"}
+            delegation = dict(expected["delegation"])
+            delegation["backends"] = {**delegation["backends"], "orchestrate": block}
+            expected["delegation"] = delegation
+        if not _same_yaml_values(yaml.safe_load(new_raw), expected):
+            return {"ok": False, "error": "refusing to write: config splice did not match the intended changes"}
 
         backup = _backup_config(path)
         path.write_text(new_raw, encoding="utf-8")

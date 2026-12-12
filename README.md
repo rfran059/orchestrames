@@ -295,7 +295,7 @@ host-revision preflight, and the smoke test.
 Standard library only, no network, no API keys:
 
 ```bash
-python -m unittest discover -s tests -q     # 1120 tests
+python -m unittest discover -s tests -q     # 1123 tests
 ```
 
 ## Layout

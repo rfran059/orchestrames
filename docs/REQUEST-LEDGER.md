@@ -36,16 +36,16 @@ in `## Requests`.
 
 | Item | Now |
 |---|---|
-| **Current candidate** | R47a: the incremental config slice on R46 (`3b9543a`), **STAGED ONLY** — no commit, no push, no release verdict. Scope: alias-table move order, positional role/aux chains (including the legacy assignment writer), the deferred-`n/a` write refusal, and their compatibility regressions. The atomically published bounded config backups are R47b, explicitly DEFERRED and not part of this candidate or its test evidence. WRITING `n/a` as a thinking level is deferred. R46 is HISTORICAL. Custom categories and declaration-driven escalation policy are deferred. |
-| **Release state** | R46 was released and is pushed on `release/orchestrate-r46-store-hotfix` at `3b9543a`. R47a exists only as a staged index in scratch; nothing in R47a (or the deferred R47b) is committed or pushed. |
+| **Current candidate** | Config save hotfix, staged source only on published R47a (`c50b2f32`). See its scoped entry below. R47b backups and locks remain deferred. |
+| **Release state** | R46 (`3b9543a`) and R47a (`c50b2f32`) are published on their release branches. Config hotfix approval and publication are pending. |
 | **Open findings — round 14** | (1) `INTEGRATION.md` §5's preflight overclaimed -> three steps (PRELIMINARY / EFFECTIVE / CONTROL PAIR) with the evidence actually run, and the claim narrowed to `terminal` + `execute_code` (R43.2, `INTEGRATION.md` §5.1–§5.2). (2) This ledger's index was stale and its dispatch statements disagreed with the wiring -> **R43.3 was the ONE dispatch acceptance contract; R45 now supersedes its conflicting clauses**. (3) A truncated ledger cannot be reviewed -> this block, plus R43.4's tree-bound proof rule |
 | **Open findings — round 15** | (1) The docs still asserted an assurance that was never obtained: §5.1 read as if terminal/execute_code denial were established on this host. Now stated as EXPECTED behaviour, with the recorded probe labelled resolver-only and the effective observation + control pair marked UNVERIFIED (R45.2, `INTEGRATION.md` §5.1/§5.2, `README.md`, `skills/orchestrate/SKILL.md`). (2) This ledger was truncated by its own reviewer -> the historical entries R31–R42 now live in `docs/REQUEST-LEDGER-ARCHIVE.md` and this file is ~57 KB instead of ~151 KB, with every moved range listed one line at a time in the index. (3) Two contracts disagreed on `ok` for unverified data -> **R45 is the ONE reconciled contract**, with a proof-record block bound at review time |
 | **Slice policy** | One root cause per slice (R42.2 — archived). The `1217728` slice was a historical exception (R43.1, archived). The 500,000-character cap applies to the collector snapshot, not the raw Git patch's byte count. R46 (archived) defines the current proof protocol and supersedes the measurement shorthand in R43.4 and R45.3. |
 | **Dispatch contract** | exact `dispatch_id` pairs only; legacy id-less rows are `unverified` with `ok: null` — no remedy, counting as neither pass nor contradiction; totals count every contradiction including advisory ones; acknowledgements bind exact ids and are revalidated at write time. One contract: **R45** |
 | **R46 source verification** | HISTORICAL. Released commit `3b9543a` on `release/orchestrate-r46-store-hotfix`; its measurements remain bound to its own submitted tree (R43.4/R46). They do not certify R47. |
 | **R46 live deployment** | Not established by the source verdict. Live gateway verification remains OPEN. |
-| **R47a source verification** | STAGED ONLY on base `3b9543a`. The exact staged tree, patch and collector-snapshot measurements, and the suite output are bound at review time outside the tree (R45.3/R46). R47b (backups/locks) is future work with no measurements claimed here. |
-| **R47a live deployment** | NOT ATTEMPTED. A staged-only slice has no deployment and claims no live gateway behaviour. |
+| **R47a source verification** | HISTORICAL. Astra approved the exact tree published at `c50b2f32`; that verdict does not certify the hotfix. |
+| **Live deployment** | Outside these source releases; no deployment claimed. |
 | **Historical detail** | R31–R42, R43.1, R43.2, R44, R46 and the superseded pre-R45 `ok`/totals block moved VERBATIM to `docs/REQUEST-LEDGER-ARCHIVE.md`; this file keeps the index, the contract tables, the verification protocol, R43 (without R43.1/R43.2), R43.3, R43.4, R45 and R47a (R47b backups deferred). Nothing deleted |
 
 **Where the history went, one line per archived range** — the detail is in
@@ -177,7 +177,7 @@ which is why this is stated as a git-pinned baseline rather than claimed as byte
 | R28 | More health checks | `BUILD` — see the check contract below |
 | R29 | Routes must show current routes only | `VERIFIED-MARKUP` |
 | R30a | A draft over the diff cap is REFUSED | `VERIFIED-TEST` — threshold `DEFAULT_MAX_DIFF_CHARS = 500_000` (minimum 40_000), enforced in the release gate; an oversized draft is refused with an instruction to split by subsystem. Test: the release-gate size test asserts refusal at the threshold |
-| R30b | Deliver the work in smaller independently tested and reviewed commits | `TODO` — R47 is the current candidate, STAGED ONLY on base `3b9543a`, the pushed R46 release. Nothing is committed or pushed, there is no release verdict and no live observation; R47's live deployment is NOT ATTEMPTED and R46's live deployment remains OPEN (source verdict only). Later slices require their own evidence and verdict. The 741-, 823-, 881- and 835-test reports, the `1217728` candidate, the earlier loader-only candidate `be90c44` and the round-14 closure R44 belong to earlier work and are historical (R40, R42.3, R43.1, R43.4, R46) |
+| R30b | Deliver the work in smaller independently tested and reviewed commits | `TODO` — R47a published at `c50b2f32`; the Config save hotfix is staged separately and requires its own proof and verdict. R47b is deferred. The 741-, 823-, 881- and 835-test reports, the `1217728` candidate, the earlier loader-only candidate `be90c44` and the round-14 closure R44 belong to earlier work and are historical (R40, R42.3, R43.1, R43.4, R46) |
 
 **Required checks — the ACTUAL 23 registered ids** (read from `dashboard/_aggregate.py`, so this list is
 verifiable rather than asserted). Pass/fail uses one rule everywhere: **pass = the invariant is
@@ -641,3 +641,11 @@ was observed.
   gateway behaviour claimed; R47a's live deployment is NOT ATTEMPTED. R46 is the released-and-pushed
   historical baseline (`3b9543a` on `release/orchestrate-r46-store-hotfix`; its entry is in the
   archive).
+
+### Config save hotfix
+
+R47a above is historical. This follow-up targets `delegation.backends.orchestrate` in both
+namespace orders. Verify Sol effort readback, route-disable persistence, and unchanged
+non-target data. Refuse type or value mismatches before backup or write. Bind full
+source-test evidence to the staged tree; require an exact Astra verdict before publishing.
+No desktop or deployment claim.
