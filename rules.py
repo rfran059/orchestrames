@@ -966,6 +966,12 @@ def build_turn_context(
             "explicitly requested alias, or an escalation of work that already failed there."
         )
         lines.append(
+            "TRACK PROGRESS: for multi-step work, the parent uses Hermes's native `todo_list` "
+            "(the Tasks checklist above the composer). Create or update the checklist before dispatch "
+            "or implementation. Keep one item in progress, update it as results arrive, and mark "
+            "items complete only after verifying the work. Dispatch is not completion."
+        )
+        lines.append(
             "DELEGATE BY DEFAULT: if the work needs >=3 sequential tool calls, touches >=2 files, or "
             "is a search/read/measure you could describe in one sentence, hand it to a subagent in "
             "the SAME turn you notice it — do not do it inline and do not wait to be asked. Keep only "

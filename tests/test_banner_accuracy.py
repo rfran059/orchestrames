@@ -32,6 +32,13 @@ def _render(settings=None):
 
 
 class BannerAccuracyTests(unittest.TestCase):
+    def test_parent_tracks_multistep_delegation_in_native_tasks(self):
+        text = _render()
+        rule = next((line for line in text.splitlines() if line.startswith("TRACK PROGRESS:")), "")
+        for phrase in ("todo_list", "before dispatch", "as results arrive", "after verifying"):
+            self.assertIn(phrase, rule)
+        self.assertLess(text.index(rule), text.index("DELEGATE BY DEFAULT:"))
+
     def test_no_hardcoded_1000_per_month_claim(self):
         text = _render()
         self.assertNotIn("1000/month", text)

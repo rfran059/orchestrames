@@ -641,3 +641,16 @@ was observed.
   gateway behaviour claimed; R47a's live deployment is NOT ATTEMPTED. R46 is the released-and-pushed
   historical baseline (`3b9543a` on `release/orchestrate-r46-store-hotfix`; its entry is in the
   archive).
+
+### Config save hotfix
+
+R47a above is historical (published `c50b2f32`). Targets
+`delegation.backends.orchestrate` in both orders: Sol readback, route-disable
+persistence, unchanged non-target data; refuse mismatches before backup/write.
+
+### Native Tasks banner rule
+
+Adds TRACK PROGRESS to `build_turn_context` before DELEGATE BY DEFAULT: the parent
+opens native `todo_list` before dispatch, updates it as results arrive, completes
+items only after verifying. Banner-accuracy regression on the exact tree; exact
+judge verdict before publishing. Instruction only; no gate/desktop claim.
