@@ -2547,15 +2547,22 @@ function OrchestratePage({ ctx }) {
   const [probe, setProbe] = useState(null)
   const [error, setError] = useState(null)
   const [loading, setLoading] = useState(true)
+  const overviewReads = useRef({ issued: 0, applied: 0 })
 
   const load = useCallback(async () => {
+    const reads = overviewReads.current
+    const requestId = ++reads.issued
     try {
       const res = await ctx.rest('/overview')
+      if (requestId < reads.applied) return
       if (res && typeof res === 'object') {
+        reads.applied = requestId
         setData(res)
         setError(res.error || null)
       }
     } catch (err) {
+      if (requestId < reads.applied) return
+      reads.applied = requestId
       setError(err?.message || 'backend unavailable')
     } finally {
       setLoading(false)
